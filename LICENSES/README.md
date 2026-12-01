@@ -1,8 +1,10 @@
 # Third-party licenses
 
-ps5upload itself is GPL-3.0-or-later (`../LICENSE`). Third-party code and assets keep their own
+The Play Together host components are GPL-3.0-or-later (`../LICENSE`). The native PS4 client
+links libchiaki-ng and is AGPL-3.0 (`AGPL-3.0.txt`). Third-party code and assets keep their own
 licenses. This folder holds the texts that do not live next to the code; the README's
-[Credits](../README.md#credits) section lists every project and how it is used.
+[Credits](../README.md#credits) section names the main projects, and the notice files list every
+component and how it is used.
 
 | File | Covers |
 |---|---|
@@ -11,7 +13,7 @@ licenses. This folder holds the texts that do not live next to the code; the REA
 | `UnRAR-license.txt`, `UnRAR-exception.md` | The UnRAR source compiled into the separate `ps5upload-unrar` program for `.rar` extraction (the engine runs it over pipes, never links it), and the GPLv3 §7 permission to combine it |
 | `Noto-OFL-1.1.txt` | The Noto Sans font subsets in `client/src/assets/fonts/` |
 | `FidelityFX-FSR-MIT.txt` | The Remote Play upscaling shaders (EASU, RCAS) ported from AMD FidelityFX Super Resolution 1 in `client/src/lib/rpPicture.ts` |
-| `Opus-BSD-3-Clause.txt` | libopus 1.5.2, fetched at build time and linked into PS5Upload Play (its text also travels in the app's `NOTICE.md`) |
+| `Opus-BSD-3-Clause.txt` | libopus 1.5.2, fetched at build time and linked into the PS5 play app (its text also travels in the app's `NOTICE.md`) |
 
 License texts kept next to the code:
 
@@ -29,7 +31,7 @@ License texts kept next to the code:
 | `third_party/ava1/LICENSE-MIT`, `LICENSE-APACHE` | MIT or Apache-2.0 |
 | `third_party/bearssl/LICENSE.txt` | MIT (BearSSL, used by `tailnet/`) |
 | `tailnet/NOTICE` | Credits for `tailnet/`: Tailscale (BSD-3-Clause) protocol code it ports, wireguard-go (MIT), Go x/crypto and x/net (BSD-3-Clause) |
-| `apps/play/NOTICE.md` | PS5Upload Play: PS5Term-derived code (GPL-3.0-or-later), references, Opus (BSD-3-Clause), BearSSL and the QR Code generator (MIT), JetBrains Mono and Noto (OFL 1.1), with the license texts; it ships inside the app |
+| `apps/play/NOTICE.md` | The PS5 play app: PS5Term-derived code (GPL-3.0-or-later), references, Opus (BSD-3-Clause), BearSSL and the QR Code generator (MIT), JetBrains Mono and Noto (OFL 1.1), with the license texts; it ships inside the app |
 | `apps/play/third_party/qrcodegen/` (file headers), `apps/play/third_party/jetbrains-mono/OFL.txt`, `apps/play/third_party/noto/*-OFL.txt` | MIT; SIL OFL 1.1 |
 | `payload/usbnet/NOTICE.md` | The experimental USB adapter daemon: tom-ps5-usbnet (GPL-3.0-or-later), Linux `r8152` as its reference (GPL-2.0), lwIP |
 | `third_party/lwip/COPYING` | BSD-3-Clause (lwIP, used by `tailnet/` and `payload/usbnet/`) |

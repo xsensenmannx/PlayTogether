@@ -1,17 +1,17 @@
 # Disclaimer and Terms of Use
 
-**Please read this before using ps5upload.**
+**Please read this before using Play Together.**
 
 This page is a plain-language summary of the terms, written to be understood. It is not legal
 advice. If you need advice about your own situation, ask a lawyer where you live.
 
-These terms cover everything published as PS5Upload ("the Software"): the desktop, phone and
-TV apps, the engine and its Docker images and web UI, the PS5 helper and PS5Upload Minion,
-PS5Upload Play, the Play Rooms hub, the website and this repository.
+These terms cover everything published as Play Together ("the Software"): the desktop, phone and
+TV apps, the host service and its Docker images and web UI, the PS5 helper, the console apps, the
+Play Rooms hub, the website and this repository.
 
 ## 1. Research and educational purpose only
 
-ps5upload ("the Software") is provided solely for **research,
+Play Together ("the Software") is provided solely for **research,
 educational, interoperability, and homebrew development purposes**. It
 is intended for use by developers, security researchers, and hobbyists
 studying the architecture and behaviour of console systems they
@@ -25,11 +25,11 @@ related marks are trademarks of Sony Interactive Entertainment Inc.,
 used here only for identification and descriptive purposes under
 nominative fair use.
 
-Put simply: PS5Upload is an unofficial, independent project. Sony has not made, approved or
-checked it. Names such as PlayStation and PS5 are used only to say what PS5Upload works with.
+Put simply: Play Together is an unofficial, independent project. Sony has not made, approved or
+checked it. Names such as PlayStation and PS5 are used only to say what Play Together works with.
 Other names that appear in the Software (for example Tailscale, GitHub, YouTube, Twitch, Kick,
 Facebook, Ko-fi and the names of games) belong to their owners, and their use does not mean
-that any of them supports or endorses PS5Upload.
+that any of them supports or endorses Play Together.
 
 ## 2. Modified consoles
 
@@ -90,7 +90,7 @@ in any form. Requests for such assistance will be refused. Using the
 Software for infringing purposes is a violation of these terms and is
 entirely the responsibility of the user who does so.
 
-PS5Upload manages your own games, saves and backups. It does not provide, host, sell, link to
+Play Together manages your own games, saves and backups. It does not provide, host, sell, link to
 or help anyone find games or other content they do not own. Features that move files between
 people (such as Share with a friend, Mesh Drive and Play Rooms) are for content you own or have
 the right to share; Share with a friend never sends retail games.
@@ -157,14 +157,14 @@ misbehaves, turn it off (for the USB adapter: turn it off in Settings and unplug
 
 ## 9. Privacy
 
-PS5Upload has no user accounts and collects no usage data (no telemetry, analytics or
+Play Together has no user accounts and collects no usage data (no telemetry, analytics or
 tracking). In short:
 
 - **On your devices.** Your games, files, saves, settings, logs, pairing keys and passwords stay
   on your own computers, phones and PS5s. Logs and job records are kept locally; a bug report
   is a file made on your device, with addresses, serials and keys removed, and it goes only
   where you choose to post it.
-- **Between your own devices.** The app, engine, helper, Minion and PS5Upload Play talk to each
+- **Between your own devices.** The app, host service, helper, Minion and PS5 play app talk to each
   other directly on your network, or over Tailscale if you set it up.
 - **The Play Rooms hub** (hub.phantomptr.com) only helps people connect over the internet. It
   sees the network address of each device that connects, and what a listed room shows: its name,
@@ -189,13 +189,13 @@ tracking). In short:
 ## 10. Third-party software, services and content
 
 The Software can download, send or work with tools, payloads, cheats, artwork and services made
-by other people. They are not part of PS5Upload, are provided by their own authors under their
-own licences and terms, and are used at your own risk. The authors of PS5Upload do not control
+by other people. They are not part of Play Together, are provided by their own authors under their
+own licences and terms, and are used at your own risk. The authors of Play Together do not control
 them and are not responsible for them.
 
 ## 11. Donations
 
-Supporting PS5Upload is voluntary. A donation (on Ko-fi or in crypto) is a gift: it does not buy
+Supporting the project is voluntary. A donation (on Ko-fi or in crypto) is a gift: it does not buy
 anything, unlock any feature, or give any right to support, updates or other services, it
 creates no obligation for either side, and it is not refundable. Ko-fi, PayPal, card providers
 and crypto networks handle the payment under their own terms. Crypto sent to the wrong network
@@ -204,24 +204,26 @@ changed or removed on request.
 
 ## 12. Licences, credits and source code
 
-Play Together is free software under the GNU General Public License v3.0 ([LICENSE](LICENSE)). It
+The host components are free software under the GNU General Public License v3.0 or later
+([LICENSE](LICENSE)). The native PS4 client links libchiaki-ng and is distributed under the GNU
+Affero General Public License v3.0 ([LICENSES/AGPL-3.0.txt](LICENSES/AGPL-3.0.txt)). The project
 includes and builds on other people's open-source work, each under its own licence;
 [LICENSES/](LICENSES/) and the notice files
 ([apps/play/NOTICE.md](apps/play/NOTICE.md), [payload/usbnet/NOTICE.md](payload/usbnet/NOTICE.md),
 [tailnet/NOTICE](tailnet/NOTICE)) list them. The complete source code of every release (the
-apps, the engine and its Docker images, the PS5 helper and payloads, PS5Upload Play and the hub)
+apps, the host service and its Docker images, the PS5 helper and payloads, the PS5 play app and the hub)
 is in this repository at that release's tag; the three git submodules (`third_party/ava1`,
 `third_party/bearssl`, `third_party/lwip`) are fetched with
-`git clone --recursive --branch <tag> https://github.com/phantomptr/ps5upload`.
+`git clone --recursive --branch <tag> https://github.com/xsensenmannx/PlayTogether`.
 
 ## 13. Contact, legal and takedown requests
 
 For legal questions, or if you believe something in this repository, the website or a release
 infringes your rights, write to phantomptr@gmail.com or open an issue at
-<https://github.com/phantomptr/ps5upload/issues> (don't put private details in a public issue).
+<https://github.com/xsensenmannx/PlayTogether/issues> (don't put private details in a public issue).
 Say what the material is, where it is, and why you believe it infringes. Requests are reviewed
 and material is removed or changed where appropriate. Security problems go through
-[SECURITY.md](SECURITY.md). PS5Upload does not host games or other user files; content inside a
+[SECURITY.md](SECURITY.md). Play Together does not host games or other user files; content inside a
 Play Room exists only on the devices in that room.
 
 ## 14. Changes to these terms

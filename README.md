@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/xsensenmannx/PlayTogether/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/xsensenmannx/PlayTogether?display_name=tag&sort=semver&color=4f8cff" /></a>
-  <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0-green" /></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-GPL--3.0_--_AGPL--3.0-green" /></a>
   <img alt="platforms" src="https://img.shields.io/badge/platforms-PS4_·_PS4_Pro_·_PC_·_Android_·_iPhone-lightgrey" />
   <img alt="version" src="https://img.shields.io/badge/console-0.4.4_·_01.07-4f8cff" />
 </p>
@@ -139,8 +139,17 @@ The tester checklist is in
 
 ## Licence
 
-Play Together is distributed under the GNU Affero General Public License v3.0;
-see [LICENSE](LICENSE) and [LICENSES](LICENSES/). The console client links
-libchiaki-ng, and the combined distribution keeps the AGPL obligations of the
-linked library. The CA bundle is the Mozilla CA certificate bundle shipped with
-curl.
+The host components are free software under the GNU General Public License
+v3.0 or later; see [LICENSE](LICENSE). The native PS4 client links
+libchiaki-ng and is distributed under the GNU Affero General Public License
+v3.0; see [LICENSES/AGPL-3.0.txt](LICENSES/AGPL-3.0.txt). The combined
+distribution keeps the AGPL obligations of the linked library. Third-party
+notices and licence texts are in [LICENSES/](LICENSES/). The CA bundle is the
+Mozilla CA certificate bundle shipped with curl.
+
+## Credits
+
+Play Together builds on open-source work by other people: libchiaki-ng for the
+Remote Play streaming code, the OpenOrbis PS4 toolchain, and the libraries and
+assets listed in [LICENSES/](LICENSES/). The full source of every release is in
+this repository at that release's tag.

@@ -3,6 +3,14 @@
 Play Together for PS4 and PS4 Pro. The detailed console changelog is in
 [ps4/CHANGELOG.md](ps4/CHANGELOG.md).
 
+## Unreleased
+
+- Licence and credits are now consistent: the host components are
+  GPL-3.0-or-later, and the native PS4 client is AGPL-3.0 because it links
+  libchiaki-ng.
+- The legal notice, licence overview and source links use the Play Together
+  name and the current repository.
+
 ## 0.4.4
 
 - Clearer host wording in the join screen and games-library errors.
