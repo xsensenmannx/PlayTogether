@@ -1,0 +1,2042 @@
+//! FTP and FTPS (explicit TLS) servers through [`RemoteFs`], on `suppaftp`.
+//!
+//! One control session serves listing; an opened file keeps a few sessions of its own, since
+//! FTP reads one transfer at a time per session and a streamed install asks for several ranges
+//! at once. A positioned read is `REST <offset>` + `RETR`, cut short with `ABOR` once enough
+//! bytes have arrived.
+//!
+//! FTPS certificates are trusted on first use, like SFTP host keys: most home NAS boxes use a
+//! self-signed certificate, which no certificate authority would vouch for.
+
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::UNIX_EPOCH;
+
+use suppaftp::list::ListParser;
+use suppaftp::tokio::AsyncRustlsFtpStream as Ftp;
+use suppaftp::types::FileType;
+use suppaftp::FtpError;
+use tokio::io::AsyncReadExt;
+use tokio::sync::Mutex;
+
+use super::host_key;
+use super::store::{Connection, Secret};
+use super::{Entry, Page, RemoteError, RemoteFile, RemoteFs};
+
+/// Most sessions one open file keeps for concurrent reads.
+const READ_SESSIONS: usize = 4;
+/// Longest wait for any one server step (connect, sign-in, a listing, a read). A server that
+/// goes quiet must fail the job, not freeze it.
+const STEP: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest wait for a server to confirm a file once all of it was sent.
+const PUT_COMMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// `fut`, or an error once the server has been silent for [`STEP`].
+async fn timed<T>(
+    host: &str,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, RemoteError>>,
+) -> Result<T, RemoteError> {
+    tokio::time::timeout(STEP, fut).await.unwrap_or_else(|_| {
+        Err(RemoteError::Io(format!(
+            "{host}: no answer to {what} after 30 s"
+        )))
+    })
+}
+
+/// A listing line the library refused, read for its name, kind and size alone. None when it isn't
+/// a line of a listing at all.
+fn plain_listing_line(line: &str, mlsd: bool) -> Option<Entry> {
+    if mlsd {
+        let (facts, name) = line.split_once(' ')?;
+        let fact = |key: &str| {
+            facts.split(';').find_map(|f| {
+                let (k, v) = f.split_once('=')?;
+                k.eq_ignore_ascii_case(key).then_some(v)
+            })
+        };
+        let kind = fact("type")?.to_ascii_lowercase();
+        if kind == "cdir" || kind == "pdir" || name.is_empty() {
+            return None;
+        }
+        let is_dir = kind == "dir";
+        return Some(Entry {
+            name: name.to_string(),
+            is_dir,
+            size: if is_dir {
+                0
+            } else {
+                fact("size").and_then(|v| v.parse().ok()).unwrap_or(0)
+            },
+            mtime: None,
+        });
+    }
+    if let Some(e) = plain_dos_line(line) {
+        return Some(e);
+    }
+    // `ls -l`: mode, links, owner, [group], size, three parts of a date, then the name, which may
+    // hold any spaces. Split by hand, so the name comes out as it is.
+    let mut rest = line.trim_start();
+    // Seven fields are there with or without a group; what follows is the time and the name,
+    // or with no group the name already. (Eight were asked for whatever the line: a name with
+    // no space in it on a server with no group column has no eighth, and the file was not
+    // listed; and its name was then looked for by its first word, found in an earlier field.)
+    let mut fields: Vec<&str> = Vec::with_capacity(7);
+    while fields.len() < 7 {
+        let end = rest.find(char::is_whitespace)?;
+        fields.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    let mode = fields[0];
+    if mode.len() < 10 || !matches!(mode.as_bytes()[0], b'-' | b'd' | b'l') {
+        return None;
+    }
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (size, name) = if numeric(fields[4]) {
+        let end = rest.find(char::is_whitespace)?;
+        (fields[4], rest[end..].trim_start())
+    } else if numeric(fields[3]) {
+        // No group column: the date ends a field sooner, and the name follows it.
+        (fields[3], rest)
+    } else {
+        return None;
+    };
+    let name = name.split(" -> ").next().unwrap_or(name).trim_end();
+    if name.is_empty() {
+        return None;
+    }
+    let is_dir = mode.starts_with('d');
+    Some(Entry {
+        name: name.to_string(),
+        is_dir,
+        size: if is_dir { 0 } else { size.parse().unwrap_or(0) },
+        mtime: None,
+    })
+}
+
+/// A Windows (IIS) `DIR` line the library refuses: it reads only `MM-DD-YY  HH:MMAM`, and IIS set
+/// to four-digit years or a 24-hour clock writes `11-06-2026  14:00`. Date, time, an optional
+/// AM/PM, then `<DIR>` or the size (commas allowed), then the name, spaces and all.
+fn plain_dos_line(line: &str) -> Option<Entry> {
+    fn token(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start();
+        let end = s.find(char::is_whitespace)?;
+        Some((&s[..end], &s[end..]))
+    }
+    let (date, rest) = token(line)?;
+    let parts: Vec<&str> = date.split(['-', '/', '.']).collect();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if parts.len() != 3 || !parts.iter().all(|p| digits(p) && p.len() <= 4) {
+        return None;
+    }
+    let (time, mut rest) = token(rest)?;
+    let time_core = time.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let (h, m) = time_core.split_once(':')?;
+    if !digits(h) || !digits(m) {
+        return None;
+    }
+    if let Some((ampm, after)) = token(rest) {
+        if ampm.eq_ignore_ascii_case("AM") || ampm.eq_ignore_ascii_case("PM") {
+            rest = after;
+        }
+    }
+    let (size, rest) = token(rest)?;
+    let name = rest.trim_start().trim_end_matches(['\r', '\n']);
+    if name.is_empty() {
+        return None;
+    }
+    let is_dir = size.eq_ignore_ascii_case("<DIR>");
+    let bytes: String = size.chars().filter(|c| *c != ',' && *c != '.').collect();
+    if !is_dir && !digits(&bytes) {
+        return None;
+    }
+    Some(Entry {
+        name: name.to_string(),
+        is_dir,
+        size: if is_dir {
+            0
+        } else {
+            bytes.parse().unwrap_or(0)
+        },
+        mtime: None,
+    })
+}
+
+/// The most links of one folder whose real size is asked for (one command each).
+const MAX_LINKS_SIZED: usize = 64;
+
+/// The names in a listing that are symbolic links. A link's listed size is the link's own (the
+/// length of the path it holds), not its file's: an upload planned with it sent that many bytes
+/// of the file and ended as done.
+fn listed_links(lines: &[String], mlsd: bool) -> Vec<String> {
+    let is_link = |line: &str| {
+        if mlsd {
+            let facts = line.split_once(' ').map_or(line, |(facts, _)| facts);
+            facts.split(';').any(|f| {
+                let f = f.to_ascii_lowercase();
+                f.starts_with("type=") && (f.contains("symlink") || f.contains("slink"))
+            })
+        } else {
+            let mode = line.split_whitespace().next().unwrap_or("");
+            mode.len() >= 10 && mode.starts_with('l')
+        }
+    };
+    lines
+        .iter()
+        .filter(|l| is_link(l))
+        // The name as the listing's entry has it.
+        .filter_map(|l| parse_listing(std::slice::from_ref(l), mlsd).pop())
+        .map(|e| e.name)
+        .collect()
+}
+
+/// Turn a directory listing into entries: MLSD lines when the server speaks it, else the
+/// Unix `ls -l` or Windows `DIR` lines `LIST` returns. `.` and `..` are dropped.
+pub fn parse_listing(lines: &[String], mlsd: bool) -> Vec<Entry> {
+    let mut unread = 0usize;
+    let mut out: Vec<Entry> = lines
+        .iter()
+        .filter_map(|l| {
+            let parsed = if mlsd {
+                ListParser::parse_mlsd(l).ok()
+            } else {
+                ListParser::parse_posix(l)
+                    .or_else(|_| ListParser::parse_dos(l))
+                    .ok()
+            };
+            let Some(f) = parsed else {
+                // The library wants a date it can read (an English month, a real day), and a line
+                // it refuses was a file that just wasn't there: name and size are all we need.
+                let e = plain_listing_line(l, mlsd);
+                if e.is_none() && !l.trim().is_empty() && !l.starts_with("total ") {
+                    unread += 1;
+                }
+                return e.filter(|e| e.name != "." && e.name != "..");
+            };
+            let name = f.name().to_string();
+            if name.is_empty() || name == "." || name == ".." {
+                return None;
+            }
+            let is_dir = f.is_directory();
+            Some(Entry {
+                name,
+                is_dir,
+                size: if is_dir { 0 } else { f.size() as u64 },
+                mtime: f
+                    .modified()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs() as i64)
+                    .filter(|t| *t > 0),
+            })
+        })
+        .collect();
+    if unread > 0 {
+        crate::log_warn!(
+            "remote ftp: {unread} listing lines could not be read, so those files don't show"
+        );
+    }
+    out.sort_by_key(|e| e.name.to_lowercase());
+    out
+}
+
+#[derive(Clone)]
+struct Target {
+    conn: Connection,
+    secret: Secret,
+    tls: bool,
+}
+
+fn addr_of(conn: &Connection) -> String {
+    let h = conn
+        .host
+        .trim()
+        .trim_start_matches("ftp://")
+        .trim_start_matches("ftps://");
+    let h = h.split('/').next().unwrap_or(h);
+    host_port(h, conn.port)
+}
+
+/// `host:port` for a dialer: a bare IPv6 address gets its brackets, an already
+/// bracketed one keeps them (and loses any port typed after them), anything
+/// else loses a typed port in favour of the saved one.
+pub(crate) fn host_port(h: &str, port: u16) -> String {
+    if h.starts_with('[') {
+        let end = h.find(']').map(|i| i + 1).unwrap_or(h.len());
+        format!("{}:{port}", &h[..end])
+    } else if h.matches(':').count() > 1 {
+        format!("[{h}]:{port}")
+    } else {
+        format!("{}:{port}", h.split(':').next().unwrap_or(h))
+    }
+}
+
+fn map_err(host: &str, e: FtpError) -> RemoteError {
+    match &e {
+        FtpError::ConnectionError(_) => RemoteError::Unreachable(format!("{host}: {e}")),
+        FtpError::UnexpectedResponse(r) => {
+            let code = r.status.code();
+            let body = String::from_utf8_lossy(&r.body).trim().to_string();
+            match code {
+                530 | 331 | 332 => RemoteError::Auth(body),
+                550 => RemoteError::NotFound(body),
+                421 | 425 | 426 => RemoteError::Io(body),
+                _ => RemoteError::Io(body),
+            }
+        }
+        _ => RemoteError::Io(e.to_string()),
+    }
+}
+
+/// A certificate verifier that accepts exactly the fingerprint the user accepted, and records
+/// the one it was shown so an unknown or changed certificate can be offered for acceptance.
+#[derive(Debug)]
+struct Tofu {
+    accepted: Option<String>,
+    seen: Arc<StdMutex<Option<String>>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for Tofu {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let fp = host_key::fingerprint(end_entity.as_ref());
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp.clone());
+        if self.accepted.as_deref() == Some(fp.as_str()) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "server certificate not accepted".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// The fingerprint of the certificate a TLS server at `addr` (`host:port`) shows. The handshake
+/// stops there, before anything is sent.
+pub(super) async fn certificate_fingerprint(addr: &str) -> Result<String, RemoteError> {
+    let seen = Arc::new(StdMutex::new(None));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| RemoteError::Io(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Tofu {
+            accepted: None,
+            seen: Arc::clone(&seen),
+            provider,
+        }))
+        .with_no_client_auth();
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let name = rustls::pki_types::ServerName::try_from(host)
+        .map_err(|e| RemoteError::Io(format!("{addr}: {e}")))?;
+    let attempt = async {
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| RemoteError::Unreachable(format!("{addr}: {e}")))?;
+        // It fails at the verifier, on purpose: all this wants is what it was shown.
+        let _ = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await;
+        Ok(())
+    };
+    tokio::time::timeout(STEP, attempt)
+        .await
+        .map_err(|_| RemoteError::Io(format!("{addr}: no answer to TLS after 30 s")))??;
+    let shown = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    shown.ok_or_else(|| RemoteError::Io(format!("{addr}: the server showed no certificate")))
+}
+
+/// The port implicit FTPS listens on: TLS from the first byte, where other ports start in the
+/// clear and ask for it.
+const IMPLICIT_FTPS_PORT: u16 = 990;
+
+async fn sign_in(t: &Target) -> Result<Ftp, RemoteError> {
+    let addr = addr_of(&t.conn);
+    let seen: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let connector = |seen: &Arc<StdMutex<Option<String>>>| -> Result<_, RemoteError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // TLS 1.2: vsftpd (behind many NAS FTP servers) requires each data connection to resume
+        // the control connection's TLS session, and that check fails under TLS 1.3 — curl
+        // cannot list such a server either. Resumption under 1.2 satisfies it.
+        let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .map_err(|e| RemoteError::Io(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Tofu {
+                accepted: t.conn.host_key.clone(),
+                seen: Arc::clone(seen),
+                provider,
+            }))
+            .with_no_client_auth();
+        Ok(suppaftp::tokio::AsyncRustlsConnector::from(
+            tokio_rustls::TlsConnector::from(Arc::new(config)),
+        ))
+    };
+    let domain = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(&addr);
+    let domain = domain
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    // What a failed handshake means: a certificate to accept, or just a failure.
+    let tls_failed = |e: FtpError| {
+        let shown = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match shown {
+            Some(fp) => host_key::check_host_key(t.conn.host_key.as_deref(), &fp)
+                .err()
+                .unwrap_or_else(|| RemoteError::Io(e.to_string())),
+            None => RemoteError::Io(format!("TLS: {e}")),
+        }
+    };
+    let implicit = t.tls && t.conn.port == IMPLICIT_FTPS_PORT;
+    let mut ftp = if implicit {
+        let connecting = Ftp::connect_secure_implicit(addr.as_str(), connector(&seen)?, &domain);
+        tokio::time::timeout(STEP, connecting)
+            .await
+            .map_err(|_| RemoteError::Unreachable(format!("{addr}: no answer after 30 s")))?
+            .map_err(tls_failed)?
+    } else {
+        timed(&addr, "connecting", async {
+            Ftp::connect(addr.as_str())
+                .await
+                .map_err(|e| RemoteError::Unreachable(format!("{addr}: {e}")))
+        })
+        .await?
+    };
+    // A NAS behind a router often names its private address for passive data; use the one
+    // we connected to instead.
+    ftp.set_passive_nat_workaround(true);
+    // Names go both ways as the server's bytes: one that is not UTF-8 (Latin-1 from an older
+    // system) read as lossy UTF-8 could not be asked for again, so the file failed to open.
+    ftp.set_encoding(super::name_bytes::Lossless).await;
+    if implicit {
+        // The library secures only the control connection here; the data connections want this.
+        for command in ["PBSZ 0", "PROT P"] {
+            timed(&addr, "securing data", async {
+                ftp.custom_command(command, &[suppaftp::Status::CommandOk])
+                    .await
+                    .map_err(|e| map_err(&addr, e))
+            })
+            .await?;
+        }
+    }
+    if t.tls && !implicit {
+        let secured = tokio::time::timeout(STEP, ftp.into_secure(connector(&seen)?, &domain))
+            .await
+            .map_err(|_| RemoteError::Io(format!("{addr}: no answer to TLS after 30 s")))?;
+        ftp = secured.map_err(tls_failed)?;
+    }
+    let (user, pass) = if t.conn.user.is_empty() {
+        ("anonymous".to_string(), "anonymous@".to_string())
+    } else {
+        let pass = match &t.secret {
+            Secret::Password { password } => password.clone(),
+            _ => String::new(),
+        };
+        (t.conn.user.clone(), pass)
+    };
+    timed(&addr, "sign-in", async {
+        ftp.login(user.as_str(), pass.as_str())
+            .await
+            .map_err(|e| match map_err(&addr, e) {
+                RemoteError::Io(m) => RemoteError::Auth(m),
+                other => other,
+            })?;
+        ftp.transfer_type(FileType::Binary)
+            .await
+            .map_err(|e| map_err(&addr, e))
+    })
+    .await?;
+    Ok(ftp)
+}
+
+pub struct FtpFs {
+    /// (sign-ins, listings) so far — tests read them to catch per-file round trips.
+    counts: Arc<(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    )>,
+    target: Target,
+    host: String,
+    /// What paths are under: the folder the server signs in to, so "/" is the user's own folder
+    /// even on a server that does not confine them to it; or "" for a connection from the
+    /// server's `/` (`Connection::from_root`).
+    home: String,
+    /// The folder the server signs in to.
+    login: String,
+    readers: Readers,
+    /// The server lists with MLSD (from FEAT). Asked once: on FTPS a command the server rejects
+    /// leaves the data connection's TLS handshake waiting forever, so trying MLSD and falling
+    /// back is not an option there.
+    mlsd: bool,
+    session: Mutex<Ftp>,
+    /// Set while an upload holds `session` (FTP has one transfer per session): a listing then
+    /// goes over a read session instead of waiting for the whole file.
+    writing: std::sync::atomic::AtomicBool,
+    pages: super::Pages,
+}
+
+/// A file being written over STOR, holding the session it was started on. A failed or given-up
+/// write drops the data connection, which the session remembers: its next command reads the
+/// reply first.
+struct FtpWriter<'a> {
+    _session: tokio::sync::MutexGuard<'a, Ftp>,
+    _writing: Writing<'a>,
+    stream: suppaftp::tokio::TransferStream<suppaftp::tokio::AsyncRustlsStream>,
+    host: String,
+    path: String,
+}
+
+#[async_trait::async_trait]
+impl super::RemoteWriter for FtpWriter<'_> {
+    async fn write(&mut self, data: &[u8]) -> Result<(), RemoteError> {
+        super::write_all_to(&mut self.stream, data, &self.path)
+            .await
+            .map_err(|e| RemoteError::Io(format!("{}: {e}", self.host)))
+    }
+
+    async fn finish(self: Box<Self>) -> Result<(), RemoteError> {
+        let (host, path) = (self.host, self.path);
+        // The server answers once the file is on its disk, which a slow NAS takes a while over.
+        tokio::time::timeout(PUT_COMMIT, self.stream.finish())
+            .await
+            .map_err(|_| RemoteError::Io(format!("{host}: no answer after writing {path}")))?
+            .map_err(|e| map_err(&host, e))
+    }
+
+    async fn abort(self: Box<Self>) {}
+}
+
+/// [`FtpFs::writing`] while a writer lives: cleared when it goes, however it goes.
+struct Writing<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `path` ("/games/x") under `home` ("/ftp/t") on the server.
+pub(crate) fn under(home: &str, path: &str) -> String {
+    let home = home.trim_end_matches('/');
+    let rest = path.trim_start_matches('/');
+    match (home.is_empty(), rest.is_empty()) {
+        (true, true) => "/".into(),
+        (true, false) => format!("/{rest}"),
+        (false, true) => home.to_string(),
+        (false, false) => format!("{home}/{rest}"),
+    }
+}
+
+impl FtpFs {
+    #[cfg(test)]
+    pub fn counters(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.counts.0.load(SeqCst), self.counts.1.load(SeqCst))
+    }
+
+    pub async fn connect(
+        conn: &Connection,
+        secret: &Secret,
+        tls: bool,
+    ) -> Result<Self, RemoteError> {
+        let target = Target {
+            conn: conn.clone(),
+            secret: secret.clone(),
+            tls,
+        };
+        let mut session = sign_in(&target).await?;
+        let host = addr_of(conn);
+        // Both answers are waited for no longer than any other step: a server that takes the
+        // sign-in and then says nothing held "Test connection" open for good.
+        let login = tokio::time::timeout(STEP, session.pwd())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| "/".into());
+        let home = if conn.from_root {
+            String::new()
+        } else {
+            login.clone()
+        };
+        let mlsd = tokio::time::timeout(STEP, session.feat())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|f| {
+                f.keys()
+                    .any(|k| k.eq_ignore_ascii_case("MLSD") || k.eq_ignore_ascii_case("MLST"))
+            })
+            .unwrap_or(false);
+        crate::log_info!("remote ftp: signed in to {host} tls={tls}");
+        Ok(Self {
+            counts: Arc::new((1.into(), 0.into())),
+            target,
+            host,
+            home,
+            login,
+            readers: Arc::new(Mutex::new(Vec::new())),
+            mlsd,
+            session: Mutex::new(session),
+            writing: Default::default(),
+            pages: Default::default(),
+        })
+    }
+
+    /// SIZE, then MDTM, on one exact path.
+    async fn probe(&self, path: &str) -> Probe {
+        let full = under(&self.home, path);
+        let mut s = self.session.lock().await;
+        let size = tokio::time::timeout(STEP, s.size(full.as_str())).await;
+        let size_absent = match size {
+            Ok(Ok(n)) => return Probe::Present(Some(n as u64)),
+            Ok(Err(FtpError::UnexpectedResponse(r))) => r.status.code() == 550,
+            _ => false,
+        };
+        match tokio::time::timeout(STEP, s.mdtm(full.as_str())).await {
+            Ok(Ok(_)) => Probe::Present(None),
+            Ok(Err(FtpError::UnexpectedResponse(r))) if r.status.code() == 550 => Probe::Absent,
+            _ if size_absent => Probe::Absent,
+            _ => Probe::Unknown,
+        }
+    }
+
+    async fn entries(&self, path: &str) -> Result<Vec<Entry>, RemoteError> {
+        let dir = under(&self.home, path);
+        let dir = dir.as_str();
+        self.counts
+            .1
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // An upload holds the session for its whole file: a listing meanwhile (the user
+        // browsing the server) goes over a read session rather than wait for it to end.
+        if self.writing.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut side = self.side_session().await?;
+            let listed = self.list_on(&mut side.ftp, dir).await;
+            if listed.is_ok() {
+                let mut idle = self.readers.lock().await;
+                if idle.len() < READ_SESSIONS {
+                    idle.push(side);
+                }
+            }
+            return listed;
+        }
+        let mut s = self.session.lock().await;
+        self.list_on(&mut s, dir).await
+    }
+
+    /// Whether the server path `full` is a folder, asked by entering it. CWD names one exact
+    /// folder: no server reads its argument as a pattern, so a folder that is not there cannot
+    /// answer as an empty one (which LIST of its path can, on a server that globs). `None` when
+    /// the answer says neither (no answer, or one other than success and 550).
+    async fn folder_there(&self, full: &str) -> Option<bool> {
+        let mut s = self.session.lock().await;
+        cwd_says(&mut s, full).await
+    }
+
+    /// A read session with no transfer open, or a new sign-in.
+    async fn side_session(&self) -> Result<Session, RemoteError> {
+        {
+            let mut idle = self.readers.lock().await;
+            if let Some(i) = idle.iter().position(|s| s.open.is_none()) {
+                return Ok(idle.swap_remove(i));
+            }
+        }
+        self.counts
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Session {
+            ftp: sign_in(&self.target).await?,
+            open: None,
+        })
+    }
+
+    /// The listing of `dir` (a server path) over the session `s`.
+    async fn list_on(&self, s: &mut Ftp, dir: &str) -> Result<Vec<Entry>, RemoteError> {
+        let host = self.host.as_str();
+        let mlsd = self.mlsd;
+        timed(host, "a folder listing", async move {
+            // Into the folder, then list it with no argument (as FileZilla does): many servers
+            // (Pure-FTPd, a Keenetic router's) read a LIST/MLSD argument as a pattern, so a
+            // folder named "[PS5] Hellblade [RUS text, …]" listed by its path matched nothing
+            // and showed empty (Discord: its .ffpfsc showed over SMB, not FTP). Every
+            // other command here names an absolute path, so the working folder is free to move.
+            //
+            // A folder the server won't enter is listed by its path, for a server that takes
+            // CWD badly. But a server that globs answers a missing path with an empty listing
+            // and success: from that alone a folder that is not there read as there and empty
+            // (and a failed MKD as made). So once CWD has said 550, only a listing with
+            // something in it shows the folder is there, and a path that is a pattern (`*`,
+            // `?`, `[`) is not listed at all: it could match some other name.
+            let here = cwd_says(s, dir).await;
+            let not_there = || RemoteError::NotFound(format!("{dir} not found"));
+            if here == Some(false) && dir.contains(['*', '?', '[']) {
+                return Err(not_there());
+            }
+            let arg = if here == Some(true) { None } else { Some(dir) };
+            let listed = if mlsd {
+                s.mlsd(arg).await
+            } else {
+                s.list(arg).await
+            };
+            match listed {
+                Ok(lines) => {
+                    let mut entries = parse_listing(&lines, mlsd);
+                    if here == Some(false) && entries.is_empty() {
+                        return Err(not_there());
+                    }
+                    // A link to a file is listed with the file's size, which SIZE gives (it
+                    // follows the link). A link to a folder, or a server without SIZE, stays
+                    // as listed.
+                    let links = listed_links(&lines, mlsd);
+                    for name in links.iter().take(MAX_LINKS_SIZED) {
+                        let full = format!("{}/{name}", dir.trim_end_matches('/'));
+                        let Ok(size) = s.size(full.as_str()).await else {
+                            continue;
+                        };
+                        let link = entries.iter_mut().find(|e| !e.is_dir && &e.name == name);
+                        if let Some(e) = link {
+                            e.size = size as u64;
+                        }
+                    }
+                    Ok(entries)
+                }
+                Err(FtpError::UnexpectedResponse(r)) if r.status.code() == 550 => {
+                    Err(RemoteError::NotFound(format!("{dir} not found")))
+                }
+                Err(e) => Err(map_err(host, e)),
+            }
+        })
+        .await
+    }
+}
+
+/// What CWD into the server path `full` says over `s`: `Some(true)` it is a folder,
+/// `Some(false)` the server answered 550 (no such folder, or not one), `None` anything else.
+async fn cwd_says(s: &mut Ftp, full: &str) -> Option<bool> {
+    match tokio::time::timeout(STEP, s.cwd(full)).await {
+        Ok(Ok(())) => Some(true),
+        Ok(Err(FtpError::UnexpectedResponse(r))) if r.status.code() == 550 => Some(false),
+        _ => None,
+    }
+}
+
+/// What SIZE and MDTM say about one exact path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Probe {
+    /// A file is there (with its size when SIZE gave one).
+    Present(Option<u64>),
+    /// Both answered "no such file" (550).
+    Absent,
+    /// The server answers neither command: only the listing can tell.
+    Unknown,
+}
+
+/// (parent folder, name) of a server path without a trailing `/`.
+fn split_parent(p: &str) -> (&str, &str) {
+    let (parent, name) = p.rsplit_once('/').unwrap_or(("", p));
+    (if parent.is_empty() { "/" } else { parent }, name)
+}
+
+/// Whether a rename may go to `to` (`name` in a folder whose listing is `listing`): only when
+/// the folder could be listed (a folder that cannot be is no proof the name is free), no entry
+/// in it has the name in any case (a case-insensitive server would replace it), and the exact
+/// path probes as absent (a listing can hide dot-files).
+pub(crate) fn target_free(
+    to: &str,
+    name: &str,
+    listing: Result<Vec<Entry>, RemoteError>,
+    probe: Probe,
+) -> Result<(), RemoteError> {
+    let entries = match listing {
+        Ok(v) => v,
+        Err(RemoteError::NotFound(m)) => {
+            return Err(RemoteError::NotFound(format!(
+                "no folder for {to}, so it cannot be checked ({m})"
+            )))
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(e) = entries
+        .iter()
+        .find(|e| e.name == name || e.name.to_lowercase() == name.to_lowercase())
+    {
+        return Err(RemoteError::Exists(format!(
+            "{to} is taken (by {})",
+            e.name
+        )));
+    }
+    match probe {
+        Probe::Present(_) => Err(RemoteError::Exists(format!("{to} already exists"))),
+        Probe::Absent | Probe::Unknown => Ok(()),
+    }
+}
+
+/// A transfer left open mid-file: the stream, the file it reads, and how far it has got.
+type OpenTransfer = (
+    suppaftp::tokio::TransferStream<suppaftp::tokio::AsyncRustlsStream>,
+    String,
+    u64,
+);
+
+/// A signed-in session for reads, perhaps partway through reading a file.
+struct Session {
+    ftp: Ftp,
+    open: Option<OpenTransfer>,
+}
+
+/// The read sessions of one connection, shared by every file opened on it: a packed folder
+/// upload opens thousands of small files, and one sign-in each would be slow and trip a NAS's
+/// per-address connection limit.
+type Readers = Arc<Mutex<Vec<Session>>>;
+
+struct FtpFile {
+    counts: Arc<(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    )>,
+    target: Target,
+    host: String,
+    path: String,
+    size: u64,
+    idle: Readers,
+}
+
+impl FtpFile {
+    /// A session to read at `offset`: one whose open transfer is exactly there (reading front
+    /// to back keeps one transfer going), else an idle one, else a new sign-in. A session
+    /// parked elsewhere in the file is closed rather than aborted — servers answer ABOR in too
+    /// many different ways to leave the connection usable afterwards.
+    async fn session_at(&self, offset: u64) -> Result<Session, RemoteError> {
+        {
+            let mut idle = self.idle.lock().await;
+            if let Some(i) = idle.iter().position(|s| {
+                s.open
+                    .as_ref()
+                    .is_some_and(|(_, p, at)| *p == self.path && *at == offset)
+            }) {
+                return Ok(idle.swap_remove(i));
+            }
+            if let Some(i) = idle.iter().position(|s| s.open.is_none()) {
+                return Ok(idle.swap_remove(i));
+            }
+            if idle.len() >= READ_SESSIONS {
+                idle.remove(0);
+            }
+        }
+        self.counts
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Session {
+            ftp: sign_in(&self.target).await?,
+            open: None,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl RemoteFile for FtpFile {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    async fn read_at(&self, offset: u64, len: u64) -> Result<Vec<u8>, RemoteError> {
+        if offset >= self.size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let len = len.min(self.size - offset);
+        let mut s = self.session_at(offset).await?;
+        let mut stream = match s.open.take() {
+            Some((stream, _, _)) => stream,
+            None => {
+                let (ftp, path, host) = (&mut s.ftp, self.path.as_str(), self.host.as_str());
+                // On a 32-bit build (Android armv7) `as usize` cut an offset past 4 GiB short: the
+                // read then came from the wrong place in the file with no error.
+                let at = usize::try_from(offset).map_err(|_| {
+                    RemoteError::Unsupported(format!(
+                        "This device can't read an FTP file past 4 GiB (offset {offset})"
+                    ))
+                })?;
+                timed(host, "a read", async move {
+                    ftp.resume_transfer(at)
+                        .await
+                        .map_err(|e| map_err(host, e))?;
+                    ftp.retr_as_stream(path).await.map_err(|e| map_err(host, e))
+                })
+                .await?
+            }
+        };
+        let mut out = vec![0u8; len as usize];
+        let mut got = 0usize;
+        while got < out.len() {
+            let n = tokio::time::timeout(STEP, stream.read(&mut out[got..]))
+                .await
+                .map_err(|_| RemoteError::Io(format!("{}: the read stalled for 30 s", self.host)))?
+                .map_err(|e| RemoteError::Io(format!("{}: {e}", self.host)))?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        out.truncate(got);
+        let at = offset + got as u64;
+        if at >= self.size {
+            // The whole rest of the file came through: the transfer ends cleanly. The bytes are
+            // all here, so a server that never says so (its control connection went quiet
+            // during a long file and a router dropped it) costs this session, not the read:
+            // waited for without a limit, the copy sat at 100% and could not be stopped.
+            if !matches!(tokio::time::timeout(STEP, stream.finish()).await, Ok(Ok(_))) {
+                return Ok(out);
+            }
+        } else if (got as u64) < len {
+            // The data connection ended before the file did (dropped by the server or a router):
+            // it has nothing more to give, so the next read starts a fresh transfer from `at`.
+            return Ok(out);
+        } else {
+            s.open = Some((stream, self.path.clone(), at));
+        }
+        let mut idle = self.idle.lock().await;
+        if idle.len() < READ_SESSIONS {
+            idle.push(s);
+        }
+        Ok(out)
+    }
+}
+
+#[async_trait::async_trait]
+impl RemoteFs for FtpFs {
+    fn login_dir(&self) -> Option<String> {
+        Some(self.login.clone())
+    }
+
+    async fn list(&self, path: &str, cursor: Option<String>) -> Result<Page, RemoteError> {
+        self.pages.page(path, cursor, || self.entries(path)).await
+    }
+
+    async fn stat(&self, path: &str) -> Result<Entry, RemoteError> {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Ok(Entry {
+                name: String::new(),
+                is_dir: true,
+                size: 0,
+                mtime: None,
+            });
+        }
+        let (parent, name) = split_parent(trimmed);
+        if let Some(e) = self
+            .entries(parent)
+            .await?
+            .into_iter()
+            .find(|e| e.name == name)
+        {
+            return Ok(e);
+        }
+        // Not in the listing is not proof of absence: LIST hides dot-files on many servers.
+        match self.probe(trimmed).await {
+            Probe::Present(size) => Ok(Entry {
+                name: name.to_string(),
+                is_dir: false,
+                size: size.unwrap_or(0),
+                mtime: None,
+            }),
+            _ => Err(RemoteError::NotFound(format!("{path} not found"))),
+        }
+    }
+
+    async fn open(&self, path: &str) -> Result<Arc<dyn RemoteFile>, RemoteError> {
+        // SIZE answers in one command; listing the parent folder for every file opened is
+        // what made a packed upload of thousands of small files crawl. A server without SIZE
+        // (or a folder, which SIZE refuses) falls back to the listing.
+        let full = under(&self.home, path);
+        let sized = {
+            let mut s = self.session.lock().await;
+            let host = self.host.as_str();
+            timed(host, "a file size", async {
+                s.size(full.as_str()).await.map_err(|e| map_err(host, e))
+            })
+            .await
+        };
+        let size = match sized {
+            Ok(n) => n as u64,
+            Err(_) => {
+                let e = self.stat(path).await?;
+                if e.is_dir {
+                    return Err(RemoteError::NotFound(format!("{path} is a folder")));
+                }
+                e.size
+            }
+        };
+        Ok(Arc::new(FtpFile {
+            counts: Arc::clone(&self.counts),
+            target: self.target.clone(),
+            host: self.host.clone(),
+            path: under(&self.home, path),
+            size,
+            idle: Arc::clone(&self.readers),
+        }))
+    }
+
+    async fn walk_until(
+        &self,
+        path: &str,
+        limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<(String, Entry)>, RemoteError> {
+        let mut out = Vec::new();
+        let mut stack = vec![String::new()];
+        while let Some(rel) = stack.pop() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(super::walk_cancelled());
+            }
+            let dir = if rel.is_empty() {
+                path.to_string()
+            } else {
+                format!("{}/{rel}", path.trim_end_matches('/'))
+            };
+            for e in self.entries(&dir).await? {
+                let child = if rel.is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{rel}/{}", e.name)
+                };
+                if e.is_dir {
+                    stack.push(child);
+                } else {
+                    out.push((child, e));
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    async fn create_dir(&self, path: &str) -> Result<(), RemoteError> {
+        let full = under(&self.home, path);
+        let made = {
+            let mut s = self.session.lock().await;
+            let host = self.host.as_str();
+            timed(host, "making a folder", async {
+                s.mkdir(full.as_str()).await.map_err(|e| map_err(host, e))
+            })
+            .await
+        };
+        // Whether the folder is there is asked by entering it, never by listing it: a server
+        // that reads a LIST argument as a pattern lists a folder that is not there as empty,
+        // which made a failed MKD read as success.
+        match made {
+            // Made, the server says: there, as far as anyone can tell, unless entering it says
+            // it is not.
+            Ok(()) => match self.folder_there(&full).await {
+                Some(false) => Err(RemoteError::Io(format!(
+                    "the server said it made the folder {path}, but it is not there"
+                ))),
+                _ => Ok(()),
+            },
+            // MKD answers 550 (or 521) for a name already taken; whether that is a folder
+            // (fine) or a file (not) only a look can tell.
+            Err(e @ (RemoteError::NotFound(_) | RemoteError::Io(_))) => {
+                match self.folder_there(&full).await {
+                    Some(true) => Ok(()),
+                    // Not a folder: a file by that name, or nothing (the MKD failed).
+                    Some(false) => match self.stat(path).await {
+                        Ok(st) if !st.is_dir => {
+                            Err(RemoteError::Exists(format!("{path} is a file")))
+                        }
+                        _ => Err(e),
+                    },
+                    // A server that answers CWD neither way: the parent's listing, which shows
+                    // a folder only when it really holds one (a missing one is not in it).
+                    None => match self.stat(path).await {
+                        Ok(st) if st.is_dir => Ok(()),
+                        Ok(_) => Err(RemoteError::Exists(format!("{path} is a file"))),
+                        Err(_) => Err(e),
+                    },
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// RNFR/RNTO replaces an existing target on many servers (vsftpd and ProFTPD among them),
+    /// so the target is looked up first and a taken name refused. Something that appears at
+    /// `to` between that look and the RNTO (a few milliseconds) would still be replaced: FTP
+    /// has no rename that refuses on its own.
+    async fn rename(&self, from: &str, to: &str) -> Result<(), RemoteError> {
+        let trimmed = to.trim_end_matches('/');
+        let (parent, name) = split_parent(trimmed);
+        let listing = self.entries(parent).await;
+        let probe = if listing.is_ok() {
+            self.probe(trimmed).await
+        } else {
+            Probe::Unknown
+        };
+        target_free(to, name, listing, probe)?;
+        let (src, dst) = (under(&self.home, from), under(&self.home, to));
+        let mut s = self.session.lock().await;
+        let host = self.host.as_str();
+        timed(host, "a rename", async {
+            s.rename(src.as_str(), dst.as_str())
+                .await
+                .map_err(|e| map_err(host, e))
+        })
+        .await
+    }
+
+    /// STOR in binary mode on the shared session: no limit on the whole file (a game file takes
+    /// minutes), only on a server that stops taking bytes. A failed or cancelled write drops the
+    /// data connection, which the session remembers: its next command reads the reply first.
+    /// The writer holds the session for the whole file: FTP has one transfer per session.
+    /// Always from the start (STOR): REST before STOR is not one every server keeps to.
+    async fn create_writer<'a>(
+        &'a self,
+        path: &str,
+        _size: u64,
+        from: u64,
+    ) -> Result<Box<dyn super::RemoteWriter + 'a>, RemoteError> {
+        if from != 0 {
+            return Err(RemoteError::Unsupported(format!(
+                "FTP writes {path} from the start"
+            )));
+        }
+        let full = under(&self.home, path);
+        let mut s = self.session.lock().await;
+        let host = self.host.as_str();
+        timed(host, "starting an upload", async {
+            s.transfer_type(FileType::Binary)
+                .await
+                .map_err(|e| map_err(host, e))
+        })
+        .await?;
+        let stream = timed(host, "starting an upload", async {
+            s.put_with_stream(full.as_str())
+                .await
+                .map_err(|e| map_err(host, e))
+        })
+        .await?;
+        self.writing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(FtpWriter {
+            _session: s,
+            _writing: Writing(&self.writing),
+            stream,
+            host: self.host.clone(),
+            path: path.to_string(),
+        }))
+    }
+
+    async fn remove_file(&self, path: &str) -> Result<(), RemoteError> {
+        let full = under(&self.home, path);
+        let mut s = self.session.lock().await;
+        let host = self.host.as_str();
+        timed(host, "removing a file", async {
+            s.rm(full.as_str()).await.map_err(|e| map_err(host, e))
+        })
+        .await
+    }
+
+    async fn remove_dir(&self, path: &str) -> Result<(), RemoteError> {
+        if path.trim_matches('/').is_empty() {
+            return Err(RemoteError::BadPath(
+                "the login folder cannot be removed".into(),
+            ));
+        }
+        let full = under(&self.home, path);
+        let mut s = self.session.lock().await;
+        let host = self.host.as_str();
+        timed(host, "removing a folder", async {
+            s.rmdir(full.as_str()).await.map_err(|e| map_err(host, e))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_line_the_library_refuses_still_shows_its_file() {
+        // Russian months, a day that doesn't exist this year, no group column: name and size are
+        // all a listing needs. (#Discord: a .ffpfsc seen over SMB and not over FTP.)
+        let got = parse_listing(
+            &lines(&[
+                "-rw-r--r-- 1 root root 53687091200 ноя 6 12:00 Hell blade [RUS] v1.ffpfsc",
+                "-rw-r--r-- 1 root root 12 Feb 30 12:00 odd date.bin",
+                "-rw-r--r-- 1 root 34 ноя 6 12:00 no group.bin",
+                "drwxr-xr-x 2 root root 4096 ноя 6 12:00 папка",
+                "lrwxrwxrwx 1 root root 7 ноя 6 12:00 link -> elsewhere",
+                "total 12",
+                "not a listing line",
+            ]),
+            false,
+        );
+        let got: Vec<(&str, bool, u64)> = got
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir, e.size))
+            .collect();
+        assert!(
+            got.contains(&("Hell blade [RUS] v1.ffpfsc", false, 53_687_091_200)),
+            "{got:?}"
+        );
+        assert!(got.contains(&("odd date.bin", false, 12)), "{got:?}");
+        assert!(got.contains(&("no group.bin", false, 34)), "{got:?}");
+        assert!(got.contains(&("папка", true, 0)), "{got:?}");
+        assert!(got.contains(&("link", false, 7)), "{got:?}");
+        assert_eq!(got.len(), 5, "{got:?}");
+    }
+
+    /// No group column: a name with no space in it is listed, and a name that starts with a
+    /// word from earlier in the line keeps all of itself.
+    #[test]
+    fn a_line_with_no_group_shows_a_name_with_no_space_in_it() {
+        let got = parse_listing(
+            &lines(&[
+                "-rw-r--r-- 1 root 34 ноя 6 12:00 game.pkg",
+                "-rw-r--r-- 1 root 5 ноя 6 12:00 root x.bin",
+            ]),
+            false,
+        );
+        let got: Vec<(&str, u64)> = got.iter().map(|e| (e.name.as_str(), e.size)).collect();
+        assert_eq!(got, [("game.pkg", 34), ("root x.bin", 5)]);
+    }
+
+    #[test]
+    fn an_mlsd_line_with_a_bad_date_still_shows_its_file() {
+        let got = parse_listing(
+            &lines(&[
+                "type=file;size=53687091200;modify=00000000000000; game [v1].ffpfsc",
+                "type=dir;modify=bad; folder name",
+                "type=cdir; .",
+            ]),
+            true,
+        );
+        let got: Vec<(&str, bool, u64)> = got
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir, e.size))
+            .collect();
+        assert!(
+            got.contains(&("game [v1].ffpfsc", false, 53_687_091_200)),
+            "{got:?}"
+        );
+        assert!(got.contains(&("folder name", true, 0)), "{got:?}");
+    }
+
+    /// A link is told from the listing (its size there is the link's own), under the name its
+    /// entry has, so its file's size can be asked for.
+    #[test]
+    fn the_links_of_a_listing_are_named() {
+        let ls = lines(&[
+            "-rw-r--r--    1 1000     1000     53687091200 Nov 06 12:00 game.pkg",
+            "lrwxrwxrwx    1 1000     1000           17 Nov 06 12:00 latest.pkg -> /pool/game v2.pkg",
+            "drwxr-xr-x    2 1000     1000         4096 Nov 06 12:00 lib",
+        ]);
+        assert_eq!(listed_links(&ls, false), ["latest.pkg"]);
+        let listed = parse_listing(&ls, false);
+        assert!(triples(&listed).contains(&("latest.pkg", false, 17)));
+        let mlsd = lines(&[
+            "type=file;size=10; a.bin",
+            "type=OS.unix=symlink;size=9; link to a.bin",
+            "type=OS.unix=slink:/pool/a.bin;size=11; other",
+            "type=dir; lib",
+        ]);
+        assert_eq!(listed_links(&mlsd, true), ["link to a.bin", "other"]);
+    }
+
+    fn triples(got: &[Entry]) -> Vec<(&str, bool, u64)> {
+        got.iter()
+            .map(|e| (e.name.as_str(), e.is_dir, e.size))
+            .collect()
+    }
+
+    #[test]
+    fn real_servers_listings_show_every_file() {
+        const BIG: u64 = 53_687_091_200;
+        // vsftpd (numeric ids, padded columns, this year's time and an older year).
+        let vsftpd = parse_listing(
+            &lines(&[
+                "-rw-r--r--    1 1000     1000     53687091200 Nov 06 12:00 Hellblade [RUS] v1.ffpfsc",
+                "-rw-r--r--    1 1000     1000         1024 Jan 02  2024 notes (copy).txt",
+                "drwxr-xr-x    2 1000     1000         4096 Nov 06 12:00 Games [EU]",
+                "lrwxrwxrwx    1 1000     1000           14 Nov 06 12:00 latest -> Games [EU]",
+            ]),
+            false,
+        );
+        let v = triples(&vsftpd);
+        assert!(
+            v.contains(&("Hellblade [RUS] v1.ffpfsc", false, BIG)),
+            "{v:?}"
+        );
+        assert!(v.contains(&("notes (copy).txt", false, 1024)), "{v:?}");
+        assert!(v.contains(&("Games [EU]", true, 0)), "{v:?}");
+        assert!(v.iter().any(|e| e.0 == "latest"), "{v:?}");
+        assert_eq!(v.len(), 4, "{v:?}");
+
+        // ProFTPD MLSD with UNIX facts, a symlink type the library doesn't know, and a name with
+        // "; " in it.
+        let proftpd = parse_listing(
+            &lines(&[
+                "modify=20261106120000;perm=adfrw;size=53687091200;type=file;unique=FD01U2;UNIX.group=100;UNIX.mode=0644;UNIX.owner=1000; Hellblade [RUS] v1.ffpfsc",
+                "modify=20261106120000;perm=flcdmpe;type=dir;unique=FD01U3;UNIX.group=100;UNIX.mode=0755;UNIX.owner=1000; Games [EU]",
+                "modify=20261106120000;perm=adfrw;size=14;type=OS.unix=symlink;unique=FD01U4;UNIX.mode=0777; latest",
+                "modify=20261106120000;perm=adfrw;size=10;type=file;UNIX.mode=0644; a; b.txt",
+                "modify=20261106120000;perm=flcdmpe;type=cdir;unique=FD01U1; .",
+                "modify=20261106120000;perm=flcdmpe;type=pdir;unique=FD01U0; ..",
+            ]),
+            true,
+        );
+        let p = triples(&proftpd);
+        assert!(
+            p.contains(&("Hellblade [RUS] v1.ffpfsc", false, BIG)),
+            "{p:?}"
+        );
+        assert!(p.contains(&("Games [EU]", true, 0)), "{p:?}");
+        assert!(p.iter().any(|e| e.0 == "latest"), "{p:?}");
+        assert!(p.contains(&("a; b.txt", false, 10)), "{p:?}");
+        assert_eq!(p.len(), 4, "{p:?}");
+
+        // Windows IIS: the default two-digit year with AM/PM, four-digit years, a 24-hour clock,
+        // and sizes with thousands separators.
+        let iis = parse_listing(
+            &lines(&[
+                "11-06-26  12:00PM          53687091200 Hellblade [RUS] v1.ffpfsc",
+                "11-06-2026  02:15PM       <DIR>          Games [EU]",
+                "11-06-2026  14:15            1,048,576 big file.pkg",
+                "06.11.2026  14:15       53.687.091.200 dotted.ffpfsc",
+            ]),
+            false,
+        );
+        let i = triples(&iis);
+        assert!(
+            i.contains(&("Hellblade [RUS] v1.ffpfsc", false, BIG)),
+            "{i:?}"
+        );
+        assert!(i.contains(&("Games [EU]", true, 0)), "{i:?}");
+        assert!(i.contains(&("big file.pkg", false, 1_048_576)), "{i:?}");
+        assert!(i.contains(&("dotted.ffpfsc", false, BIG)), "{i:?}");
+        assert_eq!(i.len(), 4, "{i:?}");
+
+        // Synology DSM: ACL `+` after the mode, named owner and group, and the MLSD form.
+        let syno = parse_listing(
+            &lines(&[
+                "-rwxrwxrwx+  1 admin    users    53687091200 Nov  6 12:00 Hellblade [RUS] v1.ffpfsc",
+                "drwxrwxrwx+  3 admin    users           4096 Nov  6 12:00 #recycle",
+            ]),
+            false,
+        );
+        let s = triples(&syno);
+        assert!(
+            s.contains(&("Hellblade [RUS] v1.ffpfsc", false, BIG)),
+            "{s:?}"
+        );
+        assert!(s.contains(&("#recycle", true, 0)), "{s:?}");
+        let syno_mlsd = parse_listing(
+            &lines(&["type=file;size=53687091200;modify=20261106120000;UNIX.mode=0777;UNIX.owner=admin;UNIX.group=users; Hellblade [RUS] v1.ffpfsc"]),
+            true,
+        );
+        assert_eq!(
+            triples(&syno_mlsd),
+            [("Hellblade [RUS] v1.ffpfsc", false, BIG)]
+        );
+    }
+
+    fn ent(name: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            is_dir: false,
+            size: 1,
+            mtime: None,
+        }
+    }
+
+    #[test]
+    fn a_rename_target_is_free_only_when_the_server_says_so_every_way() {
+        let listed = || Ok(vec![ent("Game.pkg"), ent("b")]);
+        // Free: listed folder without it, and SIZE/MDTM say absent (or cannot say).
+        assert!(target_free("/g/new.pkg", "new.pkg", listed(), Probe::Absent).is_ok());
+        assert!(target_free("/g/new.pkg", "new.pkg", listed(), Probe::Unknown).is_ok());
+        // The same name in another case: a case-insensitive server would replace it.
+        assert!(matches!(
+            target_free("/g/GAME.PKG", "GAME.PKG", listed(), Probe::Absent),
+            Err(RemoteError::Exists(_))
+        ));
+        // Hidden from the listing (a dot-file), but SIZE finds it.
+        assert!(matches!(
+            target_free("/g/.x", ".x", listed(), Probe::Present(Some(3))),
+            Err(RemoteError::Exists(_))
+        ));
+        // A folder that cannot be listed proves nothing.
+        assert!(matches!(
+            target_free(
+                "/g/new.pkg",
+                "new.pkg",
+                Err(RemoteError::NotFound("550".into())),
+                Probe::Absent
+            ),
+            Err(RemoteError::NotFound(_))
+        ));
+        assert!(target_free(
+            "/g/new.pkg",
+            "new.pkg",
+            Err(RemoteError::Io("421".into())),
+            Probe::Absent
+        )
+        .is_err());
+        assert_eq!(split_parent("/a.pkg"), ("/", "a.pkg"));
+        assert_eq!(split_parent("/g/h/a.pkg"), ("/g/h", "a.pkg"));
+    }
+
+    #[test]
+    fn paths_resolve_under_the_login_folder() {
+        assert_eq!(under("/", "/games/a.pkg"), "/games/a.pkg");
+        assert_eq!(under("/ftp/t", "/games/a.pkg"), "/ftp/t/games/a.pkg");
+        assert_eq!(under("/ftp/t/", "/"), "/ftp/t");
+        assert_eq!(under("/", "/"), "/");
+    }
+
+    #[test]
+    fn reads_mlsd_listings() {
+        let got = parse_listing(
+            &lines(&[
+                "type=cdir;modify=20240101000000; .",
+                "type=dir;modify=20240101000000; games",
+                "type=file;size=1234;modify=20240102030405; a.pkg",
+            ]),
+            true,
+        );
+        let names: Vec<_> = got
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir, e.size))
+            .collect();
+        assert_eq!(names, [("a.pkg", false, 1234), ("games", true, 0)]);
+    }
+
+    #[test]
+    fn reads_unix_and_windows_list_lines() {
+        let unix = parse_listing(
+            &lines(&[
+                "drwxr-xr-x    2 ftp      ftp          4096 Jan 01 12:00 games",
+                "-rw-r--r--    1 ftp      ftp       1048576 Jan 02  2024 My Game.pkg",
+            ]),
+            false,
+        );
+        assert_eq!(
+            unix.iter()
+                .map(|e| (e.name.as_str(), e.is_dir, e.size))
+                .collect::<Vec<_>>(),
+            [("games", true, 0), ("My Game.pkg", false, 1048576)]
+        );
+        let dos = parse_listing(
+            &lines(&[
+                "01-02-24  03:04PM       <DIR>          games",
+                "01-02-24  03:04PM              2048 b.exfat",
+            ]),
+            false,
+        );
+        assert_eq!(
+            dos.iter()
+                .map(|e| (e.name.as_str(), e.is_dir, e.size))
+                .collect::<Vec<_>>(),
+            [("b.exfat", false, 2048), ("games", true, 0)]
+        );
+    }
+
+    /// FTP: `docker run -d -p 2121:21 -p 21000-21010:21000-21010 -e USERS="t|t" -e ADDRESS=127.0.0.1
+    /// -v <dir>:/ftp/t delfer/alpine-ftp-server`, then `PS5UPLOAD_FTP_TEST=127.0.0.1:2121`.
+    #[tokio::test]
+    #[ignore = "needs an FTP server; see the doc comment"]
+    async fn ftp_meets_the_remote_contract() {
+        let Ok(addr) = std::env::var("PS5UPLOAD_FTP_TEST") else {
+            return;
+        };
+        let (host, port) = addr.split_once(':').unwrap();
+        let mut conn = crate::remote::store::conn("t", crate::remote::store::Protocol::Ftp);
+        conn.host = host.into();
+        conn.port = port.parse().unwrap();
+        conn.user = "t".into();
+        let fs = FtpFs::connect(
+            &conn,
+            &Secret::Password {
+                password: "t".into(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        crate::remote::contract::check(&fs, "/").await;
+        // A writable folder `w/` holding files `a` and `b` of different sizes, and a dot-file
+        // `.hidden` that the server's LIST leaves out.
+        if fs.stat("/w/a").await.is_ok() {
+            crate::remote::contract::check_writes(&fs, "/w").await;
+            assert!(matches!(
+                fs.rename("/w/a", "/w/B").await,
+                Err(RemoteError::Exists(_))
+            ));
+            if fs.stat("/w/.hidden").await.is_ok() {
+                assert!(matches!(
+                    fs.rename("/w/a", "/w/.hidden").await,
+                    Err(RemoteError::Exists(_))
+                ));
+            }
+            assert!(fs.rename("/w/a", "/nope-7f3a/x").await.is_err());
+            assert_eq!(fs.stat("/w/a").await.unwrap().size, 3);
+        }
+    }
+
+    /// FTPS with a self-signed certificate (the delfer image with TLS_CERT/TLS_KEY), then
+    /// `PS5UPLOAD_FTPS_TEST=127.0.0.1:2990`. The first connection is refused with the
+    /// certificate's fingerprint to accept; once accepted, the server meets the contract.
+    #[tokio::test]
+    #[ignore = "needs an FTPS server; see the doc comment"]
+    async fn ftps_trusts_on_first_use_then_meets_the_contract() {
+        let Ok(addr) = std::env::var("PS5UPLOAD_FTPS_TEST") else {
+            return;
+        };
+        let (host, port) = addr.split_once(':').unwrap();
+        let mut conn = crate::remote::store::conn("t", crate::remote::store::Protocol::Ftps);
+        conn.host = host.into();
+        conn.port = port.parse().unwrap();
+        conn.user = "t".into();
+        let secret = Secret::Password {
+            password: "t".into(),
+        };
+        let fingerprint = match FtpFs::connect(&conn, &secret, true).await {
+            Err(RemoteError::HostKey {
+                fingerprint,
+                changed: false,
+            }) => fingerprint,
+            Err(e) => panic!("expected an unknown key, got {e}"),
+            Ok(_) => panic!("an unknown certificate must not be trusted"),
+        };
+        assert!(fingerprint.starts_with("SHA256:"));
+        conn.host_key = Some(fingerprint);
+        let fs = FtpFs::connect(&conn, &secret, true).await.unwrap();
+        crate::remote::contract::check(&fs, "/").await;
+        conn.host_key = Some("SHA256:someone-else".into());
+        assert!(matches!(
+            FtpFs::connect(&conn, &secret, true).await,
+            Err(RemoteError::HostKey { changed: true, .. })
+        ));
+    }
+
+    /// A folder of small files (a packed upload opens each one) must not sign in or list the
+    /// folder once per file. Uses the FTP server of `ftp_meets_the_remote_contract`, with a
+    /// folder `many/` of 12 small files.
+    #[tokio::test]
+    #[ignore = "needs an FTP server; see ftp_meets_the_remote_contract"]
+    async fn many_small_files_reuse_sessions() {
+        let Ok(addr) = std::env::var("PS5UPLOAD_FTP_TEST") else {
+            return;
+        };
+        let (host, port) = addr.split_once(':').unwrap();
+        let mut conn = crate::remote::store::conn("t", crate::remote::store::Protocol::Ftp);
+        conn.host = host.into();
+        conn.port = port.parse().unwrap();
+        conn.user = "t".into();
+        let fs = FtpFs::connect(
+            &conn,
+            &Secret::Password {
+                password: "t".into(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let before = fs.counters();
+        for i in 1..=12 {
+            let f = fs.open(&format!("/many/f{i}.bin")).await.unwrap();
+            let got = f.read_at(0, f.size()).await.unwrap();
+            assert_eq!(got, format!("file {i}").as_bytes());
+        }
+        let (sign_ins, listings) = fs.counters();
+        assert!(
+            sign_ins - before.0 <= READ_SESSIONS,
+            "signed in {} times",
+            sign_ins - before.0
+        );
+        assert_eq!(listings - before.1, 0, "listed a folder to open a file");
+    }
+
+    /// The folder and file of the Discord report (title id changed), as Pure-FTPd lists them.
+    const GLOB_DIR: &str =
+        "/torrents/[PS5] Hellblade - Senua’s Sacrifice [RUS text, RUS sound, USA, v01.003.000, ffpfsc]";
+    const GLOB_FILE: &str = "PPSA00000_Game_v01.003.000_FW10.ffpfsc";
+    const GLOB_SIZE: u64 = 13_851_336_704;
+
+    /// A file named in Latin-1 (not UTF-8), as an older NAS keeps it.
+    const LATIN1_PATH: &[u8] = b"/caf\xE9.bin";
+    const LATIN1_BODY: &[u8] = b"hello";
+
+    /// A server whose root holds [`LATIN1_PATH`]: it answers SIZE and RETR only for those exact
+    /// bytes, as a real one does.
+    async fn latin1_server() -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let ctl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ctl.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = ctl.accept().await {
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut rd = BufReader::new(rd);
+                    let mut data: Option<tokio::net::TcpListener> = None;
+                    wr.write_all(b"220 ready\r\n").await.ok();
+                    let mut line = Vec::new();
+                    while matches!(rd.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+                        let l = line.strip_suffix(b"\r\n").unwrap_or(&line).to_vec();
+                        line.clear();
+                        let sp = l.iter().position(|&b| b == b' ').unwrap_or(l.len());
+                        let cmd = String::from_utf8_lossy(&l[..sp]).to_ascii_uppercase();
+                        let arg = l.get(sp + 1..).unwrap_or_default();
+                        let ours = arg == LATIN1_PATH;
+                        let reply = match cmd.as_str() {
+                            "USER" => "331 Password required".to_string(),
+                            "PASS" => "230 OK".into(),
+                            "TYPE" => "200 OK".into(),
+                            "PWD" => "257 \"/\" is the current folder".into(),
+                            "CWD" if arg == b"/" => "250 OK".into(),
+                            "SIZE" if ours => format!("213 {}", LATIN1_BODY.len()),
+                            "REST" => "350 Restarting".into(),
+                            "PASV" => {
+                                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                                let p = l.local_addr().unwrap().port();
+                                data = Some(l);
+                                format!(
+                                    "227 Entering Passive Mode (127,0,0,1,{},{})",
+                                    p / 256,
+                                    p % 256
+                                )
+                            }
+                            "LIST" | "RETR" if cmd == "LIST" || ours => {
+                                let Some(l) = data.take() else {
+                                    wr.write_all(b"425 No data connection\r\n").await.ok();
+                                    continue;
+                                };
+                                wr.write_all(b"150 Opening data connection\r\n").await.ok();
+                                let (mut d, _) = l.accept().await.unwrap();
+                                if cmd == "LIST" {
+                                    let mut row =
+                                        b"-rw-r--r--    1 1000  1000  5 Nov  8 04:11 ".to_vec();
+                                    row.extend_from_slice(&LATIN1_PATH[1..]);
+                                    row.extend_from_slice(b"\r\n");
+                                    d.write_all(&row).await.ok();
+                                } else {
+                                    d.write_all(LATIN1_BODY).await.ok();
+                                }
+                                drop(d);
+                                "226 Transfer complete".into()
+                            }
+                            "QUIT" => {
+                                wr.write_all(b"221 Goodbye\r\n").await.ok();
+                                break;
+                            }
+                            "SIZE" | "MDTM" | "RETR" | "CWD" => "550 No such file".into(),
+                            _ => "500 Unknown command".into(),
+                        };
+                        wr.write_all(format!("{reply}\r\n").as_bytes()).await.ok();
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// A file named in Latin-1 listed as lossy UTF-8 (`caf\u{FFFD}.bin`), which no server has:
+    /// opening it failed. The name keeps its bytes, and the file opens and reads by it.
+    #[tokio::test]
+    async fn a_name_that_is_not_utf8_lists_and_opens() {
+        let port = latin1_server().await;
+        let mut conn = crate::remote::store::conn("t", crate::remote::store::Protocol::Ftp);
+        conn.host = "127.0.0.1".into();
+        conn.port = port;
+        conn.user = "t".into();
+        let secret = Secret::Password {
+            password: "t".into(),
+        };
+        let fs = FtpFs::connect(&conn, &secret, false).await.unwrap();
+        let page = fs.list("/", None).await.unwrap();
+        assert_eq!(page.entries.len(), 1, "{:?}", triples(&page.entries));
+        let name = page.entries[0].name.clone();
+        assert!(!name.contains('\u{FFFD}'), "{name:?}");
+        assert_eq!(
+            super::super::name_bytes::encode(&format!("/{name}")),
+            LATIN1_PATH
+        );
+        let f = fs.open(&format!("/{name}")).await.unwrap();
+        assert_eq!(f.size(), LATIN1_BODY.len() as u64);
+        assert_eq!(f.read_at(0, f.size()).await.unwrap(), LATIN1_BODY);
+    }
+
+    /// A server that, like Pure-FTPd (and the Keenetic router's FTP server of the report), reads a
+    /// LIST argument as a glob: `[PS5]` is a character class, so listing the folder by its path
+    /// matches nothing and answers an empty listing with success. Speaks no FEAT, so no MLSD.
+    async fn globbing_server() -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let ctl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ctl.local_addr().unwrap().port();
+        // The folders it holds, shared by its sessions.
+        let folders: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(
+                ["/", GLOB_DIR, "/torrents", "/liar"]
+                    .map(str::to_string)
+                    .into(),
+            ));
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = ctl.accept().await {
+                let folders = Arc::clone(&folders);
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut rd = BufReader::new(rd);
+                    let mut cwd = "/".to_string();
+                    let mut data: Option<tokio::net::TcpListener> = None;
+                    wr.write_all(b"220 Welcome to Pure-FTPd.\r\n").await.ok();
+                    let mut line = String::new();
+                    while matches!(rd.read_line(&mut line).await, Ok(n) if n > 0) {
+                        let l = line.trim_end_matches(['\r', '\n']).to_string();
+                        line.clear();
+                        let (cmd, arg) = l.split_once(' ').unwrap_or((l.as_str(), ""));
+                        let reply = match cmd.to_ascii_uppercase().as_str() {
+                            "USER" => "331 Password required".to_string(),
+                            "PASS" => "230 OK".into(),
+                            "TYPE" => "200 TYPE is now 8-bit binary".into(),
+                            "PWD" => format!("257 \"{cwd}\" is your current location"),
+                            "CWD" if folders.lock().unwrap().contains(arg) => {
+                                cwd = arg.to_string();
+                                "250 OK".into()
+                            }
+                            "CWD" => "550 No such directory".into(),
+                            // Made only inside a folder that is there; a folder under
+                            // `/liar` is said to be made and is not, as a broken server can.
+                            "MKD" if arg.starts_with("/liar/") => format!("257 \"{arg}\" created"),
+                            "MKD" => {
+                                let parent = arg.rsplit_once('/').map_or("/", |(p, _)| {
+                                    if p.is_empty() {
+                                        "/"
+                                    } else {
+                                        p
+                                    }
+                                });
+                                let mut f = folders.lock().unwrap();
+                                if f.contains(arg) || !f.contains(parent) {
+                                    "550 Can't create the directory".into()
+                                } else {
+                                    f.insert(arg.to_string());
+                                    format!("257 \"{arg}\" created")
+                                }
+                            }
+                            "PASV" => {
+                                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                                let p = l.local_addr().unwrap().port();
+                                data = Some(l);
+                                format!(
+                                    "227 Entering Passive Mode (127,0,0,1,{},{})",
+                                    p / 256,
+                                    p % 256
+                                )
+                            }
+                            "LIST" => {
+                                let Some(l) = data.take() else {
+                                    wr.write_all(b"425 No data connection\r\n").await.ok();
+                                    continue;
+                                };
+                                wr.write_all(b"150 Accepted data connection\r\n").await.ok();
+                                let (mut d, _) = l.accept().await.unwrap();
+                                // A path argument is a pattern: one with `[` matches nothing.
+                                let at = if arg.is_empty() { cwd.as_str() } else { arg };
+                                if at == GLOB_DIR && !arg.contains('[') {
+                                    let row = format!(
+                                        "-rw-r--r--    1 1000       1000              {GLOB_SIZE} Nov  8 04:11 {GLOB_FILE}\r\n"
+                                    );
+                                    d.write_all(row.as_bytes()).await.ok();
+                                }
+                                drop(d);
+                                "226 Options: -l".into()
+                            }
+                            "QUIT" => {
+                                wr.write_all(b"221 Goodbye\r\n").await.ok();
+                                break;
+                            }
+                            _ => "500 Unknown command".into(),
+                        };
+                        wr.write_all(format!("{reply}\r\n").as_bytes()).await.ok();
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// Discord (11.2.6): a .ffpfsc in a folder named with `[…]` showed over SMB but the folder
+    /// was empty over FTP, because the folder's path went to LIST as an argument and the server
+    /// globbed it. Listing from inside the folder shows the file, with its size past 4 GiB.
+    #[tokio::test]
+    async fn a_folder_named_with_brackets_lists_on_a_server_that_globs() {
+        let port = globbing_server().await;
+        let mut conn = crate::remote::store::conn("t", crate::remote::store::Protocol::Ftp);
+        conn.host = "127.0.0.1".into();
+        conn.port = port;
+        conn.user = "t".into();
+        let secret = Secret::Password {
+            password: "t".into(),
+        };
+        let fs = FtpFs::connect(&conn, &secret, false).await.unwrap();
+        assert!(!fs.mlsd);
+        let page = fs.list(GLOB_DIR, None).await.unwrap();
+        assert_eq!(
+            triples(&page.entries),
+            [(GLOB_FILE, false, GLOB_SIZE)],
+            "the folder listed empty"
+        );
+        let e = fs.stat(&format!("{GLOB_DIR}/{GLOB_FILE}")).await.unwrap();
+        assert_eq!((e.is_dir, e.size), (false, GLOB_SIZE));
+        // A folder the server won't enter, listed by its path: this server answers an empty
+        // listing, which is no folder. It used to list as there and empty.
+        assert!(matches!(
+            fs.list("/nope", None).await,
+            Err(RemoteError::NotFound(_))
+        ));
+    }
+
+    /// An upload holds the session for its whole file; browsing meanwhile is answered over
+    /// another session, not after the upload.
+    #[tokio::test]
+    async fn browsing_is_not_held_up_by_an_upload() {
+        let port = globbing_server().await;
+        let mut conn = crate::remote::store::conn("t", crate::remote::store::Protocol::Ftp);
+        conn.host = "127.0.0.1".into();
+        conn.port = port;
+        conn.user = "t".into();
+        let secret = Secret::Password {
+            password: "t".into(),
+        };
+        let fs = FtpFs::connect(&conn, &secret, false).await.unwrap();
+        let held = fs.session.lock().await;
+        fs.writing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let page =
+            tokio::time::timeout(std::time::Duration::from_secs(10), fs.list(GLOB_DIR, None))
+                .await
+                .expect("the listing waited for the upload")
+                .unwrap();
+        assert_eq!(triples(&page.entries), [(GLOB_FILE, false, GLOB_SIZE)]);
+        // The session it signed in for is kept for the next one.
+        let sign_ins = fs.counters().0;
+        fs.list(GLOB_DIR, None).await.unwrap();
+        assert_eq!(fs.counters().0, sign_ins);
+        drop(held);
+    }
+
+    /// A server whose first RETR sends only the first `cut` bytes of `body` and closes the data
+    /// connection (a NAS or router dropping it mid-file); every later RETR (with REST) is whole.
+    async fn dropping_server(body: &'static [u8], cut: usize) -> u16 {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let ctl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ctl.local_addr().unwrap().port();
+        let retrs = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = ctl.accept().await {
+                let retrs = Arc::clone(&retrs);
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut rd = BufReader::new(rd);
+                    let mut data: Option<tokio::net::TcpListener> = None;
+                    let mut rest = 0usize;
+                    wr.write_all(b"220 ready\r\n").await.ok();
+                    let mut line = String::new();
+                    while matches!(rd.read_line(&mut line).await, Ok(n) if n > 0) {
+                        let l = line.trim_end_matches(['\r', '\n']).to_string();
+                        line.clear();
+                        let (cmd, arg) = l.split_once(' ').unwrap_or((l.as_str(), ""));
+                        let reply = match cmd.to_ascii_uppercase().as_str() {
+                            "USER" => "331 Password required".to_string(),
+                            "PASS" => "230 OK".into(),
+                            "TYPE" => "200 OK".into(),
+                            "PWD" => "257 \"/\" is the current folder".into(),
+                            "SIZE" => format!("213 {}", body.len()),
+                            "REST" => {
+                                rest = arg.parse().unwrap();
+                                "350 Restarting".into()
+                            }
+                            "PASV" => {
+                                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                                let p = l.local_addr().unwrap().port();
+                                data = Some(l);
+                                format!(
+                                    "227 Entering Passive Mode (127,0,0,1,{},{})",
+                                    p / 256,
+                                    p % 256
+                                )
+                            }
+                            "RETR" => {
+                                let Some(l) = data.take() else {
+                                    wr.write_all(b"425 No data connection\r\n").await.ok();
+                                    continue;
+                                };
+                                wr.write_all(b"150 Opening data connection\r\n").await.ok();
+                                let (mut d, _) = l.accept().await.unwrap();
+                                let first = retrs.fetch_add(1, Ordering::SeqCst) == 0;
+                                let end = if first { cut } else { body.len() };
+                                d.write_all(&body[rest.min(end)..end]).await.ok();
+                                drop(d);
+                                rest = 0;
+                                if first {
+                                    "426 Connection closed; transfer aborted".into()
+                                } else {
+                                    "226 Transfer complete".into()
+                                }
+                            }
+                            "QUIT" => {
+                                wr.write_all(b"221 Goodbye\r\n").await.ok();
+                                break;
+                            }
+                            _ => "500 Unknown command".into(),
+                        };
+                        wr.write_all(format!("{reply}\r\n").as_bytes()).await.ok();
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// A data connection the server dropped part way gave a short read, and was then kept to
+    /// read on from: every later read of the file came back empty, and a copy failed with the
+    /// file "ended early" where a fresh transfer from that byte would have finished it.
+    #[tokio::test]
+    async fn a_transfer_cut_short_is_not_read_on_from() {
+        static BODY: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let port = dropping_server(BODY, 10).await;
+        let mut conn = crate::remote::store::conn("t", crate::remote::store::Protocol::Ftp);
+        conn.host = "127.0.0.1".into();
+        conn.port = port;
+        conn.user = "t".into();
+        let secret = Secret::Password {
+            password: "t".into(),
+        };
+        let fs = FtpFs::connect(&conn, &secret, false).await.unwrap();
+        let f = fs.open("/f.bin").await.unwrap();
+        assert_eq!(f.size(), BODY.len() as u64);
+        let first = f.read_at(0, BODY.len() as u64).await.unwrap();
+        assert_eq!(first, &BODY[..10]);
+        let rest = f.read_at(10, BODY.len() as u64 - 10).await.unwrap();
+        assert_eq!(rest, &BODY[10..], "the rest of the file came back empty");
+    }
+
+    /// The same against a real Pure-FTPd: in `<dir>`, make the report's folder
+    /// ([`GLOB_DIR`]) holding a sparse [`GLOB_FILE`] of [`GLOB_SIZE`] bytes (`truncate -s`), then
+    /// `docker run -d -p 2122:21 -p 30000-30009:30000-30009 -v <dir>:/home/t alpine:3.20 sh -c
+    /// 'apk add -q pure-ftpd && (echo t; echo t) | pure-pw useradd t -u 1000 -g 1000 -d /home/t -m
+    /// && exec pure-ftpd -l puredb:/etc/pureftpd.pdb -E -P 127.0.0.1 -p 30000:30009'`
+    /// and `PS5UPLOAD_PUREFTPD_TEST=127.0.0.1:2122`.
+    #[tokio::test]
+    #[ignore = "needs a Pure-FTPd server; see the doc comment"]
+    async fn pure_ftpd_lists_and_reads_a_folder_named_with_brackets() {
+        let Ok(addr) = std::env::var("PS5UPLOAD_PUREFTPD_TEST") else {
+            return;
+        };
+        let (host, port) = addr.split_once(':').unwrap();
+        let mut conn = crate::remote::store::conn("t", crate::remote::store::Protocol::Ftp);
+        conn.host = host.into();
+        conn.port = port.parse().unwrap();
+        conn.user = "t".into();
+        let secret = Secret::Password {
+            password: "t".into(),
+        };
+        let fs = FtpFs::connect(&conn, &secret, false).await.unwrap();
+        let page = fs.list(GLOB_DIR, None).await.unwrap();
+        assert_eq!(triples(&page.entries), [(GLOB_FILE, false, GLOB_SIZE)]);
+        let f = fs.open(&format!("{GLOB_DIR}/{GLOB_FILE}")).await.unwrap();
+        assert_eq!(f.size(), GLOB_SIZE);
+        let tail = f.read_at(GLOB_SIZE - 4096, 4096).await.unwrap();
+        assert_eq!(tail.len(), 4096);
+    }
+
+    /// The audit's case: on a server that reads a LIST argument as a pattern, a folder that is
+    /// not there listed as there and empty, so a MKD the server refused was reported as made.
+    /// Whether a folder is there is now asked by entering it.
+    #[tokio::test]
+    async fn a_folder_that_is_not_there_is_never_made_or_listed_as_empty() {
+        let port = globbing_server().await;
+        let mut conn = crate::remote::store::conn("t", crate::remote::store::Protocol::Ftp);
+        conn.host = "127.0.0.1".into();
+        conn.port = port;
+        conn.user = "t".into();
+        let secret = Secret::Password {
+            password: "t".into(),
+        };
+        let fs = FtpFs::connect(&conn, &secret, false).await.unwrap();
+        // Its parent is not there: the MKD fails, and that is what is said.
+        assert!(fs.create_dir("/missing/new").await.is_err());
+        assert!(matches!(
+            fs.list("/missing", None).await,
+            Err(RemoteError::NotFound(_))
+        ));
+        assert!(fs.stat("/missing/new").await.is_err());
+        // A folder that can be made is, and lists (empty) once it is.
+        fs.create_dir("/torrents/new").await.unwrap();
+        assert!(fs
+            .list("/torrents/new", None)
+            .await
+            .unwrap()
+            .entries
+            .is_empty());
+        // Made again: already there, which is fine.
+        fs.create_dir("/torrents/new").await.unwrap();
+        // A server that says it made a folder it did not.
+        let e = fs.create_dir("/liar/new").await.unwrap_err();
+        assert!(e.to_string().contains("not there"), "{e}");
+        // A missing folder whose name is a pattern is not listed by its path at all.
+        assert!(matches!(
+            fs.list("/torrents/[PS5] gone", None).await,
+            Err(RemoteError::NotFound(_))
+        ));
+    }
+}

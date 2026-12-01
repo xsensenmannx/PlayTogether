@@ -1,0 +1,73 @@
+# Reviewed gitleaks findings that are not secrets (scripts/security-scan.sh).
+# AES test vectors in vendored code
+608d81dc2d3fea768a22e292032fe881ce53dca8:payload/third_party/libsmb2/lib/aes_reference.c:generic-api-key:16
+c14782944de606395e43c21c55eec1c518e46a59:payload/third_party/tiny_aes/aes.c:generic-api-key:21
+78fdfb2922d56654ecd887ee9bce4942fdecc219:payload/third_party/tiny_aes/aes.c:generic-api-key:21
+ea7eb35f23509f07398a11aad15c7fbe9fa1f193:payload/third_party/tiny_aes/aes.c:generic-api-key:21
+# The password of a generated test archive
+fca60af2ea14176e9911c21f0b361ffb6ba8860f:payload/extractor/tests/run.py:generic-api-key:221
+# The Wake screen's old placeholder Remote Play key (replaced by a made-up value in 7.4.0)
+c14782944de606395e43c21c55eec1c518e46a59:client/src/screens/Connection/WakeSetup.tsx:generic-api-key:29
+78fdfb2922d56654ecd887ee9bce4942fdecc219:client/src/screens/Connection/WakeSetup.tsx:generic-api-key:29
+26ba1fe054bbfb8f4423411e3c9001ee262422df:client/src/screens/Connection/WakeSetup.tsx:generic-api-key:20
+# Its made-up replacement (00112233…eeff)
+d2b76643760bd241d839d6e14168238e2fad50c6:client/src/screens/Connection/WakeSetup.tsx:generic-api-key:29
+# A Polish translation, "cw_saves_kind_meta": "szczegóły zapisu" (save details)
+32675e9b9c95013d3c7539e4ef1b73f9e79c0edd:client/src/console/locales/pl.json:generic-api-key:899
+32675e9b9c95013d3c7539e4ef1b73f9e79c0edd:client/src/i18n/locales/pl.ts:generic-api-key:5296
+# Made-up dumper tokens in app_dumper.rs's unit tests (0123456789abcdef...)
+bd80a5d67e447b569ff47b030bdd4842667f34e1:engine/crates/ps5upload-core/src/app_dumper.rs:generic-api-key:248
+bd80a5d67e447b569ff47b030bdd4842667f34e1:engine/crates/ps5upload-core/src/app_dumper.rs:generic-api-key:256
+# Made-up Remote Play key in the remote-play e2e test's mocked roster (00112233...eeff)
+3696e55a7035f016f614e370e6c1179fceaa32c9:client/e2e/remote-play.spec.ts:generic-api-key:19
+70c004ba164f4d2ef05946d7d02b329dc87c8495:client/e2e/remote-play.spec.ts:generic-api-key:108
+70c004ba164f4d2ef05946d7d02b329dc87c8495:client/e2e/remote-play.spec.ts:generic-api-key:182
+a0289385644cea6fd1ba5fa2e47ae3a0b6646fbb:client/e2e/remote-play-mobile.spec.ts:generic-api-key:20
+10e08d88fd03377527e1ceec2215947414a7e0ff:client/e2e/remote-play-picture.spec.ts:generic-api-key:66
+1e928306854eb2e41353e1fe8b391a4b54d2e4f9:client/e2e/remote-play.spec.ts:generic-api-key:282
+f50788518fa1f99e5bab9f612a87f8b856d82de2:client/e2e/remote-play.spec.ts:generic-api-key:351
+68719fdae50970c83791fc937c102a66ebd23583:client/e2e/remote-play.spec.ts:generic-api-key:395
+6a091745120de17f9b8bad1656fd071a4ef46b82:client/e2e/remote-play-controllers.spec.ts:generic-api-key:20
+0da8a4f32ab323bf8bb0116d04dcbf16bc5a1154:client/e2e/remote-play.spec.ts:generic-api-key:534
+dfb1b7a472410a0405e16f92eebe7e730a63c3ef:client/e2e/remote-play-game.spec.ts:generic-api-key:27
+794dee74c6e68be6c4b2b01855f2f8588dcf294b:client/src/i18n/locales/pl.ts:generic-api-key:6069
+ada593623350800054c841b1f8cdbaf1fabcc608:client/src/i18n/locales/pl.ts:generic-api-key:6069
+794dee74c6e68be6c4b2b01855f2f8588dcf294b:client/src/i18n/locales/pl.ts:generic-api-key:6069
+66125fec9fc5af85a06918aedf1da601a7dfa71f:client/src/i18n/locales/pl.ts:generic-api-key:6069
+8cba16e85e7009db7e6de1431e73c4e1c2c606cf:client/src/i18n/locales/pl.ts:generic-api-key:6069
+3f2c3db30017d3ef95f200a6f47e55fa238b2620:client/e2e/remote-play-hush.spec.ts:generic-api-key:42
+410cdd60967b834f97492239ae7631d9c8b4cbdf:client/e2e/remote-play-settings.spec.ts:generic-api-key:23
+dfc09e9eded4aabb2729290c3bc3ed10fc7aa38d:client/e2e/remote-play-mini.spec.ts:generic-api-key:21
+# 11.0.0 PR branch: made-up test keys (an invite key, two fake stream keys), since replaced by low-entropy fakes
+a7f6919cf47a2f33d631c74de56bbeecd02a37af:client/src/screens/Play/playTogetherState.test.ts:generic-api-key:15
+028d6a0d99767dee2afb6cea8bb0587b685cdc3a:client/e2e/remote-play-golive.spec.ts:generic-api-key:150
+028d6a0d99767dee2afb6cea8bb0587b685cdc3a:engine/crates/ps5upload-engine/src/golive_dest_tests.rs:generic-api-key:194
+f01db54acdadef02d8cd956c783356c7c2298f17:engine/crates/ps5upload-engine/src/golive_dest_tests.rs:generic-api-key:275
+f01db54acdadef02d8cd956c783356c7c2298f17:engine/crates/ps5upload-engine/src/rp_golive_tests.rs:generic-api-key:449
+71ba65ee0f45e43ce8465a081182587a5867117c:scripts/install-llvm-apt.sh:generic-api-key:14
+# Made-up invite key (00112233…eeff) in the Play Together internet tests
+33814e282aaff390b52c89541d6050fa494239ad:client/e2e/play-together-internet-ui.spec.ts:generic-api-key:9
+89000a35bf76d65d07091140da129c87bc4658f6:client/src/join/rtcTransport.test.ts:generic-api-key:28
+# The same made-up invite keys after #725 was squash-merged
+03b6ae995d2991fc510b698b2da716abaed46d0e:client/e2e/play-together-internet-ui.spec.ts:generic-api-key:9
+03b6ae995d2991fc510b698b2da716abaed46d0e:client/src/join/rtcTransport.test.ts:generic-api-key:28
+# Made-up phone-link key (00112233…eeff) in the pad internet tests (#748)
+277ac37bcea06b54989805c645fc591fa3142fcb:client/src/pad/padNet.test.ts:generic-api-key:13
+# tailnet test data: PUBLIC keys only (machine/node/disco public keys are sent in the clear to
+# every peer). A Go-derived key-text vector, and a netmap captured from the throwaway local
+# Headscale test bed (tailnet/testbed), whose nodes no longer exist
+5d971c6882a161365c818554f3cf2d1502803429:tailnet/tests/vectors_go.h:generic-api-key:58
+5d971c6882a161365c818554f3cf2d1502803429:tailnet/tests/fixtures/headscale-0.29.1-map-full.json:generic-api-key:1
+# The same made-up key and tailnet public-key test data, as the 12.0.0 squash merge (#752) brought
+# them to main under its own commit
+3350d0dde8aa9a41d0f32a0f74c3e1eefb4dd260:client/src/pad/padNet.test.ts:generic-api-key:13
+3350d0dde8aa9a41d0f32a0f74c3e1eefb4dd260:tailnet/tests/vectors_go.h:generic-api-key:58
+3350d0dde8aa9a41d0f32a0f74c3e1eefb4dd260:tailnet/tests/fixtures/headscale-0.29.1-map-full.json:generic-api-key:1
+# Made-up internet invite key in joinProtocol.test.ts (12.3 branch commit; the test builds it now)
+a23ae290d019920a091c782f8cebdccd7ae0be3e:client/src/lib/joinProtocol.test.ts:generic-api-key:174
+# An escaped mount path compared with a variable named "key" in the helper's mount self-test
+328cf4cc0d40f9f5ebd828a70caa7f8a2b9065b4:payload/tests/image_mount_selftest.c:generic-api-key:120
+# RFC 6455 section 1.3 example Sec-WebSocket-Key ("the sample nonce" in base64), used in tests
+57de3c2129eed5e25a7721de3a55ab0c0871239f:engine/crates/ps5upload-engine/src/tailnet_guest.rs:generic-api-key:505
+c68cde608b5876ffe6bc647a2728013237d8a0ea:engine/crates/ps5upload-engine/src/tailnet_guest.rs:generic-api-key:505
+37cdf9d3e902b215fe48b2030b47fc03326b0551:apps/play/tests/test_core.cpp:generic-api-key:66

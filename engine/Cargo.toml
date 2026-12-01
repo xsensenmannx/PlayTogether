@@ -1,0 +1,108 @@
+[workspace]
+members = [
+  "crates/ps5upload-core",
+  "crates/ps5upload-ctest",
+  "crates/ps5upload-lab",
+  "crates/ps5upload-apidoc",
+  "crates/ps5upload-ava1",
+  "crates/ps5upload-engine",
+  "crates/ps5upload-hub",
+  "crates/ps5upload-tailnet",
+  "crates/ps5upload-pkg",
+  "crates/ps5upload-fpkg",
+  # The converter's build code, shared by the engine and the console program below.
+  "crates/ps5upload-convert-core",
+  # Game archives read in place: the engine's Convert and the console program share it.
+  "crates/ps5upload-archive",
+  # The converter as a program for the PS5 itself. A plain std program on every other target;
+  # payload/convert/build.sh builds it as a PS5 ELF (profile "console" below).
+  "crates/ps5upload-convert",
+  "crates/ps5upload-tests",
+  "crates/ps5upload-unrar",
+  "crates/ps5-dump-forge-ufs2",
+  "crates/ps5-dump-forge-pfs",
+  "crates/ps5-dump-forge-zstd",
+  "crates/ps5-dump-forge-patch",
+  "crates/ps5-dump-forge-exfat",
+]
+# The fuzz targets are their own workspace (nightly, sanitizer flags): see fuzz/README.md.
+exclude = ["fuzz"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-or-later"
+version = "13.0.0"
+
+[workspace.dependencies]
+# AVA1 (github.com/phantomptr/ava1): the Rust crate from crates.io; the payload builds the C side
+# from the third_party/ava1 submodule. Move both together: this version is the submodule's tag
+# (`make ava1-version-check` fails when they differ). ava1-chaos (a fault-injecting TCP proxy for
+# the lab and tests) is not published and does not depend on ava1, so the path dep adds no
+# second ava1 to the graph.
+ava1 = "=1.0.13"
+ava1-chaos = { path = "../third_party/ava1/crates/ava1-chaos" }
+anyhow = "1.0"
+# "multipart" is for the backport library import (fakelibs_api.rs): users pick
+# library files and upload them as one set. Same crate, just the extractor.
+axum = { version = "0.8", features = ["multipart", "ws"] }
+# `rayon`: an image build hashes every file twice (writing, reading back) on all cores.
+blake3 = { version = "1", features = ["rayon"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.7", features = ["cors"] }
+uuid = { version = "1", features = ["v4"] }
+
+# Speed up debug builds: thinner debug info on macOS, more parallelism.
+[profile.dev]
+split-debuginfo = "unpacked"
+# Line tables are enough for backtraces; full variable info made 76+ test binaries slow to link.
+debug = "line-tables-only"
+
+# Dependencies carry no debug info (smaller, faster links) but stay unoptimized: optimized
+# crypto let a whole test upload sit in Linux's loopback buffers before the AVA1 cancel and
+# space tests could act on it. The CPU-heavy image builders run optimized (the fpkg scale
+# tests took 526 s in CI unoptimized).
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.ps5upload-fpkg]
+opt-level = 2
+
+[profile.dev.package.ps5-dump-forge-ufs2]
+opt-level = 2
+
+[profile.dev.package.ps5-dump-forge-pfs]
+opt-level = 2
+
+# The desktop app embeds this release engine and extracts it on first start. Left unstripped and
+# without LTO on purpose: its symbols make a panic's backtrace readable (about 27 % of its 50 MB),
+# and LTO would add minutes to every release build for the sake of a binary kept on disk once.
+[profile.release]
+debug = false
+
+# The PS5 build of ps5upload-convert (payload/convert/build.sh), with PS5 Dump Forge's release
+# settings: the helper carries the ELF, so it is stripped and built as one unit. No other build
+# uses this profile.
+[profile.console]
+inherits = "release"
+lto = true
+codegen-units = 1
+strip = true
+
+# Vendored `unrar` with a one-line bounds fix in the volume-change callback.
+# Only the separate `ps5upload-unrar` program links it (crates/ps5upload-unrar);
+# the engine starts that program and never links UnRAR itself
+# (LICENSES/UnRAR-exception.md).
+# Upstream 0.5.8 reads ~8 KB out of a much smaller buffer on every volume
+# transition, which aborts debug builds on any multi-part .rar and is a
+# latent out-of-bounds read in release. 0.5.8 is the latest release, so
+# there is nothing upstream to take. See third_party/unrar/README.md and
+# docs/unrar-upstream-bug.md.
+[patch.crates-io]
+unrar = { path = "../third_party/unrar" }
+# 32-bit fix: archive sizes stay u64 (third_party/sevenz-rust2/README.md, #434).
+sevenz-rust2 = { path = "../third_party/sevenz-rust2" }

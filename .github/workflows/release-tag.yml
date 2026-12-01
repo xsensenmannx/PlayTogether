@@ -1,0 +1,258 @@
+# Cuts a release from GitHub, with no release PR: takes the version as an input, commits the
+# version bump on top of main's head, tags that commit vX.Y.Z and pushes ONLY the tag.
+#
+#   gh workflow run release-tag.yml --ref main -f version=12.1.0
+#   gh workflow run release-tag.yml --ref main -f version=12.1.0 -f prerelease=false   # latest at once
+#
+# The bump commit (VERSION, the files scripts/update-version.js syncs, and CHANGELOG.md's
+# "## Unreleased" renamed to "## 12.1.0") is reachable from the tag only; it is never pushed to
+# main. main's ruleset lets nobody but an admin update main, and this workflow's GITHUB_TOKEN is
+# not one, so the release commit lives on the tag and main catches up in the next batch PR
+# (RELEASING.md). Pushing a tag sends the commit with it; the tag ruleset forbids deleting or
+# moving it, which keeps that commit alive.
+#
+# A tag pushed with GITHUB_TOKEN does not trigger `push: tags` workflows, so BOTH tag-driven
+# workflows are dispatched explicitly (workflow_dispatch is exempt from that rule), at the tag:
+# publish.yml for the release assets and docker-engine.yml for the GHCR images. Both check out
+# the tag, so they build the bump commit and every binary, latest.json and image reports this
+# version.
+#
+# A tag cannot be moved and its build takes ~25 minutes, so everything that can refuse it runs
+# first: the version (X.Y.Z, newer than every release, not yet tagged), the CHANGELOG section,
+# the lockfiles resolving with --locked after the bump, and `ci` on the commit the bump goes on.
+# That commit's own run (a push to main runs every lane) is not waited for when its tree is the
+# tree a passing run already tested: the merged PR's head, up to date with main
+# (.github/scripts/release-ci-verdict.mjs). When that PR's change turned every lane on (a batch
+# PR always does: it syncs VERSION and the lockfiles), its run counts on its own, so a red or
+# unfinished run on main's previous commit no longer holds the tag (v12.6.3 waited 16 min for
+# main's run of the merge commit while the PR's full run had already passed on the same tree).
+# The bump itself is version strings and the
+# CHANGELOG heading: checked here by update-version.js --check, the file list below and cargo's
+# --locked resolution, not by a second full ci run.
+#
+# When ci failed on a flake: `gh run rerun <id> --failed`, then dispatch again. Emergencies only,
+# skipping that wait: add -f force=true.
+name: release-tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, X.Y.Z (e.g. 12.1.0). CHANGELOG.md needs its text under '## Unreleased' (or '## X.Y.Z')."
+        required: true
+        type: string
+      prerelease:
+        description: "Publish as a pre-release, promoted by hand after a console test (the release policy). Off: the release, latest.json for the stable channel and the :latest images move at once."
+        type: boolean
+        default: true
+      force:
+        description: "Emergency only: tag even though ci has not passed on this commit"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Dispatched on main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::dispatch this on main (gh workflow run release-tag.yml --ref main -f version=X.Y.Z)"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Check the version and that its tag is new
+        id: version
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="$VERSION_INPUT"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::version '$version' is not X.Y.Z (no leading v)"
+            exit 1
+          fi
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag already exists"
+            exit 1
+          fi
+          previous="$(git ls-remote --tags --refs origin 'refs/tags/v*' | sed 's#.*refs/tags/v##' \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          if [ -n "$previous" ] && [ "$(printf '%s\n%s\n' "$previous" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+            echo "::error::$version is not newer than the last release, $previous"
+            exit 1
+          fi
+          echo "releasing $version (last release: ${previous:-none}) on top of $GITHUB_SHA"
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "previous=$previous"
+          } >> "$GITHUB_OUTPUT"
+
+      # The same files scripts/release.sh stages. CHANGELOG.md: the batch PR wrote the entry under
+      # "## Unreleased"; this renames the heading. It also refuses when main's CHANGELOG has not
+      # caught up with the last release (its text would ship again as this release's notes).
+      - name: Bump the version files and name the CHANGELOG section
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PREVIOUS: ${{ steps.version.outputs.previous }}
+        run: |
+          set -euo pipefail
+          node scripts/update-version.js "$VERSION"
+          node scripts/update-version.js --check
+          node scripts/release/changelog-release.mjs "$VERSION" --previous "$PREVIOUS"
+          allowed=" VERSION client/package.json client/package-lock.json client/src-tauri/tauri.conf.json"
+          allowed="$allowed client/src-tauri/Cargo.toml payload/include/config.h engine/Cargo.toml"
+          allowed="$allowed engine/Cargo.lock client/src-tauri/Cargo.lock CHANGELOG.md"
+          # PS5Upload Play's contentVersion (13.0.0 -> 13.000.000), once the app is in the tree.
+          allowed="$allowed apps/play/sce_sys/param.json "
+          changed="$(git status --porcelain --untracked-files=all | cut -c4-)"
+          for f in $changed; do
+            case "$allowed" in
+              *" $f "*) ;;
+              *) echo "::error::the bump changed $f, which is not a version file"; exit 1 ;;
+            esac
+          done
+          printf 'bump changes:\n%s\n' "$changed"
+          git diff --stat
+
+      # publish.yml and docker-engine.yml build with --locked: a lockfile the bump left behind would
+      # fail them twenty minutes in. Resolving takes seconds.
+      - name: The lockfiles still resolve with --locked
+        run: |
+          set -euo pipefail
+          (cd engine && cargo metadata --locked --format-version 1 >/dev/null)
+          (cd client/src-tauri && cargo metadata --locked --format-version 1 >/dev/null)
+          echo "engine and desktop lockfiles resolve with --locked"
+
+      # The bump goes on GITHUB_SHA (main's head when dispatched); ci must vouch for that commit.
+      # A pass on any run of it counts, and so does a pass on the merged PR's head when its tree is
+      # this commit's tree and either every lane ran on the PR or the parent passes too
+      # (release-ci-verdict.mjs). A failure is not final at once:
+      # ci-runner-retry may still re-run the jobs GitHub never gave a runner.
+      - name: Wait for ci to pass on the commit the bump goes on
+        if: ${{ !inputs.force }}
+        timeout-minutes: 90
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          absent=0
+          failed=0
+          while :; do
+            out="$(node .github/scripts/release-ci-verdict.mjs "$GITHUB_SHA")"
+            verdict="$(jq -r .verdict <<< "$out")"
+            reason="$(jq -r .reason <<< "$out")"
+            case "$verdict" in
+              pass)
+                echo "$reason"
+                echo "ci: $reason" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+              pending)
+                absent=0
+                failed=0
+                echo "waiting: $reason"
+                ;;
+              absent)
+                absent=$((absent + 1))
+                echo "no ci run yet: $reason"
+                if [ "$absent" -ge 10 ]; then
+                  echo "::error::no ci run for $GITHUB_SHA after 5 minutes ($reason). Run it (gh workflow run ci)," \
+                    "then dispatch again, or dispatch with force=true in an emergency. Nothing was tagged."
+                  exit 1
+                fi
+                ;;
+              *)
+                failed=$((failed + 1))
+                echo "not passed: $reason"
+                if [ "$failed" -ge 10 ]; then
+                  echo "::error::ci did not pass on $GITHUB_SHA ($reason). Fix it, or re-run a flake" \
+                    "(gh run rerun <id> --failed), then dispatch again, or dispatch with force=true in an emergency." \
+                    "Nothing was tagged."
+                  exit 1
+                fi
+                ;;
+            esac
+            sleep 30
+          done
+
+      - name: Commit the bump, tag it, push the tag
+        id: tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -- VERSION client/package.json client/package-lock.json client/src-tauri/tauri.conf.json \
+              client/src-tauri/Cargo.toml payload/include/config.h engine/Cargo.toml engine/Cargo.lock \
+              client/src-tauri/Cargo.lock CHANGELOG.md
+            if [ -f apps/play/sce_sys/param.json ]; then git add -- apps/play/sce_sys/param.json; fi
+            git commit -q -m "$VERSION"
+          fi
+          commit="$(git rev-parse HEAD)"
+          git tag -a "$TAG" -m "$TAG" "$commit"
+          # Only the tag: the commit travels with it. Nothing is pushed to main.
+          git push origin "refs/tags/$TAG"
+          echo "Tagged $commit (on top of $GITHUB_SHA) as $TAG"
+          {
+            echo "### $TAG"
+            echo
+            echo "- tagged commit: \`$commit\`, on top of main's \`$GITHUB_SHA\`"
+            echo "- main keeps its version files until the next batch PR: RELEASING.md, after a release"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dispatch publish and docker-engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          gh workflow run publish.yml --ref "$TAG" -f tag="$TAG" -f prerelease="$PRERELEASE"
+          if [ "$PRERELEASE" = true ]; then
+            gh workflow run docker-engine.yml --ref "$TAG" -f tag="$TAG"
+          else
+            # A release GITHUB_TOKEN creates fires no `release` event, so the images' :latest moves
+            # in the same run that builds them.
+            gh workflow run docker-engine.yml --ref "$TAG" -f tag="$TAG" -f promote=true
+          fi
+          echo "- publish and docker-engine dispatched (pre-release: $PRERELEASE)" >> "$GITHUB_STEP_SUMMARY"
+
+      # The merge this release is cut from started release-cache.yml on main, and it holds two
+      # macOS and two Linux runners for ~20 min, with publish's 3 macOS jobs needing the free
+      # repository's 5 (v12.6.0 and v12.6.2 queued their macOS builds 5-16 min). Started together
+      # it warms little for this release (its header has the numbers), so it makes room. A
+      # cancelled warm costs nothing: the next push to main runs it again. Never fails the release.
+      - name: Make room for publish (cancel a release-cache warm still running)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          for status in queued in_progress; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-cache.yml/runs?branch=main&status=$status&per_page=20" \
+              --jq '.workflow_runs[].id' || true
+          done | sort -u | while read -r id; do
+            [ -n "$id" ] || continue
+            if gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" >/dev/null; then
+              echo "cancelled release-cache run $id"
+            fi
+          done
+          exit 0

@@ -1,0 +1,304 @@
+//! The unified install status + metrics types (spec 2 §4, §5). One status
+//! object replaces the scattered dpi_ok/dpi_rc/register_path/may_not_launch/
+//! ambiguous/via/bridge fields. No I/O, no Sony calls.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Resolve,
+    Deliver,
+    Install,
+    Verify,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Route {
+    Loopback,
+    Stream,
+    Path,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Installed,
+    MayNotLaunch,
+    Failed,
+    /// Sony accepted it and nothing failed, but this engine cannot say it finished: the console
+    /// fetches a bare link by itself, or an update's version had not moved when the wait ended.
+    /// The console may still be working on it; the package is kept.
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchVerdict {
+    Applied,
+    DidNotApply,
+    Regressed,
+    Inconclusive,
+}
+
+impl From<ps5upload_core::patch_verify::PatchVerdict> for PatchVerdict {
+    fn from(v: ps5upload_core::patch_verify::PatchVerdict) -> Self {
+        use ps5upload_core::patch_verify::PatchVerdict as C;
+        match v {
+            C::Applied => PatchVerdict::Applied,
+            C::DidNotApply => PatchVerdict::DidNotApply,
+            C::Regressed => PatchVerdict::Regressed,
+            C::Inconclusive => PatchVerdict::Inconclusive,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailReason {
+    LoaderUnreachable,
+    NoBringup,
+    NoImage,
+    SourceGone,
+    /// The file behind the link changed during the install: what the console holds so far cannot
+    /// be finished with it.
+    OriginChanged,
+    SonyRefused,
+    DestructiveGuard,
+    BadRequest,
+    /// Sony accepted the install but the console stopped pulling the package
+    /// before it finished. The source is kept for a retry.
+    Stalled,
+    /// Sony refused a stream the console never fetched from: it could not
+    /// reach this computer (firewall, VPN, another network).
+    StreamUnreachable,
+    /// As above, but Sony named the PS5's proxy setting as the cause.
+    StreamProxy,
+    /// Sony refused a package installed from the console's own storage (the
+    /// staged / Loopback route) with a code measured on that route alone:
+    /// 0x80B2116F (FW 9.60, 13.60) or 0x80B2150F (FW 5.10). The same package
+    /// streamed from a computer installs, so the fix is the route, not the file.
+    StagedRefused,
+    /// The user stopped it.
+    Cancelled,
+    /// A PS4 update or add-on whose base game is not on the console. Sony accepts one and writes
+    /// nothing (measured), so it is refused up front.
+    BaseMissing,
+    /// Another install holds the console, or this package is already being served to it.
+    Busy,
+    /// ShadowMount+ has this title registered from a disk image: Sony would install over the live
+    /// registration and leave it with both (measured). The image has to be moved away first.
+    ImageMounted,
+    /// The installer took the request and its answer never came back. Sony may have it.
+    ReplyLost,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Metrics {
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub served_bytes: u64,
+    #[serde(default)]
+    pub throughput_mbps: f64,
+    #[serde(default)]
+    pub phase_ms: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default)]
+    pub sony_rc: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallStatus {
+    pub job: String,
+    pub ps5_addr: String,
+    pub content_id: String,
+    pub title_id: Option<String>,
+    pub phase: Phase,
+    pub route: Option<Route>,
+    pub verdict: Option<Verdict>,
+    pub code: u32,
+    pub hint: Option<String>,
+    pub reason: Option<FailReason>,
+    pub metrics: Metrics,
+    pub app_ver_before: Option<String>,
+    pub app_ver_after: Option<String>,
+    pub patch_verdict: Option<PatchVerdict>,
+    pub shortened: bool,
+    /// The failure is the console refusing a package from its own storage and the same
+    /// package can safely be sent through Stream: the client may offer "Retry with Stream".
+    #[serde(default)]
+    pub retry_with_stream: bool,
+    /// With `FailReason::DestructiveGuard`: what the install would replace, so the client can ask
+    /// in the right words: "game" (Sony removes it first) or "update" (one already applied, which
+    /// re-applying can undo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    /// The package's type as the engine came to know it (`PS4DP`, `PS5GD`…), for a check the
+    /// client goes on making after the job has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_type: Option<String>,
+    /// Windows only: which local adapter faces the console, what network category Windows gave it
+    /// and whether the firewall lets this engine in on it. Set when the console could not reach
+    /// this computer; the UI offers the fixes it implies. Never set off Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_diag: Option<crate::win_net::NetDiag>,
+    /// With `FailReason::StreamUnreachable` from the reach check or the no-request watchdog
+    /// (#942): where the console was sent and how its connect ended, for the client to word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<super::reach::ReachFail>,
+    /// On a running job: what it is waiting for before the console has moved a byte (an earlier
+    /// install's call, the reach check, the console's first request). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<super::reach::Waiting>,
+    /// Epoch seconds (the engine has no date crate and stamps time this way
+    /// everywhere, e.g. session `created_at_unix`); the client formats it.
+    pub started_at: u64,
+    pub updated_at: u64,
+}
+
+impl InstallStatus {
+    /// A fresh status in the Resolve phase with empty metrics and `now`
+    /// timestamps.
+    pub fn new(job: &str, ps5_addr: &str, content_id: &str) -> Self {
+        let now = now_unix();
+        InstallStatus {
+            job: job.to_string(),
+            ps5_addr: ps5_addr.to_string(),
+            content_id: content_id.to_string(),
+            title_id: None,
+            phase: Phase::Resolve,
+            route: None,
+            verdict: None,
+            code: 0,
+            hint: None,
+            reason: None,
+            metrics: Metrics::default(),
+            app_ver_before: None,
+            app_ver_after: None,
+            patch_verdict: None,
+            shortened: false,
+            retry_with_stream: false,
+            replaces: None,
+            package_type: None,
+            net_diag: None,
+            reach: None,
+            waiting: None,
+            started_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+/// Current time as epoch seconds (matches the engine's `created_at_unix`).
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// What a finished install shows as delivered. The count of bytes sent includes every range the
+/// console read twice (its installer re-reads the package's end), so it can pass the package's
+/// size: a finished job then said more was delivered than there is.
+pub fn served_of_total(served: u64, total: u64) -> u64 {
+    if total > 0 {
+        served.min(total)
+    } else {
+        served
+    }
+}
+
+/// served_bytes as MB (1_000_000) over the deliver phase in seconds.
+pub fn throughput_mbps(served_bytes: u64, deliver_ms: u64) -> f64 {
+    if deliver_ms == 0 {
+        return 0.0;
+    }
+    (served_bytes as f64 / 1_000_000.0) / (deliver_ms as f64 / 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_serializes_with_spec_field_names_and_nulls() {
+        let s = InstallStatus {
+            job: "j1".into(),
+            ps5_addr: "192.168.0.100:9114".into(),
+            content_id: "UP4433-PPSA17221_00".into(),
+            title_id: Some("PPSA17221".into()),
+            phase: Phase::Deliver,
+            route: Some(Route::Stream),
+            verdict: None,
+            code: 0,
+            hint: None,
+            reason: None,
+            metrics: Metrics::default(),
+            app_ver_before: None,
+            app_ver_after: None,
+            patch_verdict: None,
+            shortened: false,
+            retry_with_stream: false,
+            replaces: None,
+            package_type: None,
+            net_diag: None,
+            reach: None,
+            waiting: None,
+            started_at: 1_790_000_000,
+            updated_at: 1_790_000_001,
+        };
+        let v: serde_json::Value = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["phase"], "deliver");
+        assert_eq!(v["route"], "stream");
+        assert!(v["verdict"].is_null());
+        assert!(v["reason"].is_null());
+        assert!(v["patch_verdict"].is_null());
+        assert_eq!(v["shortened"], false);
+        assert_eq!(v["metrics"]["total_bytes"], 0);
+        assert_eq!(v["metrics"]["retries"], 0);
+    }
+
+    #[test]
+    fn enum_wire_strings_match_spec() {
+        assert_eq!(
+            serde_json::to_value(Verdict::MayNotLaunch).unwrap(),
+            "may_not_launch"
+        );
+        assert_eq!(
+            serde_json::to_value(Verdict::Unverified).unwrap(),
+            "unverified"
+        );
+        assert_eq!(serde_json::to_value(Route::Loopback).unwrap(), "loopback");
+        assert_eq!(serde_json::to_value(Phase::Failed).unwrap(), "failed");
+        assert_eq!(
+            serde_json::to_value(PatchVerdict::DidNotApply).unwrap(),
+            "did_not_apply"
+        );
+        assert_eq!(
+            serde_json::to_value(FailReason::LoaderUnreachable).unwrap(),
+            ps5upload_core::payload_lifecycle::DPI_REASON_LOADER_UNREACHABLE
+        );
+    }
+
+    #[test]
+    fn throughput_is_mb_over_deliver_seconds() {
+        assert!((throughput_mbps(100_000_000, 1000) - 100.0).abs() < 1e-6);
+        assert_eq!(throughput_mbps(1, 0), 0.0);
+    }
+
+    #[test]
+    fn a_finished_install_never_shows_more_delivered_than_the_package() {
+        // The console read the last 262 MiB twice.
+        assert_eq!(served_of_total(1_262, 1_000), 1_000);
+        assert_eq!(served_of_total(900, 1_000), 900);
+        // No total known: the count stands.
+        assert_eq!(served_of_total(5, 0), 5);
+    }
+}

@@ -1,0 +1,4229 @@
+//! Automatic save backups, run by the engine: every few minutes, each saved console's saves that
+//! changed since their last backup are copied into a folder the engine can write, a few versions
+//! of each kept. Because the engine runs them, they carry on with no window open — in the Docker
+//! image (always on) they run around the clock; in the desktop app, while the app runs.
+//!
+//! A backup is the same as the Saves screen's Backup button: download the save folder, tidy it
+//! (`ps5upload_core::save_archive::backup_finalize`), zip it as `<title_id>/…`. The engine's own
+//! routes do the console work (download, list, delete, upload) over loopback, exactly as the app
+//! drives them, so there is one transfer path to trust.
+//!
+//! Restore (`POST /api/save-backup/restore`) puts one backup back: it unzips and checks the
+//! backup first, backs up the save that is there now (so a restore can itself be undone), then
+//! empties the save folder and uploads the backup into it.
+//!
+//! The folder is arranged by game (`<TITLE>/…`) or by user (`<name>_<id>/Encrypted/PS5/<TITLE>/…`,
+//! #886, `save_layout`); listing, restoring and the versions kept read both, so a change of layout
+//! never strands a backup. By user, a decrypted copy can be left with each backup of a PS5 save,
+//! and "Save as a file for a friend or another PS5" can go straight into the user's Decrypted
+//! folder (`POST /api/save-backup/export`).
+//!
+//! Settings, and what was last backed up, are kept in `state/` under the data folder.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::Query;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use ps5upload_core::save_archive::{
+    auto_backup_stem, backup_finalize, backup_tag, cleanup_temp_dir, make_temp_dir,
+    restore_prepare, unzip_strict, zip_comment, zip_folder_noted,
+};
+use ps5upload_core::saves::SaveEntry;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::save_backup_run::{self as runs, Place, Which};
+use crate::save_layout::{self as layout, Arrange, DecryptedStatus, Kind, Layout, Owner, Platform};
+
+/// How often the consoles are looked at, in minutes, unless the settings say otherwise.
+pub const DEFAULT_INTERVAL_MINUTES: u32 = 10;
+/// The interval the settings may choose: 5 minutes to a day.
+pub const INTERVAL_MINUTES: std::ops::RangeInclusive<u32> = 5..=1440;
+/// How often the waiting loop looks at the settings again, so a new interval counts at once.
+const RECHECK: Duration = Duration::from_secs(30);
+/// A save written to in the last few minutes is probably still being written: wait.
+pub const SETTLE_SECS: i64 = 180;
+pub const DEFAULT_KEEP: u32 = 5;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// A folder the engine can write (in Docker, one inside a mounted volume).
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default = "default_keep")]
+    pub keep: u32,
+    /// The consoles to back up (bare IPs), as the app's console list has them.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Backup folders used before `dir`: their backups still list and restore, newest folder
+    /// first. New backups go only into `dir`.
+    #[serde(default)]
+    pub old_dirs: Vec<String>,
+    /// Minutes from the end of one automatic pass to the start of the next (5 to 1440).
+    /// A settings file from before it was a choice reads as 10.
+    #[serde(default = "default_interval_minutes")]
+    pub interval_minutes: u32,
+    /// A drive in the PS5 itself (`/data` internal, `/mnt/ext<N>` M.2, `/mnt/usb<N>` USB) that
+    /// also gets a copy of each backup; "" for none (`save_backup_console`). An M.2 or USB copy
+    /// outlives a reset of the internal storage; an internal one does not.
+    #[serde(default)]
+    pub console_drive: String,
+    /// How backups are arranged in `dir` and on the PS5 drive (#886): by game, as always, or by
+    /// user (`save_layout`). New backups go the chosen way; ones made before stay where they are
+    /// and still list, restore and count towards `keep`.
+    #[serde(default)]
+    pub layout: Layout,
+    /// By user: a game's new folder is `<TITLE> - <game>` when the console names the game.
+    #[serde(default)]
+    pub game_names: bool,
+    /// By user: each automatic backup of a PS5 save also leaves a decrypted copy (one that opens
+    /// on any PS5) in the user's Decrypted folder, `keep` of them.
+    #[serde(default)]
+    pub decrypted_copy: bool,
+    /// Folders on the PS5 backed up with the saves (#899): a port's or an emulator's saves kept in
+    /// a folder of its own. Each is zipped whole into `Folders/<name>/` with the same versions to
+    /// keep (`save_folders`); empty: none.
+    #[serde(default)]
+    pub folders: Vec<String>,
+}
+
+impl Settings {
+    /// The layout of the backup folder (and its PS5 drive copies).
+    pub fn arrange(&self) -> Arrange {
+        Arrange {
+            layout: self.layout,
+            game_names: self.game_names,
+        }
+    }
+
+    /// The wait between automatic passes, kept in its range whatever the file says.
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(u64::from(clamp_interval(self.interval_minutes)) * 60)
+    }
+
+    /// Every folder backups are read from: `dir`, then the earlier ones.
+    pub fn read_dirs(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for d in std::iter::once(&self.dir).chain(&self.old_dirs) {
+            let d = d.trim();
+            if !d.is_empty() && !out.iter().any(|o| same_dir(o, d)) {
+                out.push(d.to_string());
+            }
+        }
+        out
+    }
+
+    /// `dir` changed to `next`: the folder it leaves stays readable (an earlier one).
+    pub fn move_to(&mut self, next: &str) {
+        let next = next.trim().to_string();
+        let prev = std::mem::replace(&mut self.dir, next.clone());
+        let prev = prev.trim();
+        if !prev.is_empty() && !same_dir(prev, &next) {
+            self.old_dirs.insert(0, prev.to_string());
+        }
+        self.old_dirs
+            .retain(|d| !d.trim().is_empty() && !same_dir(d, &next));
+        let mut seen: Vec<String> = Vec::new();
+        self.old_dirs.retain(|d| {
+            let fresh = !seen.iter().any(|o| same_dir(o, d));
+            seen.push(d.clone());
+            fresh
+        });
+    }
+}
+
+/// Two spellings of one folder (a trailing separator, Windows letter case).
+fn same_dir(a: &str, b: &str) -> bool {
+    let t = |s: &str| s.trim().trim_end_matches(['/', '\\']).to_string();
+    let (a, b) = (t(a), t(b));
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+fn default_keep() -> u32 {
+    DEFAULT_KEEP
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            enabled: false,
+            dir: String::new(),
+            keep: DEFAULT_KEEP,
+            hosts: Vec::new(),
+            old_dirs: Vec::new(),
+            interval_minutes: DEFAULT_INTERVAL_MINUTES,
+            console_drive: String::new(),
+            layout: Layout::ByGame,
+            game_names: false,
+            decrypted_copy: false,
+            folders: Vec::new(),
+        }
+    }
+}
+
+fn default_interval_minutes() -> u32 {
+    DEFAULT_INTERVAL_MINUTES
+}
+
+pub fn clamp_keep(n: u32) -> u32 {
+    n.clamp(1, 50)
+}
+
+pub fn clamp_interval(minutes: u32) -> u32 {
+    minutes.clamp(*INTERVAL_MINUTES.start(), *INTERVAL_MINUTES.end())
+}
+
+/// How much longer to wait before the next pass, `since` the last one ended: `interval` less
+/// that, never more than `RECHECK` so a changed interval is looked at again soon.
+fn wait_left(since: Duration, interval: Duration) -> Option<Duration> {
+    interval
+        .checked_sub(since)
+        .filter(|d| !d.is_zero())
+        .map(|d| d.min(RECHECK))
+}
+
+/// What the last pass did, for the Saves screen.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Status {
+    pub running: bool,
+    /// Unix ms of the last finished pass, 0 when none.
+    pub last_at: u64,
+    pub backed_up: u32,
+    pub failed: u32,
+    pub last_error: Option<String>,
+    /// The last copies to the PS5 drive (`Settings::console_drive`); None before any.
+    pub console_copy: Option<crate::save_backup_console::CopyStatus>,
+    /// The last decrypted copies made with the backups (`Settings::decrypted_copy`); None
+    /// before any.
+    pub decrypted: Option<DecryptedStatus>,
+}
+
+/// Console and save path → the save's modification time when it was last backed up.
+pub type Done = BTreeMap<String, i64>;
+
+pub(crate) fn done_key(host: &str, path: &str) -> String {
+    format!("{host}|{path}")
+}
+
+/// The saves that need a backup: a game's (a PS5 game's, one in the Switch emulator, or a
+/// PlayStation or PlayStation 2 emulator's cards or saved states; not the console's own
+/// `sce_backup*` folders, which it lists among the saves, empty), changed since the
+/// last one, and not written to in the last few minutes. A save never backed up counts as changed.
+/// Not while its game (or emulator) runs (`running`, upper-case title IDs): the game may be
+/// writing it, and a long pause between writes looks settled. It is due again once the game
+/// closes, as nothing marks it done.
+pub fn needing_backup<'a>(
+    host: &str,
+    saves: &'a [SaveEntry],
+    done: &Done,
+    now_secs: i64,
+    running: &BTreeSet<String>,
+) -> Vec<&'a SaveEntry> {
+    saves
+        .iter()
+        .filter(|e| {
+            !crate::emulator_saves::titles_of(crate::emulator_saves::app_of(e))
+                .iter()
+                .any(|a| running.contains(&a.to_ascii_uppercase()))
+                && crate::emulator_saves::backs_up(e)
+                && e.mtime > 0
+                && now_secs - e.mtime >= SETTLE_SECS
+                && e.mtime > done.get(&done_key(host, &e.path)).copied().unwrap_or(0)
+        })
+        .collect()
+}
+
+/// `YYYY-MM-DD_HHMMSS` in UTC: sorts in time order, and only plain characters.
+pub fn stamp(ms: u64) -> String {
+    let (y, m, d) = crate::event_journal::ymd_from_ms(ms);
+    let secs = (ms / 1000) % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}_{:02}{:02}{:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ── persistence ─────────────────────────────────────────────────────────
+
+fn state_dir() -> Option<PathBuf> {
+    let dir = match std::env::var("PS5UPLOAD_STATE_DIR") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+        _ if cfg!(test) => return None,
+        _ => crate::remote::store::data_dir()?.join("state"),
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// The file `name` in the engine's state folder; None when there is none (in tests).
+pub(crate) fn state_file(name: &str) -> Option<PathBuf> {
+    state_dir().map(|d| d.join(name))
+}
+
+pub(crate) fn load<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
+    state_dir()
+        .map(|d| load_from(&d.join(name)))
+        .unwrap_or_default()
+}
+
+/// The settings or records in `path`: the defaults when there is none. One that cannot be read as
+/// what it should hold is not dropped in silence (the next save would write the defaults over
+/// it): it is logged and kept beside as `<file>.bad`, and the defaults are used.
+pub(crate) fn load_from<T: for<'de> Deserialize<'de> + Default>(path: &std::path::Path) -> T {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(e) => {
+            crate::log_warn!("could not read {}: {e}; using the defaults", path.display());
+            return T::default();
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(".bad");
+            let bad = std::path::PathBuf::from(bad);
+            let kept = std::fs::rename(path, &bad);
+            crate::log_warn!(
+                "{} could not be read ({e}); {}; starting from the defaults",
+                path.display(),
+                match kept {
+                    Ok(()) => format!("kept as {}", bad.display()),
+                    Err(re) => format!("it could not be kept aside ({re})"),
+                }
+            );
+            T::default()
+        }
+    }
+}
+
+pub(crate) fn save<T: Serialize>(name: &str, value: &T) -> std::io::Result<()> {
+    let Some(dir) = state_dir() else {
+        return Ok(());
+    };
+    save_to(&dir.join(name), value)
+}
+
+/// Writes `value` to `path` through a temporary file; an error names the file.
+pub(crate) fn save_to<T: Serialize>(path: &std::path::Path, value: &T) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let what = format!(
+        "save {}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    );
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| std::io::Error::other(format!("{what}: {e}")))?;
+    // One writer at a time: two at once shared the temporary file, so one's rename failed (a
+    // settings change answered as an error though it applied) or a file of mixed halves was
+    // moved into place and read as damaged at the next start.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::write(&tmp, bytes)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| crate::state_io::io_error(&what, path, e))
+}
+
+const SETTINGS_FILE: &str = "save-backup.json";
+const DONE_FILE: &str = "save-backup-done.json";
+
+struct Shared {
+    settings: Settings,
+    status: Status,
+}
+
+fn shared() -> &'static Mutex<Shared> {
+    static S: OnceLock<Mutex<Shared>> = OnceLock::new();
+    S.get_or_init(|| {
+        Mutex::new(Shared {
+            settings: load(SETTINGS_FILE),
+            status: Status::default(),
+        })
+    })
+}
+
+pub(crate) fn settings() -> Settings {
+    shared()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .settings
+        .clone()
+}
+
+// ── the engine's own routes, over loopback ──────────────────────────────
+
+static BASE: OnceLock<String> = OnceLock::new();
+
+/// Starts the periodic pass. `bind` is the engine's listen address (its port is reached on
+/// 127.0.0.1), `base_path` the optional URL prefix (`PS5UPLOAD_BASE_URL`).
+pub fn spawn(bind: &str, base_path: &str) {
+    let port = bind
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(19113);
+    let base = base_path.trim_matches('/');
+    let prefix = if base.is_empty() {
+        String::new()
+    } else {
+        format!("/{base}")
+    };
+    let _ = BASE.set(format!("http://127.0.0.1:{port}{prefix}"));
+    // A pass at start, then each one the chosen interval after the previous one ended. The
+    // interval is read again while waiting, so a new one counts without a restart.
+    tokio::spawn(async move {
+        loop {
+            let _ = tokio::task::spawn_blocking(|| {
+                if let Err(e) = run_pass() {
+                    crate::log_warn!("save backup: {e}");
+                }
+            })
+            .await;
+            let ended = std::time::Instant::now();
+            while let Some(d) = wait_left(ended.elapsed(), settings().interval()) {
+                tokio::time::sleep(d).await;
+            }
+        }
+    });
+}
+
+fn api(path: &str) -> Result<String, String> {
+    BASE.get()
+        .map(|b| format!("{b}{path}"))
+        .ok_or_else(|| "save backup is not running".to_string())
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(120)))
+        .http_status_as_error(false)
+        // The engine is on this computer. An `http_proxy` / `ALL_PROXY` in the environment would
+        // otherwise take 127.0.0.1 to the proxy: every pass then found no console and made no
+        // backup, with nothing in the status.
+        .proxy(None)
+        .build()
+        .into()
+}
+
+fn read_json(mut r: ureq::http::Response<ureq::Body>) -> Result<Value, String> {
+    let status = r.status();
+    let text = r.body_mut().read_to_string().unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if status.is_success() {
+        Ok(v)
+    } else {
+        Err(v
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or(format!("HTTP {status}")))
+    }
+}
+
+pub(crate) fn post(path: &str, body: Value) -> Result<Value, String> {
+    read_json(
+        agent()
+            .post(&api(path)?)
+            .header("content-type", "application/json")
+            .send(body.to_string())
+            .map_err(|e| e.to_string())?,
+    )
+}
+
+pub(crate) fn get(path: &str) -> Result<Value, String> {
+    read_json(agent().get(&api(path)?).call().map_err(|e| e.to_string())?)
+}
+
+pub(crate) fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Waits for a transfer job to finish.
+pub(crate) fn wait_job(job_id: &str) -> Result<(), String> {
+    loop {
+        let v = get(&format!("/api/jobs/{job_id}"))?;
+        match v.get("status").and_then(Value::as_str) {
+            Some("done") => return Ok(()),
+            Some("failed") => {
+                return Err(v
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("transfer failed")
+                    .to_string())
+            }
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
+/// The install table the router built: installs live in their own state, not in `/api/jobs`.
+static INSTALLS: OnceLock<crate::pkg_install::PkgInstallStateHandle> = OnceLock::new();
+
+pub(crate) fn watch_installs(installs: crate::pkg_install::PkgInstallStateHandle) {
+    let _ = INSTALLS.set(installs);
+}
+
+/// A transfer, an install or a console file job on `host` is running: a backup would only compete
+/// with it. Its management traffic slows an install's disk writes a lot (measured on exFAT: from
+/// 120 to 10 MB/s).
+pub(crate) fn console_busy(host: &str) -> bool {
+    if console_job_running(host, INSTALLS.get()) {
+        return true;
+    }
+    let Ok(Value::Array(jobs)) = get("/api/jobs") else {
+        return false;
+    };
+    jobs.iter().any(|j| {
+        j.get("status").and_then(Value::as_str) == Some("running")
+            && j.get("job")
+                .map(|job| mentions_host(&job.to_string(), host))
+                .unwrap_or(false)
+    })
+}
+
+/// A job this engine runs in-process against `host`: no round trip to ask.
+fn console_job_running(
+    host: &str,
+    installs: Option<&crate::pkg_install::PkgInstallStateHandle>,
+) -> bool {
+    crate::helper_stop::is_busy(host) || installs.is_some_and(|i| i.jobs.active_for(host))
+}
+
+/// `text` names `host` as a whole address: `1.2.3.4` is not found in `1.2.3.40`.
+pub fn mentions_host(text: &str, host: &str) -> bool {
+    !host.is_empty()
+        && text.match_indices(host).any(|(i, _)| {
+            let before = text[..i].chars().next_back();
+            let after = text[i + host.len()..].chars().next();
+            let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '.'));
+            edge(before) && edge(after)
+        })
+}
+
+/// The console's saves, and the emulators' (files of their own, which the console's list leaves
+/// out): the Switch emulator's, and the PlayStation and PlayStation 2 emulators' cards and saved
+/// states.
+pub(crate) fn list_saves(host: &str) -> Result<Vec<SaveEntry>, String> {
+    let v = get(&format!("/api/ps5/saves/list?addr={}", enc(host)))?;
+    let mut saves: Vec<SaveEntry> =
+        serde_json::from_value(v.get("saves").cloned().unwrap_or(Value::Array(vec![])))
+            .map_err(|e| format!("saves list: {e}"))?;
+    saves.extend(crate::emulator_saves::list(host));
+    saves.extend(crate::ps2_saves::list(host));
+    Ok(saves)
+}
+
+// ── backup ──────────────────────────────────────────────────────────────
+
+// ── one save operation per console at a time ────────────────────────────
+//
+// The console keeps one save open at a time, and opening another closes the first (writing its
+// copy back). Every operation here asks "is a save open?" and then opens, fills and closes over
+// many requests, so two of them on one console at once passed that check together and then
+// closed each other's save half filled, or backed a folder up while the other was replacing it.
+
+/// Holds the consoles of one save operation until dropped.
+pub(crate) struct SaveOp(Vec<String>);
+
+type SaveOps = (
+    Mutex<BTreeMap<String, std::thread::ThreadId>>,
+    std::sync::Condvar,
+);
+
+fn save_ops() -> &'static SaveOps {
+    static OPS: OnceLock<SaveOps> = OnceLock::new();
+    OPS.get_or_init(Default::default)
+}
+
+/// Waits until no other save operation runs on any of `hosts`, then holds them. A step of an
+/// operation that already holds a console (the same thread: an operation is one thread) passes
+/// straight through, so the steps can each ask. Two consoles are taken together or not at all,
+/// so two copies in opposite directions can't each hold one and wait for the other.
+pub(crate) fn save_op(hosts: &[&str]) -> SaveOp {
+    let me = std::thread::current().id();
+    let (held, freed) = save_ops();
+    let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+    let mut keys: Vec<String> = hosts
+        .iter()
+        .map(|h| crate::helper_stop::console_key(h))
+        .filter(|k| !k.is_empty() && held.get(k) != Some(&me))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    while keys.iter().any(|k| held.contains_key(k)) {
+        held = freed.wait(held).unwrap_or_else(|e| e.into_inner());
+    }
+    for k in &keys {
+        held.insert(k.clone(), me);
+    }
+    SaveOp(keys)
+}
+
+/// [`save_op`] without waiting: None while another save operation runs on `host`. For a save
+/// opened or closed from Save Data, which must neither close a copy's or backup's save part way
+/// through nor wait minutes for one to finish.
+pub(crate) fn try_save_op(host: &str) -> Option<SaveOp> {
+    let me = std::thread::current().id();
+    let (held, _) = save_ops();
+    let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+    let k = crate::helper_stop::console_key(host);
+    if k.is_empty() {
+        return Some(SaveOp(Vec::new()));
+    }
+    match held.get(&k) {
+        Some(t) if *t == me => Some(SaveOp(Vec::new())),
+        Some(_) => None,
+        None => {
+            held.insert(k.clone(), me);
+            Some(SaveOp(vec![k]))
+        }
+    }
+}
+
+/// What Save Data's Open and Close answer while a copy, sync or backup has the console's save.
+pub(crate) const SAVE_JOB_RUNNING: &str =
+    "A save copy, sync or backup is using this PS5's saves now. Try again when it finishes.";
+
+impl Drop for SaveOp {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let (held, freed) = save_ops();
+        let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+        for k in &self.0 {
+            held.remove(k);
+        }
+        freed.notify_all();
+    }
+}
+
+/// Backs up one save into `dir`; returns the zip's path. `tag` marks the kind (`snap`: taken
+/// while the game ran; None: automatic), and each kind keeps its own `keep`. `verify` runs once
+/// the copy is on this computer, before it is kept: an Err throws the copy away.
+pub(crate) fn back_up_one(
+    host: &str,
+    entry: &SaveEntry,
+    dir: &str,
+    keep: u32,
+    tag: Option<&str>,
+    verify: &dyn Fn() -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    back_up_one_sparing(host, entry, dir, keep, tag, verify, None)
+}
+
+/// [`back_up_one`], never pruning `spare`: the backup a restore is putting back, which is in
+/// this folder too and may be the oldest of its kind.
+fn back_up_one_sparing(
+    host: &str,
+    entry: &SaveEntry,
+    dir: &str,
+    keep: u32,
+    tag: Option<&str>,
+    verify: &dyn Fn() -> Result<(), String>,
+    spare: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let _op = save_op(&[host]);
+    let user = entry.user_id as u32;
+    let arrange = arrangement_for(dir);
+    let tmp = make_temp_dir(&entry.title_id)?;
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    let result = (|| {
+        download_save(host, entry, &tmp, verify)?;
+        let st = match tag {
+            Some(t) => format!("{}_{t}", stamp(now_ms())),
+            None => stamp(now_ms()),
+        };
+        let stamp_ok = st
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !plain(&entry.title_id) || entry.title_id.contains('.') || !stamp_ok {
+            return Err("automatic backup: unexpected title id or timestamp".into());
+        }
+        if dir.trim().is_empty() {
+            return Err("automatic backup: no folder chosen".into());
+        }
+        let owner = owner_of(host, entry, arrange);
+        let list = local_list(dir);
+        let rel = layout::place(&list, arrange.layout, Kind::Encrypted, &owner)?;
+        let folder = local_path(dir, &rel);
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("create {}: {e}", folder.display()))?;
+        let dest = folder.join(format!(
+            "{}{st}.zip",
+            auto_backup_stem(&entry.title_id, user)
+        ));
+        let note = backup_note(console_identity(host).as_deref(), Some(user));
+        if let Err(e) = zip_folder_noted(&tmp, &entry.title_id, &dest, &note) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(format!("zip: {e:#}"));
+        }
+        // Older backups go only once the new one is there, so a failed zip never costs one;
+        // counted in both layouts of the folder.
+        let mut spared = vec![dest.as_path()];
+        spared.extend(spare);
+        prune_local_sparing(dir, &entry.title_id, user, backup_tag(&st), keep, &spared);
+        Ok(dest)
+    })();
+    let _ = cleanup_temp_dir(&tmp_s);
+    result
+}
+
+// ── where a backup goes in a folder (#886) ──────────────────────────────
+
+/// `rel` (`a/b`, from `save_layout`) as a path under the local folder `root`.
+pub(crate) fn local_path(root: &str, rel: &str) -> PathBuf {
+    let mut p = PathBuf::from(root);
+    for part in rel.split('/').filter(|s| !s.is_empty()) {
+        p.push(part);
+    }
+    p
+}
+
+/// The local folder `root` as `save_layout` sees it.
+pub(crate) fn local_list(root: &str) -> impl Fn(&str) -> Result<layout::Entries, String> + '_ {
+    move |rel| {
+        let p = local_path(root, rel);
+        let rd = std::fs::read_dir(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        Ok(rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let md = e.metadata().ok()?;
+                Some((name, md.is_dir(), md.len()))
+            })
+            .collect())
+    }
+}
+
+/// Deletes this save's oldest backups of kind `tag` in `dir` (either layout) so `keep` remain,
+/// never `just_made`. Only files named the way this app names its backups.
+pub(crate) fn prune_local(
+    dir: &str,
+    title_id: &str,
+    user: u32,
+    tag: Option<&str>,
+    keep: u32,
+    just_made: &Path,
+) {
+    prune_local_sparing(dir, title_id, user, tag, keep, &[just_made]);
+}
+
+/// [`prune_local`], never deleting any of `spared` (the backup just made, and the one a restore
+/// is putting back). A spared file is told by what it is on disk, however its path is spelled.
+fn prune_local_sparing(
+    dir: &str,
+    title_id: &str,
+    user: u32,
+    tag: Option<&str>,
+    keep: u32,
+    spared: &[&Path],
+) {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let spared: Vec<PathBuf> = spared.iter().map(|p| real(p)).collect();
+    let list = local_list(dir);
+    let files = layout::backup_files(&list, title_id);
+    for old in layout::to_prune(&files, title_id, user, tag, keep) {
+        let p = local_path(dir, &old.rel());
+        if !spared.contains(&real(&p)) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// The layout of the folder `dir`: the backup folder's own; by game for any other (a temporary
+/// folder, a console backup's).
+fn arrangement_for(dir: &str) -> Arrange {
+    let s = settings();
+    if !s.dir.trim().is_empty() && same_dir(dir, &s.dir) {
+        s.arrange()
+    } else {
+        Arrange::default()
+    }
+}
+
+/// The local users of the console at `host`, by account ID, with their names. Kept a while.
+fn user_name(host: &str, user: u32) -> Option<String> {
+    type Seen = BTreeMap<String, (BTreeMap<u32, String>, std::time::Instant)>;
+    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Mutex::default);
+    let fresh = |at: &std::time::Instant| at.elapsed() < Duration::from_secs(600);
+    if let Some((names, at)) = seen.lock().ok()?.get(host) {
+        if fresh(at) {
+            return names.get(&user).cloned();
+        }
+    }
+    let info = ps5upload_core::profile::profile_info(host).ok()?;
+    let names: BTreeMap<u32, String> = info
+        .users
+        .into_iter()
+        .map(|u| (u.uid, u.username.trim().to_string()))
+        .filter(|(_, n)| !n.is_empty())
+        .collect();
+    let name = names.get(&user).cloned();
+    if let Ok(mut g) = seen.lock() {
+        g.insert(host.to_string(), (names, std::time::Instant::now()));
+    }
+    name
+}
+
+/// The name of `title_id` on the console at `host`, for its folder. Kept a while (found or not).
+fn game_name(host: &str, title_id: &str) -> Option<String> {
+    type Seen = BTreeMap<(String, String), (Option<String>, std::time::Instant)>;
+    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Mutex::default);
+    let key = (host.to_string(), title_id.to_string());
+    if let Some((name, at)) = seen.lock().ok()?.get(&key) {
+        if at.elapsed() < Duration::from_secs(600) {
+            return name.clone();
+        }
+    }
+    let name = crate::title_name(host, title_id);
+    if let Ok(mut g) = seen.lock() {
+        g.insert(key, (name.clone(), std::time::Instant::now()));
+    }
+    name
+}
+
+/// Whose save `entry` is and what its folders are named after, for a place arranged `arrange`.
+/// The console is asked for the user's (and game's) name only when they go in a folder name.
+pub(crate) fn owner_of(host: &str, entry: &SaveEntry, arrange: Arrange) -> Owner {
+    let platform = layout::platform_of(entry);
+    let by_user = arrange.layout == Layout::ByUser && platform.is_some();
+    let user = entry.user_id as u32;
+    Owner {
+        title_id: entry.title_id.clone(),
+        user,
+        platform,
+        name: if by_user { user_name(host, user) } else { None },
+        game: if by_user && arrange.game_names {
+            game_name(host, &entry.title_id)
+        } else {
+            None
+        },
+    }
+}
+
+/// The save of a PS5 save folder (`/user/home/<8 hex>/savedata_prospero/<TITLE>`), for a decrypted
+/// export of it.
+pub(crate) fn ps5_save_entry(folder: &str) -> Result<SaveEntry, String> {
+    let folder = folder.trim().trim_end_matches('/');
+    let (title_id, _) = ps5_save_image(&format!("{folder}/x"))
+        .ok_or_else(|| format!("{folder} is not a PS5 save folder"))?;
+    let hex = folder
+        .trim_start_matches("/user/home/")
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let user =
+        u32::from_str_radix(hex, 16).map_err(|_| format!("{folder} is not a PS5 save folder"))?;
+    Ok(SaveEntry {
+        title_id,
+        user_id: user as i32,
+        path: folder.to_string(),
+        size: 0,
+        mtime: 0,
+        kind: "ps5".into(),
+    })
+}
+
+/// The name of a decrypted copy: an automatic one is named and kept like a backup (tagged
+/// `decrypted`); one asked for keeps the name a shared save has (never deleted by the app).
+pub(crate) fn decrypted_name(entry: &SaveEntry, auto: bool, shared_name: &str) -> String {
+    if auto {
+        format!(
+            "{}{}_{}.zip",
+            auto_backup_stem(&entry.title_id, entry.user_id as u32),
+            stamp(now_ms()),
+            layout::DECRYPTED_TAG
+        )
+    } else {
+        shared_name.to_string()
+    }
+}
+
+/// A decrypted copy of the PS5 save `entry` on `host` in the user's Decrypted folder of the local
+/// folder `dir`; `auto_keep`: made with an automatic backup (that many kept), else one the person
+/// asked for. The file's path.
+pub(crate) fn export_decrypted_local(
+    host: &str,
+    entry: &SaveEntry,
+    dir: &str,
+    game_names: bool,
+    auto_keep: Option<u32>,
+) -> Result<String, String> {
+    if dir.trim().is_empty() {
+        return Err("Choose a folder for save backups first (Saves › Automatic backups).".into());
+    }
+    let shared = crate::save_copy::share_file(&crate::save_copy::Live::new(host), &entry.path)?;
+    let arrange = Arrange {
+        layout: Layout::ByUser,
+        game_names,
+    };
+    let owner = owner_of(host, entry, arrange);
+    let list = local_list(dir);
+    let rel = layout::place(&list, Layout::ByUser, Kind::Decrypted, &owner)?;
+    let folder = local_path(dir, &rel);
+    std::fs::create_dir_all(&folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
+    let name = decrypted_name(entry, auto_keep.is_some(), &shared.name);
+    let dest = folder.join(&name);
+    let part = folder.join(format!("{name}.part"));
+    std::fs::copy(&shared.zip, &part)
+        .and_then(|_| std::fs::rename(&part, &dest))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("write {}: {e}", dest.display())
+        })?;
+    if let Some(keep) = auto_keep {
+        let files = layout::decrypted_files(&list, &entry.title_id);
+        let user = entry.user_id as u32;
+        for old in layout::to_prune(
+            &files,
+            &entry.title_id,
+            user,
+            Some(layout::DECRYPTED_TAG),
+            keep,
+        ) {
+            let p = local_path(dir, &old.rel());
+            if p != dest {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+/// Whether an automatic backup of `entry` also gets a decrypted copy under `decrypted_copy` and
+/// `arrange`: by user, and a PS5 game's save (a PS4 one, or an emulator's, can't be opened).
+pub(crate) fn wants_decrypted(decrypted_copy: bool, arrange: Arrange, entry: &SaveEntry) -> bool {
+    decrypted_copy
+        && arrange.layout == Layout::ByUser
+        && layout::platform_of(entry) == Some(Platform::Ps5)
+}
+
+// ── which PS5 a backup was made on ──────────────────────────────────────
+//
+// A PS5 save image opens on any console (a save made on one PS5 mounted on another, FW 13.60,
+// #809); whose it is is data inside it (the account and user in its param.sfo) and the console's
+// save database. A user on another console is another user, so a backup made elsewhere would not
+// load as this user's if it were put in place as it is. From 10.6.0 a backup notes the PS5 it was
+// made on (its Remote Play host-id, the console's MAC) in the zip's comment; a plain restore of
+// one made on another is not put in place as it is but goes the way Restore to another user does
+// (`restore_zip_any_user`). Older backups, and consoles that don't say (Remote Play off), are
+// unknown and never refused.
+
+/// The message for a backup made on another PS5.
+pub(crate) const OTHER_CONSOLE_ERROR: &str = "This backup was made on another PS5, so it would not load as this user's. Use Restore to another user in the game's backups instead.";
+
+/// The PS5 at `host` (its host-id): None when it does not say. Kept for a while per address.
+pub(crate) fn console_identity(host: &str) -> Option<String> {
+    static SEEN: OnceLock<Mutex<BTreeMap<String, (String, std::time::Instant)>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Mutex::default);
+    if let Some((id, at)) = seen.lock().ok()?.get(host) {
+        if at.elapsed() < Duration::from_secs(600) {
+            return Some(id.clone());
+        }
+    }
+    let id = ps5upload_core::ddp::probe(host, Duration::from_millis(1500))
+        .ok()
+        .map(|st| st.host_id.trim().to_ascii_uppercase())
+        .filter(|id| !id.is_empty())?;
+    if let Ok(mut g) = seen.lock() {
+        g.insert(host.to_string(), (id.clone(), std::time::Instant::now()));
+    }
+    Some(id)
+}
+
+/// A backup zip's comment naming the PS5 it was made on and the user whose save it is ("" when
+/// neither is known).
+pub(crate) fn backup_note(console: Option<&str>, user: Option<u32>) -> String {
+    if console.is_none() && user.is_none() {
+        return String::new();
+    }
+    let mut note = json!({ "ps5upload": "save-backup" });
+    if let Some(c) = console {
+        note["console"] = json!(c);
+    }
+    if let Some(u) = user {
+        note["user"] = json!(format!("{u:08x}"));
+    }
+    note.to_string()
+}
+
+/// The PS5 the backup `zip` was made on, from its comment; None for an older backup.
+pub(crate) fn backup_console(zip: &Path) -> Option<String> {
+    let note: Value = serde_json::from_str(&zip_comment(zip).ok()?).ok()?;
+    if note.get("ps5upload").and_then(Value::as_str) != Some("save-backup") {
+        return None;
+    }
+    note.get("console")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|c| !c.is_empty())
+}
+
+/// The user whose save the backup `zip` holds: from its comment, else from an automatic backup's
+/// file name (`<title>_user<8 hex>_<stamp>.zip`). None for a zip that does not say.
+pub(crate) fn backup_user(zip: &Path, title_id: &str) -> Option<u32> {
+    let noted = zip_comment(zip)
+        .ok()
+        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
+        .filter(|n| n.get("ps5upload").and_then(Value::as_str) == Some("save-backup"))
+        .and_then(|n| {
+            let hex = n.get("user")?.as_str()?.to_string();
+            u32::from_str_radix(&hex, 16).ok()
+        });
+    noted.or_else(|| {
+        let name = zip.file_name()?.to_str()?;
+        parse_backup_name(title_id, name).map(|(user, _)| user)
+    })
+}
+
+/// The message for a backup of another user's save.
+pub(crate) const OTHER_USER_ERROR: &str = "This backup is another user's save, and it would not load as this user's. Use Restore to another user in the game's backups instead.";
+
+/// Err when the backup `zip` holds the save of a user other than `user`; unknown is fine.
+pub(crate) fn same_user(zip: &Path, title_id: &str, user: u32) -> Result<(), String> {
+    match backup_user(zip, title_id) {
+        Some(made) if made != user => Err(OTHER_USER_ERROR.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Err when the backup `zip` was made on a PS5 other than `here`; unknown either side is fine.
+pub(crate) fn same_console(zip: &Path, here: Option<&str>) -> Result<(), String> {
+    match (backup_console(zip), here) {
+        (Some(made), Some(here)) if !made.eq_ignore_ascii_case(here) => {
+            Err(OTHER_CONSOLE_ERROR.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Copies the save folder `entry` off `host` into `tmp/<title_id>` and tidies it for a backup
+/// (`backup_finalize`). `verify` runs once the copy is here: an Err stops there.
+pub(crate) fn download_save(
+    host: &str,
+    entry: &SaveEntry,
+    tmp: &Path,
+    verify: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let want = tmp.join(&entry.title_id);
+    match crate::ps2_saves::place_of(&entry.path).filter(|p| p.loose) {
+        // Only some of a folder's entries are the save: each is copied on its own.
+        Some(place) => {
+            std::fs::create_dir_all(&want).map_err(|e| format!("{}: {e}", want.display()))?;
+            for e in folder_entries(host, place.folder)? {
+                let Some(name) = e.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if name == "." || name == ".." || !place.holds(name) {
+                    continue;
+                }
+                let kind = if e.get("kind").and_then(Value::as_str) == Some("dir") {
+                    "folder"
+                } else {
+                    "file"
+                };
+                download(host, &format!("{}/{name}", place.folder), &want, kind)?;
+            }
+        }
+        None => {
+            download(host, &entry.path, tmp, "folder")?;
+            // The copy is named after the folder, and the backup after the title: a PlayStation
+            // 2 emulator's save is its `memcards` or saved states folder.
+            let leaf = entry.path.rsplit('/').next().unwrap_or_default();
+            let got = tmp.join(ps5upload_core::host_names::escape_name(leaf)?);
+            if got != want {
+                std::fs::rename(&got, &want).map_err(|e| format!("{}: {e}", got.display()))?;
+            }
+        }
+    }
+    verify()?;
+    // The emulators' saves are plain files: kept as they are.
+    if !crate::emulator_saves::is_emulator_save(entry) {
+        backup_finalize(&tmp.join(&entry.title_id)).map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(())
+}
+
+/// Copies `src` on `host` (a file, or a folder: `kind`) into the local folder `dest`. A name
+/// this computer can't hold (a game may name a save file `options\x.xml`) is kept under its
+/// reversible form (`host_names`), and `upload_kept` puts it back exactly (#729).
+pub(crate) fn download(host: &str, src: &str, dest: &Path, kind: &str) -> Result<(), String> {
+    let start = post(
+        "/api/transfer/download",
+        json!({
+            "addr": host,
+            "src_path": src,
+            "dest_dir": dest.to_string_lossy(),
+            "kind": kind,
+            "escape_names": true,
+        }),
+    )?;
+    let job = start
+        .get("job_id")
+        .and_then(Value::as_str)
+        .ok_or("download did not start")?;
+    wait_job(job)
+}
+
+/// Uploads the files of the local folder `src` (one `download` made, or a backup of one) into
+/// `dest_root` on `host`, each under the console name its kept name stands for (#729).
+pub(crate) fn upload_kept(host: &str, src: &Path, dest_root: &str) -> Result<(), String> {
+    let start = post(
+        "/api/transfer/dir",
+        json!({
+            "addr": host,
+            "src_dir": src.to_string_lossy(),
+            "dest_root": dest_root,
+            "excludes": [],
+            "unescape_names": true,
+        }),
+    )?;
+    let job = start
+        .get("job_id")
+        .and_then(Value::as_str)
+        .ok_or("upload did not start")?;
+    wait_job(job)
+}
+
+/// Every entry of the folder `path` on `host`.
+pub(crate) fn folder_entries(host: &str, path: &str) -> Result<Vec<Value>, String> {
+    all_entries(&|offset| {
+        get(&format!(
+            "/api/ps5/list-dir?addr={}&path={}&offset={offset}&limit={LIST_PAGE}",
+            enc(host),
+            enc(path)
+        ))
+    })
+}
+
+fn set_status(f: impl FnOnce(&mut Status)) {
+    f(&mut shared().lock().unwrap_or_else(|e| e.into_inner()).status);
+}
+
+/// Marks a pass running, and clears that however the pass ends. A panic used to leave it set, and
+/// every later tick then returned at once: no automatic backup until the engine restarted, with
+/// no error anywhere.
+struct PassRunning;
+
+impl PassRunning {
+    /// `None`: a pass already runs.
+    fn begin() -> Option<Self> {
+        let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+        if g.status.running {
+            return None;
+        }
+        g.status.running = true;
+        Some(Self)
+    }
+}
+
+impl Drop for PassRunning {
+    fn drop(&mut self) {
+        set_status(|st| {
+            st.running = false;
+            if std::thread::panicking() {
+                st.last_error = Some("the backup pass stopped unexpectedly".to_string());
+            }
+        });
+    }
+}
+
+/// One pass over every console in the settings. Does nothing when the feature is off, no folder
+/// is set, or a pass is already running.
+pub fn run_pass() -> Result<(), String> {
+    local_run("auto", None)
+}
+
+/// Continue the last run (`ids` None: what it left) or Retry some of its saves (`ids`).
+pub(crate) fn run_again(ids: Option<BTreeSet<String>>) -> Result<(), String> {
+    let trigger = if ids.is_some() { "retry" } else { "continue" };
+    local_run(trigger, ids.as_ref())
+}
+
+/// The backup folder's record of what it holds (`DONE_FILE`).
+struct LocalRecords(Mutex<Done>);
+
+impl crate::save_backup_pass::Records for LocalRecords {
+    fn done(&self, place: Place) -> Done {
+        match place {
+            Place::Local => self.0.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            _ => Done::new(),
+        }
+    }
+
+    fn mark(&self, place: Place, key: &str, mtime: i64) {
+        if place != Place::Local {
+            return;
+        }
+        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        done.insert(key.to_string(), mtime);
+        let _ = save(DONE_FILE, &*done);
+    }
+}
+
+/// A pass of the automatic backups into a new run (`trigger`): every console's saves that changed
+/// (`auto`, `manual`), or the last run again (`continue`, `retry` with `ids`).
+fn local_run(trigger: &str, ids: Option<&BTreeSet<String>>) -> Result<(), String> {
+    use crate::save_backup_pass::{self as pass, Ctx, Dest, DriveDest, LocalDest, Records, Retry};
+    let s = settings();
+    if !s.enabled || s.dir.trim().is_empty() {
+        if trigger == "auto" || trigger == "manual" {
+            return Ok(());
+        }
+        return Err("turn the automatic backups on and choose a folder first".into());
+    }
+    let journal = runs::global();
+    let last = journal.last(Which::Local);
+    if matches!(trigger, "continue" | "retry") && last.is_none() {
+        return Err("there is no earlier backup to continue".into());
+    }
+    let Some(_running) = PassRunning::begin() else {
+        return Ok(());
+    };
+    let run = journal.begin(Which::Local, trigger)?;
+    let records = LocalRecords(Mutex::new(load(DONE_FILE)));
+    let console = pass::Live;
+    let mut copies = crate::save_backup_console::Copies::new(&s.console_drive, s.keep, s.arrange());
+    let todo: Vec<(usize, String, SaveEntry)> = match (&last, trigger) {
+        (Some(l), "continue" | "retry") => pass::carry_over(&console, &run, l, ids),
+        _ => {
+            let mut todo = Vec::new();
+            let done = records.done(Place::Local);
+            for host in &s.hosts {
+                if console_busy(host) {
+                    continue;
+                }
+                // A console that does not answer (off, asleep, no helper) is simply not due now.
+                let list = match list_saves(host) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        run.unreached(host, &e);
+                        continue;
+                    }
+                };
+                // Nor one that can't say what runs: a save being written is never copied.
+                let running = match crate::save_backup_server::running_titles(host) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        run.unreached(host, &e);
+                        continue;
+                    }
+                };
+                let now = (now_ms() / 1000) as i64;
+                let drive = crate::save_backup_pass::Console::drive(&console, host);
+                let mut items = Vec::new();
+                for entry in needing_backup(host, &list, &done, now, &running) {
+                    let mut places = vec![Place::Local];
+                    let mut away = None;
+                    if let Some(c) = copies.as_mut() {
+                        match c.unready(drive.as_ref(), host) {
+                            None => places.push(Place::Drive),
+                            Some(why) => {
+                                c.note_skipped(drive.as_ref(), host);
+                                away = Some(why);
+                            }
+                        }
+                    }
+                    let mut item =
+                        runs::new_item(host, entry, done_key(host, &entry.path), &places);
+                    if let Some(why) = away {
+                        item.dests.insert(
+                            Place::Drive,
+                            runs::DestStatus {
+                                step: runs::Step::Skipped,
+                                error: Some(why),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    items.push((item, entry.clone()));
+                }
+                drop(drive);
+                // The chosen console folders too (#899).
+                items.extend(pass::plan_folders(
+                    &console,
+                    host,
+                    &s.folders,
+                    Place::Local,
+                    &records,
+                    copies.as_mut(),
+                    false,
+                ));
+                for (i, e) in pass::add_items(&run, items) {
+                    todo.push((i, host.clone(), e));
+                }
+            }
+            todo
+        }
+    };
+    let decrypted = std::cell::RefCell::new(DecryptedStatus::default());
+    let mut local_dest = LocalDest {
+        dir: s.dir.clone(),
+        keep: s.keep,
+        layout: s.layout,
+    };
+    let mut drive = copies.map(|copies| DriveDest {
+        copies,
+        console: &console,
+        layout: s.layout,
+    });
+    let retry = Retry::live();
+    let stopped = {
+        let mut dests: Vec<&mut dyn Dest> = vec![&mut local_dest];
+        if let Some(d) = drive.as_mut() {
+            dests.push(d);
+        }
+        let mut on_verified = |host: &str, entry: &SaveEntry, place: Place| {
+            records.mark(place, &done_key(host, &entry.path), entry.mtime);
+            // And a decrypted copy, when asked for; never a reason the backup failed.
+            if place == Place::Local && wants_decrypted(s.decrypted_copy, s.arrange(), entry) {
+                let r = export_decrypted_local(host, entry, &s.dir, s.game_names, Some(s.keep));
+                if let Err(e) = &r {
+                    crate::log_warn!(
+                        "save backup: decrypted copy of {} on {host}: {e}",
+                        entry.title_id
+                    );
+                }
+                decrypted.borrow_mut().record(&r);
+            }
+        };
+        let mut ctx = Ctx {
+            console: &console,
+            run: &run,
+            retry: &retry,
+            arrange: s.arrange(),
+            dests,
+            streak: BTreeMap::new(),
+            on_verified: &mut on_verified,
+        };
+        // The switch may be turned off part-way through a long pass.
+        pass::execute(&mut ctx, &todo, &|| settings().enabled)
+    };
+    let summary = run.finish(stopped);
+    if summary.total == 0 && trigger == "auto" {
+        // Nothing had changed: no run to show for it.
+        journal.discard(Which::Local);
+    }
+    let here = summary
+        .places
+        .get(&Place::Local)
+        .cloned()
+        .unwrap_or_default();
+    let failed = here.failed + here.left;
+    if here.verified > 0 || failed > 0 {
+        crate::log_info!(
+            "save backup: {} saved, {failed} failed ({})",
+            here.verified,
+            s.dir
+        );
+    }
+    let decrypted = decrypted.into_inner();
+    set_status(|st| {
+        st.running = false;
+        st.last_at = now_ms();
+        st.backed_up = here.verified;
+        st.failed = failed.max(summary.read_failed);
+        st.last_error = summary
+            .first_error
+            .clone()
+            .or(here.first_error)
+            .or_else(|| summary.reason.clone());
+        if let Some(c) = drive.map(|d| d.copies.status).filter(|c| c.at > 0) {
+            st.console_copy = Some(c);
+        }
+        if decrypted.at > 0 {
+            st.decrypted = Some(decrypted);
+        }
+    });
+    Ok(())
+}
+
+/// Copies the backups `made` of the saves `entries` from `host` (Back up now, a snapshot) to the
+/// PS5 drive, when one is chosen, and notes what happened in the status.
+fn copy_made(host: &str, entries: &[&SaveEntry], made: &[PathBuf], s: &Settings) {
+    let Some(mut copies) =
+        crate::save_backup_console::Copies::new(&s.console_drive, s.keep, s.arrange())
+    else {
+        return;
+    };
+    for (entry, zip) in entries.iter().zip(made) {
+        let owner = owner_of(host, entry, s.arrange());
+        copies.copy(&crate::save_backup_console::Live(host), host, &owner, zip);
+    }
+    set_status(|st| st.console_copy = Some(copies.status));
+}
+
+// ── snapshots (while the game runs) ─────────────────────────────────────
+
+/// Whether `title_id` runs on `host` (an app process carrying it).
+pub(crate) fn title_running(host: &str, title_id: &str) -> Result<bool, String> {
+    Ok(running_of(host, &[title_id])?.is_some())
+}
+
+/// Which of `titles` runs on `host` (an app process carrying it), if one does.
+pub(crate) fn running_of<'a>(host: &str, titles: &[&'a str]) -> Result<Option<&'a str>, String> {
+    let list = ps5upload_core::process_mgr::process_list(host)
+        .map_err(|e| format!("could not check the running game: {e:#}"))?;
+    Ok(titles.iter().copied().find(|t| {
+        list.processes
+            .iter()
+            .any(|p| p.kind == "app" && p.title_id.eq_ignore_ascii_case(t))
+    }))
+}
+
+/// Every file of a save folder with its size and time, sorted: two equal fingerprints mean
+/// nothing was written between them. The console's own times, compared with each other only, so
+/// the two machines' clocks never matter. A PS5 save is looked at two levels deep, as the saves
+/// list measures it; one of an emulator as deep as its saves are measured (and one loose in a
+/// folder, as only its own entries there).
+pub(crate) fn fingerprint(
+    host: &str,
+    entry: &SaveEntry,
+) -> Result<Vec<(String, u64, i64)>, String> {
+    fingerprint_with(&|p| folder_entries(host, p), entry)
+}
+
+/// [`fingerprint`] over `list`, which answers a folder's whole listing: a write past the first
+/// page has to change the fingerprint as well.
+fn fingerprint_with(
+    list: &dyn Fn(&str) -> Result<Vec<Value>, String>,
+    entry: &SaveEntry,
+) -> Result<Vec<(String, u64, i64)>, String> {
+    let depth = if crate::emulator_saves::is_emulator_save(entry) {
+        crate::emulator_saves::DEPTH
+    } else {
+        1
+    };
+    let place = crate::ps2_saves::place_of(&entry.path);
+    let folder = place.as_ref().map_or(entry.path.as_str(), |p| p.folder);
+    let keep = |name: &str| place.as_ref().is_none_or(|p| p.holds(name));
+    let mut out = Vec::new();
+    fingerprint_in(list, folder, "", depth, &keep, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+/// [`fingerprint`] of the folder `path` (`rel` its place in the save), `depth` folders further.
+/// Of the save's own folder (`rel` empty), only the entries `keep` takes.
+fn fingerprint_in(
+    list: &dyn Fn(&str) -> Result<Vec<Value>, String>,
+    path: &str,
+    rel: &str,
+    depth: u32,
+    keep: &dyn Fn(&str) -> bool,
+    out: &mut Vec<(String, u64, i64)>,
+) -> Result<(), String> {
+    for e in list(path)? {
+        let name = e.get("name").and_then(Value::as_str).unwrap_or_default();
+        if name.is_empty() || name == "." || name == ".." || (rel.is_empty() && !keep(name)) {
+            continue;
+        }
+        let here = format!("{rel}{name}");
+        if depth > 0 && e.get("kind").and_then(Value::as_str) == Some("dir") {
+            fingerprint_in(
+                list,
+                &format!("{path}/{name}"),
+                &format!("{here}/"),
+                depth - 1,
+                keep,
+                out,
+            )?;
+        } else {
+            out.push((
+                here,
+                e.get("size").and_then(Value::as_u64).unwrap_or(0),
+                e.get("mtime").and_then(Value::as_i64).unwrap_or(0),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How long a save must stay unwritten before a snapshot copies it, and how often to try.
+const SNAP_QUIET: Duration = Duration::from_secs(3);
+const SNAP_TRIES: u32 = 3;
+pub const SNAP_TAG: &str = "snap";
+
+/// Back up the saves of `title_id` on `host` now, while its game may run: each copy is taken
+/// only while the save sat still, and kept only if it still had not changed once copied (a game
+/// saving mid-copy would leave a torn backup). Tagged `snap`, kept apart from the automatic ones.
+pub fn snapshot(host: &str, title_id: &str) -> Result<Vec<PathBuf>, String> {
+    let s = settings();
+    if s.dir.trim().is_empty() {
+        return Err("Choose a folder for save backups first (Saves › Automatic backups).".into());
+    }
+    let saves: Vec<SaveEntry> = list_saves(host)?
+        .into_iter()
+        .filter(|e| e.title_id.eq_ignore_ascii_case(title_id))
+        .collect();
+    if saves.is_empty() {
+        return Err(format!("{title_id} has no save on this PS5 yet."));
+    }
+    let mut made = Vec::new();
+    for entry in &saves {
+        made.push(snapshot_one(host, entry, &s)?);
+    }
+    copy_made(host, &saves.iter().collect::<Vec<_>>(), &made, &s);
+    crate::log_info!(
+        "save backup: snapshot of {title_id} on {host} ({} file(s))",
+        made.len()
+    );
+    Ok(made)
+}
+
+/// One save's snapshot (see `snapshot`).
+fn snapshot_one(host: &str, entry: &SaveEntry, s: &Settings) -> Result<PathBuf, String> {
+    let title_id = &entry.title_id;
+    let mut last = String::new();
+    for _ in 0..SNAP_TRIES {
+        let before = fingerprint(host, entry)?;
+        std::thread::sleep(SNAP_QUIET);
+        if fingerprint(host, entry)? != before {
+            last = "the game was saving".into();
+            continue;
+        }
+        let check = || match fingerprint(host, entry) {
+            Ok(after) if after == before => Ok(()),
+            Ok(_) => Err("the game saved while it was copied".to_string()),
+            Err(e) => Err(e),
+        };
+        match back_up_one(host, entry, &s.dir, s.keep, Some(SNAP_TAG), &check) {
+            Ok(p) => return Ok(p),
+            Err(e) => last = e,
+        }
+    }
+    Err(format!(
+        "Could not take a clean copy of {title_id}'s save ({last}). Try again in a moment."
+    ))
+}
+
+/// Back up one user's save of `title_id` now (Save Data › Back up now): the whole save folder,
+/// every part of it, as one backup. While the game runs it is a snapshot (taken while the save
+/// sits still); otherwise an ordinary backup, counted with the automatic ones.
+pub fn back_up_now(host: &str, title_id: &str, user_id: u32) -> Result<PathBuf, String> {
+    let s = settings();
+    if s.dir.trim().is_empty() {
+        return Err("Choose a folder for save backups first (Saves › Automatic backups).".into());
+    }
+    let entry = list_saves(host)?
+        .into_iter()
+        .find(|e| e.title_id.eq_ignore_ascii_case(title_id) && e.user_id as u32 == user_id)
+        .ok_or_else(|| format!("{title_id} has no save of this user on the PS5."))?;
+    // A Switch game's save is written by the emulator, whichever of its titles runs.
+    let app = crate::emulator_saves::app_of(&entry);
+    let made = if running_of(host, &crate::emulator_saves::titles_of(app))?.is_some() {
+        snapshot_one(host, &entry, &s)?
+    } else {
+        back_up_one(host, &entry, &s.dir, s.keep, None, &|| Ok(()))?
+    };
+    copy_made(host, &[&entry], std::slice::from_ref(&made), &s);
+    crate::log_info!(
+        "save backup: {title_id} of user {user_id:08x} backed up now on {host} ({})",
+        made.display()
+    );
+    Ok(made)
+}
+
+#[derive(Deserialize)]
+pub struct BackUpNowBody {
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    pub title_id: String,
+    pub user_id: u32,
+}
+
+/// `POST /api/save-backup/now` `{addr, title_id, user_id}`: one user's save of a game, now.
+pub async fn post_back_up_now(Json(b): Json<BackUpNowBody>) -> Response {
+    let title = b.title_id.trim().to_ascii_uppercase();
+    if !plain(&title) {
+        return json_error(StatusCode::BAD_REQUEST, "unexpected title id");
+    }
+    let host = b.addr.trim().to_string();
+    match tokio::task::spawn_blocking(move || back_up_now(&host, &title, b.user_id)).await {
+        Ok(Ok(file)) => Json(json!({
+            "ok": true,
+            "file": file.file_name().and_then(|f| f.to_str()).unwrap_or_default(),
+        }))
+        .into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// The newest backup of each game and user in `dir`: `(title_id, user_id, stamp)`, the stamp
+/// without its tag. A folder that isn't a game's, or a name that isn't a backup's, is skipped.
+#[cfg(test)]
+pub fn latest_backups(dir: &str) -> Vec<(String, u32, String)> {
+    latest_backups_in(&[dir.to_string()])
+}
+
+/// `latest_backups` over several folders (the backup folder and the earlier ones).
+pub fn latest_backups_in(dirs: &[String]) -> Vec<(String, u32, String)> {
+    let mut best: BTreeMap<(String, u32), String> = BTreeMap::new();
+    for dir in dirs {
+        latest_into(dir, &mut best);
+    }
+    best.into_iter().map(|((t, u), s)| (t, u, s)).collect()
+}
+
+fn latest_into(dir: &str, best: &mut BTreeMap<(String, u32), String>) {
+    if dir.trim().is_empty() {
+        return;
+    }
+    // Both layouts: by game and by user (#886).
+    let list = local_list(dir);
+    for (rel, title_id) in layout::all_title_dirs(&list) {
+        for (name, is_dir, _) in list(&rel).unwrap_or_default() {
+            let Some((user, stamp)) = (!is_dir)
+                .then(|| parse_backup_name(&title_id, &name))
+                .flatten()
+            else {
+                continue;
+            };
+            let stamp: String = stamp.chars().take(17).collect();
+            let e = best.entry((title_id.clone(), user)).or_default();
+            if stamp > *e {
+                *e = stamp;
+            }
+        }
+    }
+}
+
+/// `GET /api/save-backup/latest` — `{latest: [{title_id, user_id, stamp}]}`, the newest backup of
+/// each game and user in the backup folder (Save Data's "Backed up …" line).
+pub async fn get_latest() -> Response {
+    let dirs = settings().read_dirs();
+    match tokio::task::spawn_blocking(move || latest_backups_in(&dirs)).await {
+        Ok(list) => Json(json!({
+            "latest": list
+                .into_iter()
+                .map(|(t, u, s)| json!({ "title_id": t, "user_id": u, "stamp": s }))
+                .collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SnapshotBody {
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    pub title_id: String,
+}
+
+/// `POST /api/save-backup/snapshot` — back up a game's save now, while it may be running.
+pub async fn post_snapshot(Json(b): Json<SnapshotBody>) -> Response {
+    let title = b.title_id.trim().to_ascii_uppercase();
+    if !plain(&title) {
+        return json_error(StatusCode::BAD_REQUEST, "unexpected title id");
+    }
+    let host = b.addr.trim().to_string();
+    match tokio::task::spawn_blocking(move || snapshot(&host, &title)).await {
+        Ok(Ok(files)) => Json(json!({
+            "ok": true,
+            "files": files.iter().filter_map(|p| p.file_name()?.to_str().map(String::from)).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// ── listing and restore ─────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BackupFile {
+    /// File name inside `<dir>/<title_id>/`.
+    pub file: String,
+    pub title_id: String,
+    pub user_id: u32,
+    /// `YYYY-MM-DD_HHMMSS` (UTC for backups the engine made), `_snap` after it for a snapshot.
+    pub stamp: String,
+    pub size: u64,
+    /// `snap`: taken while the game ran. None: an automatic (or before-restore) backup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+/// Parses `<title>_user<8 hex>_<stamp>.zip`.
+pub fn parse_backup_name(title_id: &str, file: &str) -> Option<(u32, String)> {
+    let rest = file.strip_prefix(title_id)?.strip_prefix("_user")?;
+    let (hex, rest) = rest.split_at_checked(8)?;
+    let user = u32::from_str_radix(hex, 16).ok()?;
+    let stamp = rest.strip_prefix('_')?.strip_suffix(".zip")?;
+    (!stamp.is_empty()).then(|| (user, stamp.to_string()))
+}
+
+/// A title id or a backup's file name that is one path component and nothing else. `.` is not
+/// one: `<saves>/.` is the folder of every game's saves, and a restore deletes what it names.
+pub(crate) fn plain(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        && !s.contains("..")
+}
+
+/// The backups of `title_id` in every folder of `dirs`, newest first; a name in two folders is
+/// listed once, from the first.
+pub fn list_backups_in(dirs: &[String], title_id: &str) -> Vec<BackupFile> {
+    let mut out: Vec<BackupFile> = Vec::new();
+    for dir in dirs {
+        for b in list_backups(dir, title_id) {
+            if !out.iter().any(|o| o.file == b.file) {
+                out.push(b);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.stamp.cmp(&a.stamp));
+    out
+}
+
+/// The backup `file` of `title_id` in the first of `dirs` that has it, in either layout.
+pub fn find_backup(dirs: &[String], title_id: &str, file: &str) -> Option<PathBuf> {
+    if !plain(title_id) || !plain(file) || !file.ends_with(".zip") {
+        return None;
+    }
+    dirs.iter().find_map(|d| {
+        layout::find(&local_list(d), title_id, file)
+            .map(|f| local_path(d, &f.rel()))
+            .filter(|p| p.is_file())
+    })
+}
+
+/// The backups of `title_id` in `dir` (by game and by user), newest first.
+pub fn list_backups(dir: &str, title_id: &str) -> Vec<BackupFile> {
+    if !plain(title_id) || dir.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<BackupFile> = layout::backup_files(&local_list(dir), title_id)
+        .into_iter()
+        .filter_map(|f| {
+            let (user_id, stamp) = parse_backup_name(title_id, &f.name)?;
+            Some(BackupFile {
+                tag: backup_tag(&f.name).map(String::from),
+                file: f.name,
+                title_id: title_id.to_string(),
+                user_id,
+                stamp,
+                size: f.size,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.stamp.cmp(&a.stamp));
+    out
+}
+
+/// Puts the backup `file` of `title_id` back into the save folder `save_path` on `host`.
+fn restore(
+    host: &str,
+    title_id: &str,
+    file: &str,
+    save_path: &str,
+    user_id: u32,
+) -> Result<(), String> {
+    let s = settings();
+    if !plain(title_id) || !plain(file) || !file.ends_with(".zip") {
+        return Err("unexpected backup name".into());
+    }
+    let zip = find_backup(&s.read_dirs(), title_id, file)
+        .ok_or_else(|| format!("no backup {file} in {}", s.dir))?;
+    restore_zip_any_user(host, title_id, &zip, save_path, user_id, None)?;
+    mark_restored(host, save_path);
+    Ok(())
+}
+
+/// A save just put back from the backup folder is already in it: the next pass need not back the
+/// same content up again, which would cost one more old version. Best effort: at worst that
+/// pass does back it up.
+pub(crate) fn mark_restored(host: &str, save_path: &str) {
+    let Ok(list) = list_saves(host) else { return };
+    let Some(entry) = list.iter().find(|e| e.path == save_path) else {
+        return;
+    };
+    let mut done: Done = load(DONE_FILE);
+    done.insert(done_key(host, save_path), entry.mtime);
+    let _ = save(DONE_FILE, &done);
+}
+
+/// Whether `save_path` is one of the places this app keeps the saves of `title_id` in: the
+/// console's own (`/user/home/<user>/savedata_prospero/<TITLE>`, a PS5 game's, or
+/// `/user/home/<user>/savedata/<TITLE>`, a PS4 game's; the user is its hex number), a Switch
+/// game's in the Switch emulator (`…/<profile>/<TITLE>`, see [`crate::emulator_saves`]), or a
+/// PlayStation or PlayStation 2 emulator's cards or saved states, under that emulator's own title
+/// (see [`crate::ps2_saves`]). Anything else is no save folder of `title_id`, however it ends.
+fn known_save_place(save_path: &str, title_id: &str) -> bool {
+    let parts: Vec<&str> = save_path.split('/').collect();
+    let console = matches!(
+        parts.as_slice(),
+        ["", "user", "home", user, "savedata_prospero" | "savedata", title]
+            if (1..=8).contains(&user.len())
+                && user.bytes().all(|b| b.is_ascii_hexdigit())
+                && *title == title_id
+    );
+    console
+        || (crate::emulator_saves::place_of(save_path).is_some()
+            && save_path.ends_with(&format!("/{title_id}")))
+        || crate::ps2_saves::place_of(save_path).is_some_and(|p| p.emulator.app == title_id)
+}
+
+/// A restore empties the console folder `save_path` and fills it from a backup, and unpacks the
+/// backup under `title_id` here: refused unless `title_id` is one plain name ([`plain`]) and
+/// `save_path` is a plain absolute path, with no `.`, `..` or empty part, no backslash and
+/// no control character. Otherwise a path such as `/user/home/1/savedata_prospero/../../../x/CUSA1`
+/// ends with the title ID and passed, and the folder it reaches was emptied. And it must be one
+/// of the app's own save places for that title ([`known_save_place`]): a plain path that merely
+/// ends with the title ID (`/data/games/PPSA01234`, say) is some other folder, and is not
+/// emptied either.
+pub(crate) fn save_folder_ok(save_path: &str, title_id: &str) -> Result<(), String> {
+    if !plain(title_id) {
+        return Err(format!("{title_id:?} is not a title ID"));
+    }
+    let plain_path = save_path.starts_with('/')
+        && !save_path.contains('\\')
+        && !save_path.chars().any(char::is_control)
+        && save_path
+            .split('/')
+            .skip(1)
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    if !plain_path || !known_save_place(save_path, title_id) {
+        return Err(format!("{save_path} is not a save folder of {title_id}"));
+    }
+    Ok(())
+}
+
+/// The app that writes a save folder, which must be closed while it is restored.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Writer<'a> {
+    pub app: &'a str,
+    /// The emulator's name, for an emulator's save (its files go back as they are).
+    pub emulator: Option<&'static str>,
+}
+
+/// Who writes `save_path`, when it is the save folder of `title_id` and `user_id`: the game, for a
+/// PS5 save (`…/<title_id>`) or one of the Switch emulator (`…/<profile>/<game>`); the emulator,
+/// for a PlayStation or PlayStation 2 emulator's cards or saved states (saved under its own title,
+/// the user number telling which, so neither is ever put back into the other's folder).
+pub(crate) fn save_writer<'a>(
+    save_path: &str,
+    title_id: &'a str,
+    user_id: u32,
+) -> Result<Writer<'a>, String> {
+    save_folder_ok(save_path, title_id)?;
+    let ps2 = crate::ps2_saves::place_of(save_path);
+    let switch = crate::emulator_saves::place_of(save_path);
+    let fits = match &ps2 {
+        Some(p) => p.emulator.app == title_id && p.user as u32 == user_id,
+        None if switch.is_some() => {
+            save_path.ends_with(&format!("/{title_id}"))
+                && switch
+                    .as_ref()
+                    .is_some_and(|(_, user)| *user as u32 == user_id)
+        }
+        None => save_path.ends_with(&format!("/{title_id}")),
+    };
+    if !fits {
+        return Err(format!("{save_path} is not the save folder of {title_id}"));
+    }
+    Ok(if let Some(p) = ps2 {
+        Writer {
+            app: p.emulator.app,
+            emulator: Some(p.emulator.name),
+        }
+    } else if let Some((emulator, _)) = switch {
+        Writer {
+            app: emulator.app,
+            emulator: Some(emulator.name),
+        }
+    } else {
+        Writer {
+            app: title_id,
+            emulator: None,
+        }
+    })
+}
+
+/// The message for a restore while a save is open on the console.
+pub(crate) const SAVE_OPEN_ERROR: &str =
+    "A save is open in Save Data. Close it first, then restore.";
+/// The message for a shared save file picked as a backup.
+pub(crate) const SHARED_FILE_ERROR: &str = "This file is a shared save, not a backup, and restoring it would break the save. Use Load a save file instead.";
+
+/// Err when the unpacked zip folder `dir` is a shared save (loose files, no sealed images).
+fn not_a_shared_save(dir: &Path) -> Result<(), String> {
+    if dir.join(SHARE_MANIFEST).exists() {
+        return Err(SHARED_FILE_ERROR.into());
+    }
+    Ok(())
+}
+
+/// Puts the backup zip `zip` (on this computer) of `title_id` back into the save folder
+/// `save_path` on `host`: checked and unpacked first, the save there now backed up, then
+/// replaced (see `put_in_place`).
+pub(crate) fn restore_zip(
+    host: &str,
+    title_id: &str,
+    zip: &Path,
+    save_path: &str,
+    user_id: u32,
+) -> Result<(), String> {
+    let _op = save_op(&[host]);
+    // A save made on another PS5, or another user's here, does not load as this user's when it is
+    // put in place as it is (an emulator's is plain files).
+    if save_writer(save_path, title_id, user_id)?
+        .emulator
+        .is_none()
+    {
+        same_console(zip, console_identity(host).as_deref())?;
+        same_user(zip, title_id, user_id)?;
+    }
+    // Closing an open save writes its copy back: over the save put back here.
+    if a_save_is_open(host) {
+        return Err(SAVE_OPEN_ERROR.into());
+    }
+    restore_zip_with(host, title_id, zip, save_path, user_id, true)
+}
+
+/// `restore_zip`, for a backup of a user this console no longer has under that ID (a reset gives
+/// every user a new one, and so can signing an account in again after a crash): put in the way
+/// Restore to another user does, since the person already chose the save it goes into. `beside`:
+/// where the save it replaces is kept when no backup folder or server is set.
+pub(crate) fn restore_zip_any_user(
+    host: &str,
+    title_id: &str,
+    zip: &Path,
+    save_path: &str,
+    user_id: u32,
+    beside: Option<PathBuf>,
+) -> Result<(), String> {
+    let _op = save_op(&[host]);
+    match restore_zip(host, title_id, zip, save_path, user_id) {
+        Err(e) if e == OTHER_USER_ERROR || e == OTHER_CONSOLE_ERROR => {
+            let file = backup_file_name(zip, title_id);
+            let live = match beside {
+                Some(dir) => crate::save_copy::Live::keeping_in(host, dir),
+                None => crate::save_copy::Live::new(host),
+            };
+            crate::log_info!(
+                "save backup: {file} is another user's; restoring it into {user_id:08x}'s save"
+            );
+            crate::save_copy::restore_to_user(&live, title_id, &file, zip, user_id)
+                .map(|_| ())
+                .map_err(|e| e.msg)
+        }
+        r => r,
+    }
+}
+
+/// Whether `zip` is a save backup this app made (its comment says so; from 10.6.0).
+pub(crate) fn noted_backup(zip: &Path) -> bool {
+    zip_comment(zip)
+        .ok()
+        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
+        .is_some_and(|n| n.get("ps5upload").and_then(Value::as_str) == Some("save-backup"))
+}
+
+/// `restore_zip`; with `keep_current` false the save there now is not backed up first (it is
+/// already kept: putting a save back after a failed change).
+pub(crate) fn restore_zip_with(
+    host: &str,
+    title_id: &str,
+    zip: &Path,
+    save_path: &str,
+    user_id: u32,
+    keep_current: bool,
+) -> Result<(), String> {
+    let _op = save_op(&[host]);
+    let s = settings();
+    let writer = save_writer(save_path, title_id, user_id)?;
+    let (app, emulator) = (writer.app, writer.emulator.is_some());
+    // The game writes its save while it runs: one put back underneath it is overwritten, or
+    // worse, mixed with what the game writes next.
+    if let Some(app) = running_of(host, &crate::emulator_saves::titles_of(app))? {
+        return Err(match writer.emulator {
+            Some(name) => format!("{name} ({app}) is running on the PS5. Close it, then restore."),
+            None => format!("{app} is running on the PS5. Close the game, then restore."),
+        });
+    }
+    let tmp = make_temp_dir(title_id)?;
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    let result = (|| {
+        // Check and unpack the backup before anything on the console changes.
+        unzip_strict(zip, &tmp, title_id).map_err(|e| format!("unzip: {e:#}"))?;
+        not_a_shared_save(&tmp.join(title_id))?;
+        if !emulator {
+            restore_prepare(&tmp.join(title_id)).map_err(|e| format!("prepare: {e:#}"))?;
+        }
+        if let Some(place) = crate::ps2_saves::place_of(save_path).filter(|p| p.loose) {
+            only_the_saves_own(&tmp.join(title_id), &place)?;
+        }
+        put_in_place(
+            host,
+            title_id,
+            &tmp.join(title_id),
+            save_path,
+            user_id,
+            &s,
+            Some(crate::save_backup_server::BEFORE_RESTORE_TAG),
+            keep_current,
+            Some(zip),
+        )
+    })();
+    let _ = cleanup_temp_dir(&tmp_s);
+    result
+}
+
+/// A save loose in a folder (a PlayStation 2 emulator's, beside its BIOS and games) goes back
+/// into that folder as it is: a backup holding anything that is not part of that save (a `bios`
+/// folder, a card among the saved states) would overwrite the emulator's own files, so it is
+/// refused before anything on the console changes.
+fn only_the_saves_own(src: &Path, place: &crate::ps2_saves::Place) -> Result<(), String> {
+    let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let mut foreign: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        // Asked by the console name a kept one stands for (`host_names`).
+        .filter(|name| {
+            let real = ps5upload_core::host_names::unescape_name(name);
+            !place.holds(real.as_deref().unwrap_or(name))
+        })
+        .collect();
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    foreign.sort();
+    Err(format!(
+        "this backup holds more than {}'s save ({}): not put into {}",
+        place.emulator.name,
+        foreign.join(", "),
+        place.folder
+    ))
+}
+
+/// The most entries one `list-dir` page carries (the payload's own ceiling).
+const LIST_PAGE: u64 = 256;
+
+/// Every entry of a folder, page by page: `page(offset)` is one `list-dir` answer. A full page
+/// (or one cut short because its buffer filled) means there may be more; a short or empty one is
+/// the end.
+pub(crate) fn all_entries(
+    page: &dyn Fn(u64) -> Result<Value, String>,
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    loop {
+        let v = page(out.len() as u64)?;
+        let entries = v
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+        let n = entries.len() as u64;
+        out.extend(entries);
+        if n == 0 || (!truncated && n < LIST_PAGE) {
+            return Ok(out);
+        }
+    }
+}
+
+/// Replace what is in the console's save folder `save_path` with the files of the local folder
+/// `src`: the save there now is backed up first (tagged `tag`, so it can be put back), then the
+/// folder is emptied (kept itself: the console refuses a fresh mkdir under its save root) and
+/// `src`'s files are uploaded into it. `keep_current` false skips that backup (the caller
+/// already kept the save). `restoring` is the backup `src` was unpacked from, when it is one:
+/// keeping the current save never prunes it (it may be the oldest of that kind in the backup
+/// folder, and if the restore then fails it is the only copy of what it holds).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_in_place(
+    host: &str,
+    title_id: &str,
+    src: &Path,
+    save_path: &str,
+    user_id: u32,
+    s: &Settings,
+    tag: Option<&str>,
+    keep_current: bool,
+    restoring: Option<&Path>,
+) -> Result<(), String> {
+    // Every name first: this empties the folder.
+    save_folder_ok(save_path, title_id)?;
+    let _op = save_op(&[host]);
+    // Keep what is there now, so the change can be undone: in the backup folder, or (with none
+    // set) on the server the save backups go to.
+    let current = SaveEntry {
+        title_id: title_id.to_string(),
+        user_id: user_id as i32,
+        path: save_path.to_string(),
+        size: 0,
+        mtime: 0,
+        kind: crate::emulator_saves::kind_of_path(save_path)
+            .unwrap_or_default()
+            .into(),
+    };
+    // A folder with nothing in it (an earlier restore cut short, say) has nothing to keep, and
+    // an empty backup could not be put back.
+    let keep_current = keep_current && !holds_nothing(host, save_path)?;
+    let mut kept: Option<PathBuf> = None;
+    // With no backup folder the copy lives here, for putting the save back if this fails.
+    let mut scratch: Option<PathBuf> = None;
+    if !keep_current {
+        // Already kept by the caller, or nothing to keep.
+    } else if !s.dir.trim().is_empty() {
+        kept = Some(
+            back_up_one_sparing(host, &current, &s.dir, s.keep, tag, &|| Ok(()), restoring)
+                .map_err(|e| format!("could not back up the current save first: {e}"))?,
+        );
+    } else {
+        let dir = make_temp_dir(title_id)?;
+        let made = back_up_one(host, &current, &dir.to_string_lossy(), 1, tag, &|| Ok(()))
+            .and_then(|zip| {
+                if crate::save_backup_server::configured() {
+                    let tag = tag.unwrap_or(crate::save_backup_server::BEFORE_RESTORE_TAG);
+                    crate::save_backup_server::keep_on_server(host, &current, &zip, tag)?;
+                }
+                Ok(zip)
+            });
+        match made {
+            Ok(zip) => {
+                kept = Some(zip);
+                scratch = Some(dir);
+            }
+            Err(e) => {
+                let _ = cleanup_temp_dir(&dir.to_string_lossy());
+                return Err(format!("could not back up the current save first: {e}"));
+            }
+        }
+    }
+    // A save loose in a folder (a PlayStation 2 emulator's, beside its BIOS and games) is only
+    // its own entries there: only those go.
+    let place = crate::ps2_saves::place_of(save_path);
+    let folder = place.as_ref().map_or(save_path, |p| p.folder);
+    // Every name first, then the deletes: a page asked for after a delete would skip some.
+    let replaced = (|| {
+        let names = save_folder_entries(host, save_path, folder)?;
+        for e in names {
+            let Some(name) = e.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name == "." || name == ".." || place.as_ref().is_some_and(|p| !p.holds(name)) {
+                continue;
+            }
+            post(
+                "/api/ps5/fs/delete",
+                json!({ "addr": host, "path": format!("{folder}/{name}") }),
+            )?;
+        }
+        upload_kept(host, src, folder)
+    })();
+    let drop_scratch = || {
+        if let Some(dir) = &scratch {
+            let _ = cleanup_temp_dir(&dir.to_string_lossy());
+        }
+    };
+    match (replaced, kept) {
+        (Ok(()), _) => {
+            drop_scratch();
+            Ok(())
+        }
+        (Err(why), None) => Err(why),
+        // Every file of the folder back as it was, so a restore never leaves a save half put in.
+        (Err(why), Some(zip)) => {
+            match restore_zip_with(host, title_id, &zip, save_path, user_id, false) {
+                Ok(()) => {
+                    drop_scratch();
+                    Err(format!("{why}. The save there before was put back."))
+                }
+                // The only copy may be this one, so it stays and the message says where.
+                Err(e) if scratch.is_some() => Err(format!(
+                    "{why}. Putting the save back failed too ({e}); a copy of it is at {}.",
+                    zip.display()
+                )),
+                Err(e) => Err(format!(
+                    "{why}. Putting the save back failed too ({e}); restore {} from the game's save backups.",
+                    zip.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+                )),
+            }
+        }
+    }
+}
+
+/// Whether the save at `save_path` has no files to keep: an empty folder, or for a save loose in
+/// a folder, none of its own entries.
+fn holds_nothing(host: &str, save_path: &str) -> Result<bool, String> {
+    let place = crate::ps2_saves::place_of(save_path);
+    let folder = place.as_ref().map_or(save_path, |p| p.folder);
+    Ok(!save_folder_entries(host, save_path, folder)?
+        .iter()
+        .any(|e| {
+            e.get("name").and_then(Value::as_str).is_some_and(|name| {
+                name != "." && name != ".." && place.as_ref().is_none_or(|p| p.holds(name))
+            })
+        }))
+}
+
+/// The entries of `folder`, the folder the save at `save_path` is kept in, before a save is put
+/// into it.
+fn save_folder_entries(host: &str, save_path: &str, folder: &str) -> Result<Vec<Value>, String> {
+    let emulator = crate::emulator_saves::kind_of_path(save_path).is_some();
+    listed_or_not_there(folder_entries(host, folder), emulator)
+}
+
+/// A save folder's listing, with "there is no such folder" read as an empty one for an
+/// emulator's save: its folder is an ordinary one the upload makes, and a console the game was
+/// never played on has none yet (copying or syncing a save to it stopped here, at the listing).
+/// A PS5 or PS4 save's folder has to be there (the console refuses a new one under its save
+/// root), and any other failure is no answer at all: both stay errors.
+fn listed_or_not_there(
+    listing: Result<Vec<Value>, String>,
+    emulator: bool,
+) -> Result<Vec<Value>, String> {
+    match listing {
+        Err(e) if emulator && ps5upload_core::fs_ops::is_not_found(&e) => Ok(Vec::new()),
+        other => other,
+    }
+}
+
+// ── PS4 saves onto the PS5 ──────────────────────────────────────────────
+
+/// The tag of the backup taken of a PS5 save before a PS4 save replaced it.
+pub const BEFORE_PS4_TAG: &str = "beforeps";
+
+/// A PS4 save folder as the PS4 keeps it: one or more `sdimg_<name>` images, each with its
+/// sealed key `<name>.bin` beside it, and nothing that is a folder. Err says what is off.
+pub fn check_ps4_save_folder(names: &[(String, bool)]) -> Result<(), String> {
+    if names.iter().any(|(_, dir)| *dir) {
+        return Err("it holds a folder, and a PS4 save folder holds only files".into());
+    }
+    let images: Vec<&str> = names
+        .iter()
+        .filter_map(|(n, _)| n.strip_prefix("sdimg_"))
+        .collect();
+    if images.is_empty() {
+        return Err("it has no save image (sdimg_…)".into());
+    }
+    for img in &images {
+        let key = format!("{img}.bin");
+        if !names.iter().any(|(n, _)| *n == key) {
+            return Err(format!("the save image sdimg_{img} has no key ({key})"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `save_path` is a PS4 save folder of `title_id` on the console
+/// (`/user/home/<8 hex>/savedata/<TITLE>`, not a PS5 one under savedata_prospero).
+pub fn is_ps4_save_path(save_path: &str, title_id: &str) -> bool {
+    let parts: Vec<&str> = save_path.trim_end_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        ["", "user", "home", uid, "savedata", t]
+            if uid.len() == 8 && uid.chars().all(|c| c.is_ascii_hexdigit()) && *t == title_id
+    )
+}
+
+/// `src` as a real path inside the save-backup folder `root` (where the wizard copies the PS4's
+/// files), or why not. The engine's API has no sign-in, so a request must not be able to name any
+/// other folder on this computer and have its files copied onto the PS5. Both are resolved
+/// first (`..`, symlinks), so neither can step outside.
+pub fn src_in_backups(root: &str, src: &str) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(root.trim())
+        .map_err(|e| format!("the save backup folder {root}: {e}"))?;
+    let real = std::fs::canonicalize(src.trim()).map_err(|e| format!("{src}: {e}"))?;
+    if real == root || !real.starts_with(&root) {
+        return Err(format!(
+            "{src} is not inside the save backup folder ({})",
+            root.display()
+        ));
+    }
+    Ok(real)
+}
+
+/// Put a PS4 save (the files a PS4 keeps for `title_id`, copied to the local folder `src`) into
+/// the PS5 user's PS4 save folder of that game. Only into a folder the console already made
+/// (the game was played and saved there once), never while the game runs, and only after the
+/// save there now is backed up.
+fn import_ps4(
+    host: &str,
+    title_id: &str,
+    src: &str,
+    save_path: &str,
+    user_id: u32,
+) -> Result<(), String> {
+    let s = settings();
+    if s.dir.trim().is_empty() {
+        return Err("Choose a folder for save backups first (Saves › Automatic backups): the PS5's own save is kept there before it is replaced.".into());
+    }
+    let src = src_in_backups(&s.dir, src)?;
+    let src = src.as_path();
+    if !plain(title_id) || !is_ps4_save_path(save_path, title_id) {
+        return Err(format!(
+            "{save_path} is not a PS4 save folder of {title_id} on the PS5"
+        ));
+    }
+    let names: Vec<(String, bool)> = std::fs::read_dir(src)
+        .map_err(|e| format!("read {}: {e}", src.display()))?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let dir = e.file_type().ok()?.is_dir();
+            Some((e.file_name().into_string().ok()?, dir))
+        })
+        .collect();
+    check_ps4_save_folder(&names)
+        .map_err(|e| format!("{} does not look like a PS4 save: {e}", src.display()))?;
+    if title_running(host, title_id)? {
+        return Err(format!(
+            "{title_id} is running on the PS5. Close the game, then try again."
+        ));
+    }
+    // The folder must be there already: the console refuses to make one under its save root.
+    let there = get(&format!(
+        "/api/ps5/list-dir?addr={}&path={}&offset=0&limit=1",
+        enc(host),
+        enc(save_path)
+    ));
+    if there.is_err() {
+        return Err(format!("{title_id} has no save on this PS5 user yet: start the game on the PS5 once and save, then try again."));
+    }
+    put_in_place(
+        host,
+        title_id,
+        src,
+        save_path,
+        user_id,
+        &s,
+        Some(BEFORE_PS4_TAG),
+        true,
+        None,
+    )?;
+    crate::log_info!("save backup: PS4 save of {title_id} put on {host} ({save_path})");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct ImportPs4Body {
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    pub title_id: String,
+    /// The PS4 save folder of the game on the PS5 (from the saves list, kind "ps4").
+    pub save_path: String,
+    pub user_id: u32,
+    /// The local folder with the PS4's files of that game.
+    pub src_dir: String,
+}
+
+/// `POST /api/save-backup/import-ps4` — put a PS4 save onto the PS5 (see `import_ps4`).
+pub async fn post_import_ps4(Json(b): Json<ImportPs4Body>) -> Response {
+    let title = b.title_id.trim().to_ascii_uppercase();
+    let r = tokio::task::spawn_blocking(move || {
+        import_ps4(
+            b.addr.trim(),
+            &title,
+            &b.src_dir,
+            b.save_path.trim(),
+            b.user_id,
+        )
+    })
+    .await;
+    match r {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// ── Sharing a save with another account ─────────────────────────────────
+//
+// A PS5 save is encrypted for the console that made it and records the account it belongs to
+// (see "which PS5 a backup was made on"), so a friend's save copied over as it is (even with the
+// account ID changed to theirs) does not load. What does carry over
+// is what is inside it: the game's own files. So a save is shared as those files (opened
+// decrypted on the friend's console, its sce_sys left out: that is the owner's account
+// information), and used by opening your own save of the same game, putting those files in it
+// and closing it, which the console encrypts again as yours. Your save is backed up first and
+// put back if anything fails. PS5 saves only.
+
+/// The tag of the backup taken of a save before a shared one replaced its files.
+pub const BEFORE_SHARE_TAG: &str = "beforeshare";
+/// What a shared save says about itself, inside its one folder.
+pub const SHARE_MANIFEST: &str = ".ps5upload-share.json";
+/// A save's own system folder (its owner's account and the console's view of it): kept.
+pub(crate) const SYS_DIR: &str = "sce_sys";
+
+/// A PS5 save image, `/user/home/<8 hex>/savedata_prospero/<TITLE>/<name>`: (title, name).
+pub fn ps5_save_image(image: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = image.split('/').collect();
+    match parts.as_slice() {
+        ["", "user", "home", uid, "savedata_prospero", title, name]
+            if uid.len() == 8
+                && uid.chars().all(|c| c.is_ascii_hexdigit())
+                && plain(title)
+                && !name.is_empty()
+                && !name.starts_with('.')
+                && !name.ends_with(".bin")
+                && !is_console_backup_image(name) =>
+        {
+            Some((title.to_string(), name.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// One of the console's own backup copies of a save image (`sdimg_sce_bu_<name>`, which the PS5
+/// keeps beside `sdimg_<name>` to recover a damaged save): never shared, copied or opened as a
+/// save of its own.
+pub fn is_console_backup_image(name: &str) -> bool {
+    name.starts_with("sdimg_sce_bu_") || name.starts_with("sce_bu_")
+}
+
+/// The save folder holding `image`.
+pub(crate) fn folder_of(image: &str) -> &str {
+    image.rsplit_once('/').map(|(d, _)| d).unwrap_or(image)
+}
+
+/// Opens `image` decrypted on the console; its mount point.
+///
+/// Called straight, not through the engine's own `/api/ps5/saves/open`: that route refuses while
+/// a save operation holds the console (Save Data's Open must not close a copy's save part way
+/// through), and the operation calling this is the one holding it.
+pub(crate) fn open_save(host: &str, image: &str) -> Result<String, String> {
+    let _busy = crate::helper_stop::try_enter(host)
+        .ok_or_else(|| crate::helper_stop::STOPPING_MESSAGE.to_string())?;
+    let v = crate::save_open_now(host, image).map_err(|e| format!("{e:#}"))?;
+    if v.mounted && !v.mount_point.is_empty() {
+        Ok(v.mount_point)
+    } else {
+        Err("the save did not open".into())
+    }
+}
+
+/// Closes the open save (written back when it changed); whether one was open. Straight to the
+/// helper, as [`open_save`].
+pub(crate) fn close_save(host: &str) -> Result<bool, String> {
+    let _busy = crate::helper_stop::try_enter(host)
+        .ok_or_else(|| crate::helper_stop::STOPPING_MESSAGE.to_string())?;
+    let v = ps5upload_core::saves::save_close(host).map_err(|e| format!("{e:#}"))?;
+    // An older helper does not say: assume it was.
+    Ok(v.was_open.unwrap_or(true))
+}
+
+/// Whether a save is open on the console (one at a time); Err when it could not be asked.
+pub(crate) fn save_open_state(host: &str) -> Result<bool, String> {
+    let _busy = crate::helper_stop::try_enter(host)
+        .ok_or_else(|| crate::helper_stop::STOPPING_MESSAGE.to_string())?;
+    ps5upload_core::saves::save_open(host, "")
+        .map(|v| v.mounted)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// The title a save image belongs to (`/user/home/<uid>/savedata[_prospero]/<title>/<image>`).
+pub(crate) fn title_of_save_image(image: &str) -> Option<&str> {
+    match image.split('/').collect::<Vec<_>>().as_slice() {
+        ["", "user", "home", _, "savedata_prospero" | "savedata", title, name]
+            if plain(title) && !name.is_empty() =>
+        {
+            Some(title)
+        }
+        _ => None,
+    }
+}
+
+/// A save is already open on the console (one at a time).
+pub(crate) fn a_save_is_open(host: &str) -> bool {
+    save_open_state(host).unwrap_or(false)
+}
+
+/// What a shared save holds, checked before anything on the console changes: the folder of
+/// `title_id`'s files, its sce_sys and manifest removed. Err says why it can't be used.
+pub fn shared_save_contents(unpacked: &Path, title_id: &str) -> Result<PathBuf, String> {
+    let dir = unpacked.join(title_id);
+    let manifest: Value = std::fs::read(dir.join(SHARE_MANIFEST))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or(
+            "this is not a shared save (no manifest): share it from Save Data on the other console",
+        )?;
+    if manifest.get("title_id").and_then(Value::as_str) != Some(title_id) {
+        return Err(format!("this shared save is not for {title_id}"));
+    }
+    if manifest.get("kind").and_then(Value::as_str) != Some("ps5") {
+        return Err("only PS5 saves can be shared".into());
+    }
+    let _ = std::fs::remove_file(dir.join(SHARE_MANIFEST));
+    let _ = std::fs::remove_dir_all(dir.join(SYS_DIR));
+    let any = std::fs::read_dir(&dir)
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false);
+    if !any {
+        return Err("the shared save has no files".into());
+    }
+    Ok(dir)
+}
+
+// ── HTTP ────────────────────────────────────────────────────────────────
+
+pub(crate) fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+fn view() -> Value {
+    let g = shared().lock().unwrap_or_else(|e| e.into_inner());
+    json!({ "settings": g.settings, "status": g.status })
+}
+
+/// `GET /api/save-backup` — `{settings, status}`.
+pub async fn get_view() -> Response {
+    Json(view()).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SettingsPatch {
+    pub enabled: Option<bool>,
+    pub dir: Option<String>,
+    pub keep: Option<u32>,
+    /// Minutes between automatic passes, 5 to 1440; out of range is refused.
+    pub interval_minutes: Option<u32>,
+    pub hosts: Option<Vec<String>>,
+    /// Consoles to add to `hosts`, whatever else is on it: what a client knows of its own roster.
+    /// Several clients share one engine, so none of them sends the whole list.
+    #[serde(default)]
+    pub add_hosts: Vec<String>,
+    /// Consoles to take off `hosts`.
+    #[serde(default)]
+    pub remove_hosts: Vec<String>,
+    /// The PS5 drive that also gets a copy of each backup (`/data`, `/mnt/ext<N>`,
+    /// `/mnt/usb<N>`); "" for none.
+    pub console_drive: Option<String>,
+    /// `by_game` or `by_user` (#886).
+    pub layout: Option<Layout>,
+    /// By user: name a game's new folder after the game too.
+    pub game_names: Option<bool>,
+    /// By user: a decrypted copy with each automatic backup of a PS5 save.
+    pub decrypted_copy: Option<bool>,
+    /// Folders on the PS5 backed up with the saves (#899), each checked by `save_folders`.
+    pub folders: Option<Vec<String>>,
+}
+
+/// `hosts` with the additions and removals made, tidy.
+fn hosts_with(mut hosts: Vec<String>, add: Vec<String>, remove: &[String]) -> Vec<String> {
+    hosts.extend(add);
+    let mut hosts: Vec<String> = hosts
+        .into_iter()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty() && !remove.iter().any(|r| r.trim() == x))
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+/// Whether the engine can write `dir` (made if missing).
+pub(crate) fn writable(dir: &str) -> Result<(), String> {
+    let p = Path::new(dir);
+    if !p.is_absolute() {
+        return Err(format!("{dir} is not a full path"));
+    }
+    std::fs::create_dir_all(p)
+        .map_err(|e| crate::state_io::describe("the backup folder", p, &e))?;
+    let probe = p.join(".ps5upload-write-test");
+    std::fs::write(&probe, b"ok")
+        .map_err(|e| crate::state_io::describe("the backup folder", p, &e))?;
+    let _ = std::fs::remove_file(probe);
+    Ok(())
+}
+
+/// `PUT /api/save-backup` — change any of `{enabled, dir, keep, interval_minutes, hosts, add_hosts, remove_hosts, console_drive, layout, game_names, decrypted_copy}`.
+pub async fn put_settings(Json(patch): Json<SettingsPatch>) -> Response {
+    let before = settings();
+    let mut next = before.clone();
+    let dir_named = patch.dir.is_some();
+    if let Some(d) = patch.dir {
+        // Backups already in the folder left behind still list and restore.
+        next.move_to(&d);
+    }
+    if let Some(e) = patch.enabled {
+        next.enabled = e;
+    }
+    if let Some(k) = patch.keep {
+        next.keep = clamp_keep(k);
+    }
+    if let Some(m) = patch.interval_minutes {
+        if !INTERVAL_MINUTES.contains(&m) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "interval_minutes must be {} to {}",
+                    INTERVAL_MINUTES.start(),
+                    INTERVAL_MINUTES.end()
+                ),
+            );
+        }
+        next.interval_minutes = m;
+    }
+    if let Some(d) = patch.console_drive {
+        let d = d.trim().trim_end_matches('/').to_string();
+        if !d.is_empty() && !crate::save_backup_console::drive_path_ok(&d) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "console_drive must be a PS5 drive (/data, /mnt/ext0, /mnt/usb0, …) or empty",
+            );
+        }
+        next.console_drive = d;
+    }
+    if let Some(l) = patch.layout {
+        next.layout = l;
+    }
+    if let Some(g) = patch.game_names {
+        next.game_names = g;
+    }
+    if let Some(d) = patch.decrypted_copy {
+        next.decrypted_copy = d;
+    }
+    if let Some(f) = patch.folders {
+        match crate::save_folders::folders_ok(&f) {
+            Ok(f) => next.folders = f,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        }
+    }
+    if let Some(h) = patch.hosts {
+        next.hosts = hosts_with(h, Vec::new(), &[]);
+    }
+    if !patch.add_hosts.is_empty() || !patch.remove_hosts.is_empty() {
+        next.hosts = hosts_with(next.hosts, patch.add_hosts, &patch.remove_hosts);
+    }
+    if next.enabled && next.dir.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "choose a folder for the backups first",
+        );
+    }
+    if dir_check_due(&before, &next, dir_named) {
+        let dir = next.dir.clone();
+        match tokio::task::spawn_blocking(move || writable(&dir)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return json_error(StatusCode::BAD_REQUEST, e),
+            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    }
+    shared().lock().unwrap_or_else(|e| e.into_inner()).settings = next.clone();
+    if let Err(e) = save(SETTINGS_FILE, &next) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    // Switched on, or a console added while on: a pass now rather than one whole interval later
+    // (up to a day). A pass already running makes this one a no-op.
+    if pass_due_after_change(&before, &next) {
+        tokio::task::spawn_blocking(|| {
+            if let Err(e) = run_pass() {
+                crate::log_warn!("save backup: {e}");
+            }
+        });
+    }
+    Json(view()).into_response()
+}
+
+/// Whether a settings change must find the backup folder writable: when the change names the
+/// folder, or switches the backups on. Any other change (switching them off, another interval,
+/// a console added) goes through with the folder away: a backup disk that is unplugged must not
+/// stop the person from turning the backups off.
+fn dir_check_due(before: &Settings, next: &Settings, dir_named: bool) -> bool {
+    !next.dir.is_empty() && (dir_named || (next.enabled && !before.enabled))
+}
+
+/// True when a settings change should start a backup pass at once: backups were just switched
+/// on, or a console was added while they are on.
+fn pass_due_after_change(before: &Settings, next: &Settings) -> bool {
+    next.enabled && (!before.enabled || next.hosts.iter().any(|h| !before.hosts.contains(h)))
+}
+
+/// `POST /api/save-backup/run` — a pass now (in the background).
+pub async fn post_run() -> Response {
+    tokio::task::spawn_blocking(|| {
+        if let Err(e) = local_run("manual", None) {
+            crate::log_warn!("save backup: {e}");
+        }
+    });
+    (StatusCode::ACCEPTED, Json(view())).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    pub title_id: String,
+}
+
+/// `GET /api/save-backup/list?title_id=` — that game's backups, newest first.
+pub async fn get_list(Query(q): Query<ListQuery>) -> Response {
+    let dirs = settings().read_dirs();
+    let title = q.title_id.trim().to_ascii_uppercase();
+    match tokio::task::spawn_blocking(move || list_backups_in(&dirs, &title)).await {
+        Ok(list) => Json(json!({ "backups": list })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RestoreBody {
+    /// The console (bare IP).
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    pub title_id: String,
+    pub file: String,
+    /// The save folder on the console (from the saves list).
+    pub save_path: String,
+    pub user_id: u32,
+}
+
+/// `POST /api/save-backup/restore` — puts one backup back. The game must not be running.
+pub async fn post_restore(Json(b): Json<RestoreBody>) -> Response {
+    let r = tokio::task::spawn_blocking(move || {
+        restore(
+            b.addr.trim(),
+            &b.title_id.trim().to_ascii_uppercase(),
+            b.file.trim(),
+            b.save_path.trim(),
+            b.user_id,
+        )
+    })
+    .await;
+    match r {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RestoreFileBody {
+    /// The console (bare IP).
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    pub title_id: String,
+    /// The backup `.zip` on this computer.
+    pub zip: String,
+    /// The save folder on the console (from the saves list).
+    pub save_path: String,
+    pub user_id: u32,
+}
+
+/// A backup's name as `restore_to_user` wants it: its own, or one built from the user it notes when
+/// the file was renamed.
+fn backup_file_name(zip: &Path, title_id: &str) -> String {
+    let own = zip
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if parse_backup_name(title_id, &own).is_some() && plain(&own) {
+        return own;
+    }
+    format!(
+        "{title_id}_user{:08x}_restored.zip",
+        backup_user(zip, title_id).unwrap_or(0)
+    )
+}
+
+/// `POST /api/save-backup/restore-file` — puts a backup `.zip` from this computer back, with the
+/// refusals, the backup first and the putting back on failure of `restore`.
+pub async fn post_restore_file(Json(b): Json<RestoreFileBody>) -> Response {
+    let zip = PathBuf::from(b.zip.trim());
+    // A wrong path in the request, not a console that failed.
+    if !tokio::fs::metadata(&zip).await.is_ok_and(|m| m.is_file()) {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("no backup {}", zip.display()),
+        );
+    }
+    let r = tokio::task::spawn_blocking(move || {
+        let host = b.addr.trim();
+        let title_id = b.title_id.trim().to_ascii_uppercase();
+        let beside = zip.parent().map(|d| d.join("before-restore"));
+        restore_zip_any_user(host, &title_id, &zip, b.save_path.trim(), b.user_id, beside)
+    })
+    .await;
+    match r {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NoteQuery {
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    pub user_id: u32,
+}
+
+/// `GET /api/save-backup/note?addr=&user_id=` — the comment for a backup zip the app writes itself
+/// (Saves › Back up, Save to USB), so a restore can tell where it came from.
+pub async fn get_note(Query(q): Query<NoteQuery>) -> Response {
+    let host = q.addr.trim().to_string();
+    let console = tokio::task::spawn_blocking(move || console_identity(&host))
+        .await
+        .ok()
+        .flatten();
+    Json(json!({ "note": backup_note(console.as_deref(), Some(q.user_id)) })).into_response()
+}
+
+/// Where a decrypted export goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportTo {
+    /// The backup folder on this computer.
+    #[default]
+    Local,
+    /// The network-share backups' folder.
+    Server,
+}
+
+#[derive(Deserialize)]
+pub struct ExportBody {
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    /// The PS5 save folder (`/user/home/<8 hex>/savedata_prospero/<TITLE>`).
+    pub folder: String,
+    #[serde(default)]
+    pub to: ExportTo,
+}
+
+/// `POST /api/save-backup/export` `{addr, folder, to}` (#886) — "Save as a file for a friend or
+/// another PS5" straight into that user's `Decrypted/PS5/<TITLE>` folder of the backup folder
+/// (`to: "local"`) or of the network-share backups' folder (`"server"`): `{ok, path, file}`. The
+/// file is the one `/api/save-backup/share` sends, and opens on any PS5.
+pub async fn post_export(Json(b): Json<ExportBody>) -> Response {
+    let r = tokio::task::spawn_blocking(move || {
+        let host = b.addr.trim().to_string();
+        let entry = ps5_save_entry(&b.folder)?;
+        match b.to {
+            ExportTo::Local => {
+                let s = settings();
+                export_decrypted_local(&host, &entry, &s.dir, s.game_names, None)
+            }
+            ExportTo::Server => crate::save_backup_server::export_decrypted(&host, &entry, None),
+        }
+    })
+    .await;
+    match r {
+        Ok(Ok(path)) => {
+            let file = path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            crate::log_info!("save backup: decrypted copy written to {path}");
+            Json(json!({ "ok": true, "path": path, "file": file })).into_response()
+        }
+        Ok(Err(e)) => json_error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept_aside_not_emptied() {
+        let dir = crate::test_tmp::temp_path(format!("ps5u-state-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("save-sync.json");
+        // None there: the defaults, and nothing made.
+        let v: Vec<u32> = super::load_from(&path);
+        assert!(v.is_empty() && !path.exists());
+        super::save_to(&path, &vec![1u32, 2]).unwrap();
+        assert_eq!(super::load_from::<Vec<u32>>(&path), vec![1, 2]);
+        std::fs::write(&path, b"{ not json").unwrap();
+        let v: Vec<u32> = super::load_from(&path);
+        assert!(v.is_empty());
+        assert!(!path.exists(), "moved aside");
+        assert_eq!(
+            std::fs::read(dir.join("save-sync.json.bad")).unwrap(),
+            b"{ not json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_fails_names_its_file() {
+        let path = std::env::temp_dir()
+            .join(format!("ps5u-no-such-dir-{}", std::process::id()))
+            .join("save-sync-state.json");
+        let e = super::save_to(&path, &1u32).unwrap_err().to_string();
+        assert!(e.contains("save-sync-state.json"), "{e}");
+    }
+
+    #[test]
+    fn switching_on_or_adding_a_console_starts_a_pass_at_once() {
+        let off = Settings::default();
+        let mut on = Settings {
+            enabled: true,
+            hosts: vec!["192.0.2.7".into()],
+            ..Settings::default()
+        };
+        assert!(pass_due_after_change(&off, &on));
+        assert!(!pass_due_after_change(&on, &on));
+        let mut more = on.clone();
+        more.hosts.push("192.0.2.8".into());
+        assert!(pass_due_after_change(&on, &more));
+        on.enabled = false;
+        more.enabled = false;
+        assert!(!pass_due_after_change(&on, &more));
+    }
+
+    #[test]
+    fn one_client_adding_or_removing_leaves_the_others_consoles_alone() {
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let on = strs(&["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(
+            hosts_with(on.clone(), strs(&["10.0.0.3", " 10.0.0.1 "]), &[]),
+            strs(&["10.0.0.1", "10.0.0.2", "10.0.0.3"])
+        );
+        assert_eq!(
+            hosts_with(on, Vec::new(), &strs(&["10.0.0.1"])),
+            strs(&["10.0.0.2"])
+        );
+    }
+
+    use super::*;
+
+    /// Two save operations on one console never overlap (the console keeps one save open, and
+    /// opening another closes the first): the second starts only when the first is over, and
+    /// one on another console is not held up.
+    #[test]
+    fn a_second_save_operation_on_a_console_waits_for_the_first() {
+        let first = save_op(&["192.0.2.41:9020"]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            // The same console, named without its port and in another case.
+            let _other_console = save_op(&["192.0.2.42"]);
+            tx.send("other").unwrap();
+            drop(_other_console);
+            let _op = save_op(&["192.0.2.41"]);
+            tx.send("same").unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok("other"));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the second operation ran while the first held the console"
+        );
+        drop(first);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok("same"));
+        second.join().unwrap();
+    }
+
+    /// A step of an operation asks for the console its operation already holds, and two copies
+    /// between the same two consoles in opposite directions both finish.
+    #[test]
+    fn save_operations_nest_and_take_two_consoles_together() {
+        let outer = save_op(&["192.0.2.51", "192.0.2.52"]);
+        let inner = save_op(&["192.0.2.52"]);
+        drop(inner);
+        // Still held after the step: another thread can't have it yet.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let threads: Vec<_> = [["192.0.2.51", "192.0.2.52"], ["192.0.2.52", "192.0.2.51"]]
+            .into_iter()
+            .map(|pair| {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        let _op = save_op(&pair);
+                        let _step = save_op(&[pair[1]]);
+                    }
+                    tx.send(()).unwrap();
+                })
+            })
+            .collect();
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(outer);
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(20))
+                .expect("two copies in opposite directions held each other up");
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    /// Save Data's Open and Close never take the save of a copy or backup running on that console
+    /// (they are refused, without waiting), and a copy starting meanwhile waits for them.
+    #[test]
+    fn save_data_open_is_refused_while_a_save_operation_runs() {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let job = std::thread::spawn(move || {
+            let _op = save_op(&["192.0.2.61"]);
+            held_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        assert!(try_save_op("192.0.2.61:9020").is_none());
+        // Another console's saves are free.
+        assert!(try_save_op("192.0.2.62").is_some());
+        go_tx.send(()).unwrap();
+        job.join().unwrap();
+
+        let open = try_save_op("192.0.2.61").expect("free once the copy ended");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let copy = std::thread::spawn(move || {
+            let _op = save_op(&["192.0.2.61"]);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(open);
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("the copy waited past the open");
+        copy.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_local_zip_is_the_requests_fault() {
+        let body: RestoreFileBody = serde_json::from_value(json!({
+            "addr": "192.0.2.1",
+            "title_id": "PPSA00000",
+            "zip": "/no/such/backup.zip",
+            "save_path": "/user/home/1/savedata_prospero/PPSA00000/x",
+            "user_id": 1,
+        }))
+        .unwrap();
+        assert_eq!(
+            post_restore_file(Json(body)).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// A backup says whose save it is; one of another user's is refused, unknown never.
+    #[test]
+    fn a_backup_names_the_user_whose_save_it_is() {
+        let tmp = make_temp_dir("usertest").unwrap();
+        std::fs::create_dir_all(tmp.join("PPSA01234")).unwrap();
+        std::fs::write(tmp.join("PPSA01234").join("sdimg_x"), b"x").unwrap();
+        let made = |name: &str, note: String| {
+            let z = tmp.join(name);
+            zip_folder_noted(&tmp, "PPSA01234", &z, &note).unwrap();
+            z
+        };
+        let noted = made("a.zip", backup_note(None, Some(0x1000_00aa)));
+        // No console known: the note names the user only, and no console is read from it.
+        assert_eq!(backup_console(&noted), None);
+        assert_eq!(backup_user(&noted, "PPSA01234"), Some(0x1000_00aa));
+        assert!(same_user(&noted, "PPSA01234", 0x1000_00aa).is_ok());
+        assert_eq!(
+            same_user(&noted, "PPSA01234", 0x1000_00bb).unwrap_err(),
+            OTHER_USER_ERROR
+        );
+        // An automatic backup's name says it too, for one from before the note did.
+        let named = made(
+            "PPSA01234_user100000aa_2026-10-24_101500.zip",
+            String::new(),
+        );
+        assert_eq!(backup_user(&named, "PPSA01234"), Some(0x1000_00aa));
+        assert!(same_user(&named, "PPSA01234", 0x1000_00bb).is_err());
+        // A zip that does not say is never refused.
+        let plain_zip = made("PPSA01234.zip", String::new());
+        assert_eq!(backup_user(&plain_zip, "PPSA01234"), None);
+        assert!(same_user(&plain_zip, "PPSA01234", 0x1000_00bb).is_ok());
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    #[test]
+    fn a_save_image_names_its_title() {
+        assert_eq!(
+            title_of_save_image("/user/home/10000000/savedata_prospero/PPSA01234/sdimg_x"),
+            Some("PPSA01234")
+        );
+        assert_eq!(
+            title_of_save_image("/user/home/10000000/savedata/CUSA01234/sdimg_x"),
+            Some("CUSA01234")
+        );
+        assert_eq!(title_of_save_image("/data/x/sdimg_x"), None);
+        assert_eq!(title_of_save_image(""), None);
+    }
+
+    /// A shared save (loose files plus its manifest) is never put in the place of sealed images.
+    #[test]
+    fn a_shared_save_is_not_taken_for_a_backup() {
+        let tmp = make_temp_dir("sharetest").unwrap();
+        assert!(not_a_shared_save(&tmp).is_ok());
+        std::fs::write(tmp.join(SHARE_MANIFEST), b"{}").unwrap();
+        assert_eq!(not_a_shared_save(&tmp).unwrap_err(), SHARED_FILE_ERROR);
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// The backup taken before a restore counts apart from the automatic ones, so restoring the
+    /// oldest of a full set never deletes the backup being restored.
+    #[test]
+    fn the_backup_before_a_restore_does_not_prune_the_one_restored() {
+        let dir = make_temp_dir("prunetest").unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let title = dir.join("PPSA01234");
+        std::fs::create_dir_all(&title).unwrap();
+        let oldest = "PPSA01234_user00000001_2026-01-01_000000.zip";
+        std::fs::write(title.join(oldest), b"z").unwrap();
+        let tag = crate::save_backup_server::BEFORE_RESTORE_TAG;
+        let st = format!("2026-02-01_000000_{tag}");
+        let slot = title.join(format!("PPSA01234_user00000001_{st}.zip"));
+        std::fs::write(&slot, b"z").unwrap();
+        prune_local(&d, "PPSA01234", 1, backup_tag(&st), 1, &slot);
+        assert!(title.join(oldest).exists());
+        assert!(slot.exists());
+        let _ = cleanup_temp_dir(&d);
+    }
+
+    /// Undoing a restore puts back a backup of the "before restore" kind, and keeping the save
+    /// there now makes another of that kind. The one being put back is then the oldest: it was
+    /// pruned mid-restore, and a restore that failed after that left its save nowhere.
+    #[test]
+    fn a_before_restore_backup_being_restored_is_not_pruned() {
+        let dir = make_temp_dir("prunespare").unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let title = dir.join("PPSA01234");
+        std::fs::create_dir_all(&title).unwrap();
+        let tag = crate::save_backup_server::BEFORE_RESTORE_TAG;
+        let name = |st: &str| format!("PPSA01234_user00000001_{st}_{tag}.zip");
+        let restoring = title.join(name("2026-01-01_000000"));
+        let older = title.join(name("2025-12-01_000000"));
+        let made = title.join(name("2026-02-01_000000"));
+        for p in [&restoring, &older, &made] {
+            std::fs::write(p, b"z").unwrap();
+        }
+        // The restored one named another way than the folder's listing spells it.
+        let spelled = title.join(".").join(name("2026-01-01_000000"));
+        prune_local_sparing(
+            &d,
+            "PPSA01234",
+            1,
+            Some(tag),
+            1,
+            &[made.as_path(), spelled.as_path()],
+        );
+        assert!(restoring.exists(), "the backup being restored was pruned");
+        assert!(made.exists());
+        assert!(!older.exists(), "the others of its kind are still pruned");
+        let _ = cleanup_temp_dir(&d);
+    }
+
+    /// An emulator's save goes to a console that has no folder for it yet (the upload makes
+    /// it): the listing's "no such folder" is an empty folder there. For a PS5 save, and for
+    /// any other failure, the listing's error stands and nothing is deleted or uploaded.
+    #[test]
+    fn a_missing_folder_is_empty_only_for_an_emulators_save() {
+        let missing = || Err::<Vec<Value>, String>("fs_list_dir_failed_errno_2".into());
+        assert_eq!(listed_or_not_there(missing(), true), Ok(Vec::new()));
+        assert!(listed_or_not_there(missing(), false).is_err());
+        for other in ["fs_list_dir_failed_errno_20", "HTTP 502", "timed out"] {
+            assert!(listed_or_not_there(Err(other.into()), true).is_err());
+        }
+        let some = vec![json!({"name": "a"})];
+        assert_eq!(listed_or_not_there(Ok(some.clone()), true), Ok(some));
+    }
+
+    /// #886: a backup folder holding both layouts lists, finds, dates and prunes them as one.
+    #[test]
+    fn a_folder_in_both_layouts_lists_restores_and_keeps_versions_as_one() {
+        let dir = make_temp_dir("layouts").unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let put = |rel: &str| {
+            let p = local_path(&d, rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"z").unwrap();
+            p
+        };
+        put("PPSA01234/PPSA01234_user00000001_2026-10-01_000000.zip");
+        put("PPSA01234/PPSA01234_user00000001_2026-10-02_000000.zip");
+        let notes = put("Alex_00000001/Encrypted/PS5/PPSA01234 - Astro Bot/notes.txt");
+        let shared = put(
+            "Alex_00000001/Decrypted/PS5/PPSA01234/PPSA01234 save shared 2026-10-03_000000.zip",
+        );
+        put("Sam_9abcdef0/Encrypted/PS4/CUSA01234/CUSA01234_user9abcdef0_2026-11-05_000000.zip");
+        let newest = put(
+            "Alex_00000001/Encrypted/PS5/PPSA01234 - Astro Bot/PPSA01234_user00000001_2026-11-01_000000.zip",
+        );
+        // "Backed up …" sees the newest of each game and user, in either layout.
+        let latest = latest_backups(&d);
+        assert!(latest.contains(&("PPSA01234".into(), 1, "2026-11-01_000000".into())));
+        assert!(latest.contains(&("CUSA01234".into(), 0x9abc_def0, "2026-11-05_000000".into())));
+        let by_hand = put("PPSA01234/PPSA01234_user00000001_mine.zip");
+        // Listed together, by stamp (a name by hand sorts as it always did); the notes are not.
+        let listed: Vec<String> = list_backups(&d, "PPSA01234")
+            .into_iter()
+            .map(|b| b.stamp)
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "mine",
+                "2026-11-01_000000",
+                "2026-10-02_000000",
+                "2026-10-01_000000",
+            ]
+        );
+        // Found where it is, for a restore.
+        let found = find_backup(
+            std::slice::from_ref(&d),
+            "PPSA01234",
+            "PPSA01234_user00000001_2026-11-01_000000.zip",
+        )
+        .unwrap();
+        assert_eq!(found, newest);
+        assert!(find_backup(std::slice::from_ref(&d), "PPSA01234", "../x.zip").is_none());
+        // Keep 2 across both layouts: only the oldest backup of ours goes.
+        prune_local(&d, "PPSA01234", 1, None, 2, &newest);
+        assert!(!local_path(&d, "PPSA01234/PPSA01234_user00000001_2026-10-01_000000.zip").exists());
+        assert!(local_path(&d, "PPSA01234/PPSA01234_user00000001_2026-10-02_000000.zip").exists());
+        assert!(newest.exists() && by_hand.exists() && notes.exists() && shared.exists());
+        let _ = cleanup_temp_dir(&d);
+    }
+
+    #[test]
+    fn a_decrypted_export_knows_whose_save_it_is() {
+        let e = ps5_save_entry("/user/home/9abcdef0/savedata_prospero/PPSA01234/").unwrap();
+        assert_eq!(e.title_id, "PPSA01234");
+        assert_eq!(
+            e.user_id as u32, 0x9abc_def0,
+            "an ID above 0x7fffffff stays whole"
+        );
+        assert_eq!(e.kind, "ps5");
+        assert_eq!(layout::platform_of(&e), Some(Platform::Ps5));
+        assert!(ps5_save_entry("/user/home/1/savedata/CUSA01234").is_err());
+        assert!(ps5_save_entry("/data/x").is_err());
+        // An automatic one is named and kept like a backup; one asked for keeps its own name.
+        let auto = decrypted_name(&e, true, "x.zip");
+        assert!(auto.starts_with("PPSA01234_user9abcdef0_") && auto.ends_with("_decrypted.zip"));
+        assert!(layout::ours("PPSA01234", &auto));
+        assert_eq!(
+            decrypted_name(&e, false, "PPSA01234 save shared x.zip"),
+            "PPSA01234 save shared x.zip"
+        );
+        // Only by user, and only for a PS5 game's save.
+        let by_user = Arrange {
+            layout: Layout::ByUser,
+            game_names: false,
+        };
+        assert!(wants_decrypted(true, by_user, &e));
+        assert!(!wants_decrypted(false, by_user, &e));
+        assert!(!wants_decrypted(true, Arrange::default(), &e));
+        let ps4 = SaveEntry {
+            kind: "ps4".into(),
+            path: "/user/home/1/savedata/CUSA01234".into(),
+            ..e
+        };
+        assert!(!wants_decrypted(true, by_user, &ps4));
+    }
+
+    #[test]
+    fn layout_settings_read_old_files_as_by_game() {
+        let s: Settings = serde_json::from_str(r#"{"enabled":true,"dir":"/b"}"#).unwrap();
+        assert_eq!(s.arrange(), Arrange::default());
+        assert!(!s.decrypted_copy);
+        let s: Settings =
+            serde_json::from_str(r#"{"layout":"by_user","game_names":true,"decrypted_copy":true}"#)
+                .unwrap();
+        assert_eq!(
+            s.arrange(),
+            Arrange {
+                layout: Layout::ByUser,
+                game_names: true
+            }
+        );
+        // Any other folder (a temporary one, a console backup's) stays by game.
+        assert_eq!(arrangement_for("/somewhere/else"), Arrange::default());
+    }
+
+    /// A backup notes the PS5 it was made on; one from another is refused, unknown never.
+    #[test]
+    fn a_backup_names_the_ps5_it_was_made_on() {
+        let tmp = make_temp_dir("notetest").unwrap();
+        std::fs::create_dir_all(tmp.join("PPSA01234")).unwrap();
+        std::fs::write(tmp.join("PPSA01234").join("sdimg_x"), b"x").unwrap();
+        let made = |name: &str, console: Option<&str>| {
+            let z = tmp.join(name);
+            zip_folder_noted(&tmp, "PPSA01234", &z, &backup_note(console, None)).unwrap();
+            z
+        };
+        let here = made("a.zip", Some("D4F7D5D36123"));
+        assert_eq!(backup_console(&here).as_deref(), Some("D4F7D5D36123"));
+        assert!(same_console(&here, Some("d4f7d5d36123")).is_ok());
+        assert!(same_console(&here, None).is_ok());
+        assert_eq!(
+            same_console(&here, Some("5C843CA8AE72")).unwrap_err(),
+            OTHER_CONSOLE_ERROR
+        );
+        let old = made("b.zip", None);
+        assert_eq!(backup_console(&old), None);
+        assert!(same_console(&old, Some("5C843CA8AE72")).is_ok());
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// Save Data's "Backed up …" line: the newest of each game and user, tags left off.
+    #[test]
+    fn the_newest_backup_of_each_game_and_user() {
+        let base = crate::test_tmp::temp_path(format!("ps5u-latest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let t = base.join("PPSA01234");
+        std::fs::create_dir_all(&t).unwrap();
+        for f in [
+            "PPSA01234_user10000000_2026-10-01_100000.zip",
+            "PPSA01234_user10000000_2026-10-03_090000_snap.zip",
+            "PPSA01234_user20000000_2026-09-01_100000.zip",
+            "notes.txt",
+        ] {
+            std::fs::write(t.join(f), b"x").unwrap();
+        }
+        std::fs::create_dir_all(base.join("not a game")).unwrap();
+        assert_eq!(
+            latest_backups(base.to_str().unwrap()),
+            vec![
+                ("PPSA01234".into(), 0x1000_0000, "2026-10-03_090000".into()),
+                ("PPSA01234".into(), 0x2000_0000, "2026-09-01_100000".into()),
+            ]
+        );
+        assert!(latest_backups("").is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Sharing works on PS5 save images only, named as the console keeps them.
+    #[test]
+    fn a_shared_save_is_a_ps5_save_image() {
+        assert_eq!(
+            ps5_save_image("/user/home/1a2b3c4d/savedata_prospero/PPSA01234/sdimg_SAVEDATA00"),
+            Some(("PPSA01234".into(), "sdimg_SAVEDATA00".into()))
+        );
+        // PS4 saves, keys, folders, odd users and paths that step out are not.
+        assert_eq!(
+            ps5_save_image("/user/home/1a2b3c4d/savedata/CUSA01234/sdimg_SAVEDATA00"),
+            None
+        );
+        assert_eq!(
+            ps5_save_image("/user/home/1a2b3c4d/savedata_prospero/PPSA01234/SAVEDATA00.bin"),
+            None
+        );
+        assert_eq!(
+            ps5_save_image("/user/home/1a2b3c4d/savedata_prospero/PPSA01234"),
+            None
+        );
+        assert_eq!(
+            ps5_save_image("/user/home/xyz/savedata_prospero/PPSA01234/a"),
+            None
+        );
+        assert_eq!(
+            ps5_save_image("/user/home/1a2b3c4d/savedata_prospero/../x/a"),
+            None
+        );
+        assert_eq!(
+            folder_of("/user/home/1a2b3c4d/savedata_prospero/PPSA01234/a"),
+            "/user/home/1a2b3c4d/savedata_prospero/PPSA01234"
+        );
+    }
+
+    /// A shared save is checked before the console is touched: its manifest, its game, and that
+    /// it carries files; the sender's sce_sys never goes in.
+    #[test]
+    fn a_shared_save_is_checked_and_its_sce_sys_left_out() {
+        let base = crate::test_tmp::temp_path(format!("ps5u-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("PPSA01234");
+        std::fs::create_dir_all(dir.join(SYS_DIR)).unwrap();
+        std::fs::write(dir.join(SYS_DIR).join("param.sfo"), b"owner").unwrap();
+        std::fs::write(dir.join("savedata.dat"), b"progress").unwrap();
+        // No manifest: not a shared save.
+        assert!(shared_save_contents(&base, "PPSA01234").is_err());
+        let manifest = |t: &str, k: &str| json!({ "kind": k, "title_id": t }).to_string();
+        std::fs::write(dir.join(SHARE_MANIFEST), manifest("PPSA09999", "ps5")).unwrap();
+        assert!(shared_save_contents(&base, "PPSA01234")
+            .unwrap_err()
+            .contains("not for PPSA01234"));
+        std::fs::write(dir.join(SHARE_MANIFEST), manifest("PPSA01234", "ps4")).unwrap();
+        assert!(shared_save_contents(&base, "PPSA01234").is_err());
+        std::fs::write(dir.join(SHARE_MANIFEST), manifest("PPSA01234", "ps5")).unwrap();
+        let src = shared_save_contents(&base, "PPSA01234").unwrap();
+        assert!(src.join("savedata.dat").is_file());
+        assert!(!src.join(SYS_DIR).exists());
+        assert!(!src.join(SHARE_MANIFEST).exists());
+        // Only a manifest and a sce_sys: nothing to put in.
+        std::fs::remove_file(src.join("savedata.dat")).unwrap();
+        std::fs::write(dir.join(SHARE_MANIFEST), manifest("PPSA01234", "ps5")).unwrap();
+        assert!(shared_save_contents(&base, "PPSA01234")
+            .unwrap_err()
+            .contains("no files"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The import takes only a folder inside the save backup folder (code scanning alert #234:
+    /// the API has no sign-in, so a path from a request must not reach the rest of the disk).
+    #[test]
+    fn a_ps4_import_reads_only_inside_the_backup_folder() {
+        let base = crate::test_tmp::temp_path(format!("ps5u-src-{}", std::process::id()));
+        let root = base.join("backups");
+        let inside = root
+            .join("PS4 10.0.0.2 1 2026-10-30 1200")
+            .join("CUSA00001");
+        std::fs::create_dir_all(&inside).unwrap();
+        let outside = base.join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        let r = root.to_str().unwrap();
+        assert_eq!(
+            src_in_backups(r, inside.to_str().unwrap()).unwrap(),
+            std::fs::canonicalize(&inside).unwrap()
+        );
+        assert!(src_in_backups(r, outside.to_str().unwrap()).is_err());
+        assert!(src_in_backups(r, r).is_err());
+        // Stepping out with .. is caught once resolved.
+        let dotdot = format!("{}/../elsewhere", r);
+        assert!(src_in_backups(r, &dotdot).is_err());
+        // A link inside that points out is caught too.
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(src_in_backups(r, link.to_str().unwrap()).is_err());
+        }
+        assert!(src_in_backups(r, "/no/such/folder").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_a_ps4_save_folder_is_put_on_the_ps5() {
+        let f = |v: &[(&str, bool)]| {
+            v.iter()
+                .map(|(n, d)| (n.to_string(), *d))
+                .collect::<Vec<_>>()
+        };
+        assert!(check_ps4_save_folder(&f(&[
+            ("sdimg_SAVEDATA00", false),
+            ("SAVEDATA00.bin", false)
+        ]))
+        .is_ok());
+        // An image without its key, no image, or a folder inside: refused.
+        assert!(check_ps4_save_folder(&f(&[("sdimg_SAVEDATA00", false)])).is_err());
+        assert!(check_ps4_save_folder(&f(&[("notes.txt", false)])).is_err());
+        assert!(check_ps4_save_folder(&f(&[
+            ("sdimg_A", false),
+            ("A.bin", false),
+            ("sce_sys", true)
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn only_a_ps4_save_path_of_that_game() {
+        assert!(is_ps4_save_path(
+            "/user/home/1de82450/savedata/CUSA00001",
+            "CUSA00001"
+        ));
+        assert!(!is_ps4_save_path(
+            "/user/home/1de82450/savedata_prospero/CUSA00001",
+            "CUSA00001"
+        ));
+        assert!(!is_ps4_save_path(
+            "/user/home/1de82450/savedata/CUSA00002",
+            "CUSA00001"
+        ));
+        assert!(!is_ps4_save_path(
+            "/user/home/xyz/savedata/CUSA00001",
+            "CUSA00001"
+        ));
+        assert!(!is_ps4_save_path(
+            "/system_data/savedata/CUSA00001",
+            "CUSA00001"
+        ));
+    }
+    use ps5upload_core::save_archive::auto_backup_stem;
+
+    fn save(path: &str, mtime: i64) -> SaveEntry {
+        SaveEntry {
+            title_id: "PPSA01234".into(),
+            user_id: 0x1234_5678,
+            path: path.into(),
+            size: 1,
+            mtime,
+            kind: "ps5".into(),
+        }
+    }
+
+    #[test]
+    fn only_settled_changed_saves_are_due() {
+        let saves = [
+            save("/a", 1000),
+            save("/b", 1000),
+            save("/c", 1900),
+            save("/d", 0),
+        ];
+        let mut done = Done::new();
+        done.insert(done_key("h", "/a"), 1000); // already backed up at this mtime
+        let due: Vec<&str> = needing_backup("h", &saves, &done, 2000, &BTreeSet::new())
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        // /c changed 100 s ago: still settling. /d has no time: skipped.
+        assert_eq!(due, vec!["/b"]);
+        // Another console's record does not count for this one.
+        assert_eq!(
+            needing_backup("other", &saves, &done, 2000, &BTreeSet::new()).len(),
+            2
+        );
+    }
+
+    /// A running game's save waits (it may be mid-write); due again once the game closed.
+    #[test]
+    fn a_running_games_save_is_not_backed_up() {
+        let mut other = save("/b", 1000);
+        other.title_id = "PPSA09999".into();
+        let saves = [save("/a", 1000), other];
+        // As the process list gives it: upper case.
+        let running: BTreeSet<String> = ["PPSA01234".to_string()].into();
+        let due = needing_backup("h", &saves, &Done::new(), 2000, &running);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].path, "/b");
+        assert_eq!(
+            needing_backup("h", &saves, &Done::new(), 2000, &BTreeSet::new()).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn the_consoles_own_backup_folders_are_not_games() {
+        // The PS5 lists its empty sce_backup folders (PS4 and PS5 both) among the saves.
+        let mut sys = save("/user/home/1/savedata/sce_backup2", 1000);
+        sys.title_id = "sce_backup2".into();
+        let saves = [sys, save("/user/home/1/savedata_prospero/PPSA01234", 1000)];
+        let due = needing_backup("h", &saves, &Done::new(), 2000, &BTreeSet::new());
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].title_id, "PPSA01234");
+    }
+
+    #[test]
+    fn a_console_file_job_or_an_install_makes_the_console_busy() {
+        let host = "192.0.2.77";
+        let installs = std::sync::Arc::new(crate::pkg_install::PkgInstallState::default());
+        assert!(!console_job_running(host, Some(&installs)));
+        assert!(!console_job_running(host, None));
+
+        let job = crate::helper_stop::enter(host);
+        assert!(console_job_running(host, None));
+        drop(job);
+        assert!(!console_job_running(host, None));
+
+        let install = installs.jobs.begin(host).unwrap();
+        assert!(console_job_running(host, Some(&installs)));
+        assert!(!console_job_running("192.0.2.78", Some(&installs)));
+        installs.jobs.finish(&install);
+        assert!(!console_job_running(host, Some(&installs)));
+    }
+
+    #[test]
+    fn a_write_past_the_first_page_changes_the_fingerprint() {
+        // A save folder with more files than one listing page: the snapshot's "nothing changed
+        // while it was copied" check has to see all of them.
+        let fingerprint_when_last_file_is = |size: u64| {
+            let list = move |_: &str| {
+                all_entries(&|offset| {
+                    let page: Vec<Value> = (offset..300)
+                        .take(LIST_PAGE as usize)
+                        .map(|i| {
+                            let size = if i == 299 { size } else { 1 };
+                            json!({ "name": format!("f{i:03}"), "kind": "file", "size": size })
+                        })
+                        .collect();
+                    Ok(json!({ "entries": page }))
+                })
+            };
+            let entry = save("/user/home/1/savedata_prospero/PPSA01234", 1000);
+            fingerprint_with(&list, &entry).unwrap()
+        };
+        let before = fingerprint_when_last_file_is(1);
+        assert_eq!(before.len(), 300);
+        assert_ne!(before, fingerprint_when_last_file_is(2));
+    }
+
+    #[test]
+    fn a_pass_that_panics_does_not_stay_running() {
+        let panicked = std::panic::catch_unwind(|| {
+            let _running = PassRunning::begin().expect("no other pass in this test");
+            panic!("a pass died");
+        });
+        assert!(panicked.is_err());
+        let running = PassRunning::begin();
+        assert!(running.is_some(), "the next pass can start");
+        assert!(PassRunning::begin().is_none(), "one at a time");
+        drop(running);
+        assert!(
+            !shared()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status
+                .running
+        );
+    }
+
+    /// A save folder with more entries than one page holds is listed whole, so a restore
+    /// empties all of it, not only the first page.
+    #[test]
+    fn a_folder_is_listed_page_by_page() {
+        let names = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| json!({ "name": format!("f{i}"), "kind": "file" }))
+                .collect()
+        };
+        let pager = |all: Vec<Value>, cut: Option<u64>| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let got = all_entries(&|offset| {
+                asked.borrow_mut().push(offset);
+                let size = cut.unwrap_or(LIST_PAGE);
+                let page: Vec<Value> = all
+                    .iter()
+                    .skip(offset as usize)
+                    .take(size as usize)
+                    .cloned()
+                    .collect();
+                let truncated = cut.is_some() && (offset as usize + page.len()) < all.len();
+                Ok(json!({ "entries": page, "truncated": truncated }))
+            })
+            .unwrap();
+            (got.len(), asked.into_inner())
+        };
+        // Fewer than a page: one look, as before.
+        assert_eq!(pager(names(3), None), (3, vec![0]));
+        // More than a page.
+        assert_eq!(pager(names(300), None), (300, vec![0, 256]));
+        // Exactly a page: the empty one after it ends the listing.
+        assert_eq!(pager(names(256), None), (256, vec![0, 256]));
+        // A page cut short by its buffer still asks for the rest.
+        assert_eq!(pager(names(10), Some(4)), (10, vec![0, 4, 8]));
+        // A failing page fails the whole listing.
+        assert!(all_entries(&|_| Err("gone".to_string())).is_err());
+    }
+
+    /// A PS5 save's fingerprint looks two levels down, as before; a Switch save's further, so a
+    /// file the emulator writes deep in it still counts as a change.
+    #[test]
+    fn a_fingerprint_looks_as_deep_as_asked() {
+        let fs: BTreeMap<&str, Value> = [
+            ("/s", json!([{"name": "a", "kind": "file", "size": 1, "mtime": 1}, {"name": "d", "kind": "dir"}])),
+            ("/s/d", json!([{"name": "b", "kind": "file", "size": 2, "mtime": 2}, {"name": "e", "kind": "dir", "size": 0, "mtime": 3}])),
+            ("/s/d/e", json!([{"name": "c", "kind": "file", "size": 4, "mtime": 4}])),
+        ]
+        .into();
+        let list = |p: &str| -> Result<Vec<Value>, String> {
+            fs.get(p)
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| p.to_string())
+        };
+        let names = |depth| {
+            let mut out = Vec::new();
+            fingerprint_in(&list, "/s", "", depth, &|_| true, &mut out).unwrap();
+            out.into_iter().map(|(n, _, _)| n).collect::<Vec<_>>()
+        };
+        assert_eq!(names(1), ["a", "d/b", "d/e"]);
+        assert_eq!(names(4), ["a", "d/b", "d/e/c"]);
+        // A save loose in a folder: only its own entries of that folder, and all inside them.
+        let mut out = Vec::new();
+        fingerprint_in(&list, "/s", "", 4, &|n| n == "d", &mut out).unwrap();
+        let names: Vec<_> = out.into_iter().map(|(n, _, _)| n).collect();
+        assert_eq!(names, ["d/b", "d/e/c"]);
+    }
+
+    #[test]
+    fn the_switch_emulators_saves_are_backed_up_too() {
+        let mut sw = save(
+            "/data/prosperoeden/user/nand/user/save/0000000000000000/P/0100F2C0115B6000",
+            1000,
+        );
+        sw.title_id = "0100F2C0115B6000".into();
+        sw.kind = crate::emulator_saves::KIND.into();
+        let due = needing_backup(
+            "h",
+            std::slice::from_ref(&sw),
+            &Done::new(),
+            2000,
+            &BTreeSet::new(),
+        );
+        assert_eq!(due.len(), 1);
+        // It waits while the emulator runs, under either of its titles.
+        for app in [crate::emulator_saves::APP, crate::emulator_saves::MIRROR] {
+            let running: BTreeSet<String> = [app.to_string()].into();
+            let due = needing_backup("h", std::slice::from_ref(&sw), &Done::new(), 2000, &running);
+            assert!(due.is_empty(), "{app}");
+        }
+        // Its backup is named, kept and listed as a PS5 save's is.
+        let name = format!(
+            "{}{}.zip",
+            auto_backup_stem(&sw.title_id, sw.user_id as u32),
+            stamp(0)
+        );
+        assert_eq!(
+            parse_backup_name(&sw.title_id, &name),
+            Some((sw.user_id as u32, "1970-01-01_000000".to_string()))
+        );
+    }
+
+    #[test]
+    fn eglantine_waits_for_its_own_writer_and_restores_only_its_profile() {
+        let path = "/data/eglantineps5/user/nand/user/save/0000000000000000/1F1E1D1C1B1A19181716151413121110/0100F2C0115B6000";
+        let entry = SaveEntry {
+            title_id: "0100F2C0115B6000".into(),
+            user_id: 0x11f1_e1d1,
+            path: path.into(),
+            size: 17,
+            mtime: 1000,
+            kind: "switch".into(),
+        };
+        let writer = save_writer(path, &entry.title_id, entry.user_id as u32).unwrap();
+        assert_eq!(
+            (writer.app, writer.emulator),
+            (crate::emulator_saves::EGLANTINE_APP, Some("EglantinePS5"))
+        );
+        assert!(save_writer(path, &entry.title_id, 0x01f1_e1d1).is_err());
+        assert!(save_writer(path, "0100000000000000", entry.user_id as u32).is_err());
+        let saves = [entry];
+        let busy = [crate::emulator_saves::EGLANTINE_APP.to_string()].into();
+        assert!(needing_backup("h", &saves, &Done::new(), 2000, &busy).is_empty());
+        for app in [crate::emulator_saves::APP, crate::emulator_saves::MIRROR] {
+            let busy = [app.to_string()].into();
+            assert_eq!(
+                needing_backup("h", &saves, &Done::new(), 2000, &busy).len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn the_ps2_emulators_cards_and_states_are_backed_up_too() {
+        use crate::ps2_saves::{CARDS_USER, CRUX2, KIND, STATES_USER};
+        let ps2 = |path: &str, user: i32| SaveEntry {
+            title_id: CRUX2.app.into(),
+            user_id: user,
+            kind: KIND.into(),
+            ..save(path, 1000)
+        };
+        let saves = [
+            ps2("/mnt/ext1/homebrew/PPSA99249/memcards", CARDS_USER),
+            ps2("/mnt/ext1/homebrew/PPSA99249/sstates", STATES_USER),
+        ];
+        assert_eq!(
+            needing_backup("h", &saves, &Done::new(), 2000, &BTreeSet::new()).len(),
+            2
+        );
+        // Both under the emulator's title, the user number keeping their backups apart.
+        for user in [CARDS_USER, STATES_USER] {
+            let name = format!(
+                "{}{}.zip",
+                auto_backup_stem(CRUX2.app, user as u32),
+                stamp(0)
+            );
+            assert_eq!(
+                parse_backup_name(CRUX2.app, &name),
+                Some((user as u32, "1970-01-01_000000".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_loose_save_restores_only_its_own_entries() {
+        let dir = crate::test_tmp::temp_path(format!("ps5u-ps2-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Mcd002.ps2")).unwrap();
+        std::fs::write(dir.join("Mcd001.ps2"), b"card").unwrap();
+        let cards = crate::ps2_saves::place_of("/data/PCSX2/*.ps2").unwrap();
+        let states = crate::ps2_saves::place_of("/data/PCSX2/*.p2s").unwrap();
+        // Cards (a file card and a folder card) into the cards' place: fine.
+        assert!(only_the_saves_own(&dir, &cards).is_ok());
+        // Into the states' place, or with anything of the emulator's own beside them: refused.
+        assert!(only_the_saves_own(&dir, &states).is_err());
+        std::fs::create_dir_all(dir.join("bios")).unwrap();
+        let err = only_the_saves_own(&dir, &cards).unwrap_err();
+        assert!(err.contains("bios"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A restore empties the folder it is given, so a save path that climbs out with `..` (it
+    /// still ends with the title ID), or a title ID that is a path, is refused before the console
+    /// or this computer is touched. The payload's own restore refuses the same (backup.c).
+    #[test]
+    fn a_restore_never_reaches_outside_the_save_folder() {
+        for (path, title) in [
+            (
+                "/user/home/1/savedata_prospero/../../../system_data/PPSA01234",
+                "PPSA01234",
+            ),
+            ("/user/home/1/savedata_prospero/./PPSA01234", "PPSA01234"),
+            ("/user/home/1/savedata_prospero//PPSA01234", "PPSA01234"),
+            ("user/home/1/savedata_prospero/PPSA01234", "PPSA01234"),
+            (
+                "/user/home/1/savedata_prospero\\..\\x/PPSA01234",
+                "PPSA01234",
+            ),
+            ("/user/home/1/savedata_prospero/PPSA01234\n", "PPSA01234"),
+            ("/user/home/1/savedata_prospero/..", ".."),
+            ("/user/home/1/savedata_prospero/a/../b", "a/../b"),
+            ("/user/home/1/savedata_prospero/x", ""),
+        ] {
+            assert!(save_folder_ok(path, title).is_err(), "{path:?} {title:?}");
+            assert!(save_writer(path, title, 1).is_err(), "{path:?} {title:?}");
+            // Refused before anything else: no console answers at this address.
+            let e = put_in_place(
+                "127.0.0.1",
+                title,
+                Path::new("/nonexistent"),
+                path,
+                1,
+                &Settings::default(),
+                None,
+                false,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                e.contains("not a save folder") || e.contains("not a title ID"),
+                "{path:?} {title:?}: refused for another reason"
+            );
+        }
+        let ok = "/user/home/1/savedata_prospero/PPSA01234";
+        assert!(save_folder_ok(ok, "PPSA01234").is_ok());
+        assert!(save_writer(ok, "PPSA01234", 1).is_ok());
+        assert!(save_folder_ok("/data/PCSX2/*.ps2", "PPSA99203").is_ok());
+    }
+
+    /// The audit's case: any plain path that ended with the title ID passed, so a restore could
+    /// empty a folder that is no save at all. Only the app's own save places are taken, each
+    /// for its own title.
+    #[test]
+    fn only_the_apps_own_save_places_are_save_folders() {
+        for (path, title) in [
+            ("/user/home/1/savedata_prospero/PPSA01234", "PPSA01234"),
+            ("/user/home/1de82450/savedata_prospero/PPSA01234", "PPSA01234"),
+            ("/user/home/1de82450/savedata/CUSA01234", "CUSA01234"),
+            (
+                "/data/prosperoeden/user/nand/user/save/0000000000000000/1F1E1D1C1B1A19181716151413121110/0100F2C0115B6000",
+                "0100F2C0115B6000",
+            ),
+            ("/data/crux2/memcards", "PPSA99249"),
+            ("/data/PCSX2/savestates", "PPSA99203"),
+            ("/data/PCSX2/*.p2s", "PPSA99203"),
+        ] {
+            assert!(save_folder_ok(path, title).is_ok(), "{path} {title}");
+        }
+        for (path, title) in [
+            // Ends with the title, and is some other folder.
+            ("/data/games/PPSA01234", "PPSA01234"),
+            ("/user/app/PPSA01234", "PPSA01234"),
+            ("/mnt/ext1/PPSA01234", "PPSA01234"),
+            (
+                "/user/home/1/savedata_prospero/PPSA01234/sce_sys",
+                "sce_sys",
+            ),
+            ("/user/home/1/other/PPSA01234", "PPSA01234"),
+            ("/user/home/nothex/savedata_prospero/PPSA01234", "PPSA01234"),
+            (
+                "/user/home/123456789/savedata_prospero/PPSA01234",
+                "PPSA01234",
+            ),
+            // A save place, of another title.
+            ("/user/home/1/savedata_prospero/PPSA01234", "PPSA09999"),
+            ("/data/crux2/memcards", "PPSA99203"),
+            ("/data/PCSX2/memcards", "PPSA99249"),
+            // The Switch emulator's root, or a game folder named with another ID.
+            ("/data/prosperoeden/user/nand/user/save", "save"),
+        ] {
+            let e = save_folder_ok(path, title).unwrap_err();
+            assert!(e.contains("is not a save folder"), "{path} {title}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_restore_is_only_into_the_saves_own_folder() {
+        let ps5 = save_writer("/user/home/1/savedata_prospero/PPSA01234", "PPSA01234", 1).unwrap();
+        assert_eq!((ps5.app, ps5.emulator), ("PPSA01234", None));
+        let switch = save_writer(
+            "/data/prosperoeden/user/nand/user/save/0000000000000000/1F1E1D1C1B1A19181716151413121110/0100F2C0115B6000",
+            "0100F2C0115B6000",
+            0x1F1_E1D1,
+        )
+        .unwrap();
+        assert_eq!(
+            (switch.app, switch.emulator),
+            (crate::emulator_saves::APP, Some("ProsperoEden"))
+        );
+        let crux2 = save_writer("/data/crux2/memcards", "PPSA99249", 0).unwrap();
+        assert_eq!((crux2.app, crux2.emulator), ("PPSA99249", Some("Crux2")));
+        let states = save_writer("/mnt/ext1/homebrew/PPSA99249/sstates", "PPSA99249", 1).unwrap();
+        assert_eq!((states.app, states.emulator), ("PPSA99249", Some("Crux2")));
+        let ps5sx2 = save_writer("/data/PCSX2/savestates", "PPSA99203", 1).unwrap();
+        assert_eq!((ps5sx2.app, ps5sx2.emulator), ("PPSA99203", Some("PS5SX2")));
+        let loose = save_writer("/data/PCSX2/*.ps2", "PPSA99203", 0).unwrap();
+        assert_eq!((loose.app, loose.emulator), ("PPSA99203", Some("PS5SX2")));
+        let swan = save_writer("/mnt/ext1/homebrew/PPSA99248/data/saves", "PPSA99248", 0).unwrap();
+        assert_eq!(
+            (swan.app, swan.emulator),
+            ("PPSA99248", Some("PSSwanStation"))
+        );
+        let swan = save_writer("/data/psswanstation/data/states", "PPSA99248", 1).unwrap();
+        assert_eq!(
+            (swan.app, swan.emulator),
+            ("PPSA99248", Some("PSSwanStation"))
+        );
+        // Another title's folder, an emulator's folder under another title, the cards' backups
+        // into the states' folder (or the other way), or anything else of the emulator's: refused.
+        for (path, title, user) in [
+            ("/user/home/1/savedata_prospero/PPSA01234", "PPSA05678", 1),
+            ("/data/PCSX2/memcards", "PPSA99249", 0),
+            ("/data/crux2/memcards", "PPSA01234", 0),
+            ("/data/crux2/memcards", "PPSA99249", 1),
+            ("/data/PCSX2/savestates", "PPSA99203", 0),
+            ("/data/PCSX2/sstates", "PPSA99203", 1),
+            ("/data/PCSX2", "PPSA99203", 0),
+            ("/data/PCSX2/*.ps2", "PPSA99203", 1),
+            ("/data/PCSX2/*.p2s", "PPSA99203", 0),
+            ("/data/crux2/*.ps2", "PPSA99249", 0),
+            ("/mnt/ext1/homebrew/PPSA99249/inis", "PPSA99249", 0),
+            ("/mnt/ext1/homebrew/PPSA99248/data/saves", "PPSA99248", 1),
+            ("/mnt/ext1/homebrew/PPSA99248/data/states", "PPSA99249", 1),
+            ("/mnt/ext1/homebrew/PPSA99248/data", "PPSA99248", 0),
+            ("/mnt/ext1/homebrew/PPSA99249/data/saves", "PPSA99249", 0),
+        ] {
+            assert!(
+                save_writer(path, title, user).is_err(),
+                "{path} {title} {user}"
+            );
+        }
+    }
+
+    #[test]
+    fn stamps_sort_in_time_order_and_names_round_trip() {
+        assert_eq!(stamp(0), "1970-01-01_000000");
+        assert_eq!(stamp(1_761_300_000_000), "2025-10-24_100000");
+        assert!(stamp(1_761_300_000_000) < stamp(1_761_300_001_000));
+        let name = format!(
+            "{}{}.zip",
+            auto_backup_stem("PPSA01234", 0x1234_5678),
+            stamp(0)
+        );
+        assert_eq!(
+            parse_backup_name("PPSA01234", &name),
+            Some((0x1234_5678, "1970-01-01_000000".to_string()))
+        );
+        assert_eq!(parse_backup_name("PPSA01234", "PPSA01234.zip"), None);
+        assert_eq!(
+            parse_backup_name("PPSA01234", "PPSA09999_user12345678_x.zip"),
+            None
+        );
+    }
+
+    #[test]
+    fn backups_are_listed_newest_first_and_names_cannot_escape() {
+        let dir = crate::test_tmp::temp_path(format!("ps5upload-savebk-{}", std::process::id()));
+        let title = dir.join("PPSA01234");
+        std::fs::create_dir_all(&title).unwrap();
+        for s in [
+            "2026-10-01_090000",
+            "2026-10-03_090000",
+            "2026-10-02_090000",
+        ] {
+            std::fs::write(title.join(format!("PPSA01234_user0000abcd_{s}.zip")), b"z").unwrap();
+        }
+        std::fs::write(title.join("notes.txt"), b"x").unwrap();
+        let d = dir.to_string_lossy();
+        let stamps: Vec<String> = list_backups(&d, "PPSA01234")
+            .into_iter()
+            .map(|b| b.stamp)
+            .collect();
+        assert_eq!(
+            stamps,
+            [
+                "2026-10-03_090000",
+                "2026-10-02_090000",
+                "2026-10-01_090000"
+            ]
+        );
+        assert!(list_backups(&d, "../PPSA01234").is_empty());
+        assert!(list_backups("", "PPSA01234").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new backup folder: backups already in the old one still list, restore and count as the
+    /// latest, and a file in both is listed once.
+    #[test]
+    fn backups_in_an_earlier_folder_still_list() {
+        let mut st = Settings {
+            dir: "/old/".into(),
+            ..Settings::default()
+        };
+        st.move_to("/new");
+        assert_eq!(st.dir, "/new");
+        assert_eq!(st.old_dirs, ["/old/"]);
+        assert_eq!(st.read_dirs(), ["/new", "/old/"]);
+        // Back to the first one: the other is the earlier one now, never both.
+        st.move_to("/old");
+        assert_eq!(st.read_dirs(), ["/old", "/new"]);
+        st.move_to("/old");
+        assert_eq!(st.old_dirs, ["/new"]);
+        // Cleared: what was there still reads.
+        st.move_to("");
+        assert_eq!(st.read_dirs(), ["/old", "/new"]);
+
+        let base = crate::test_tmp::temp_path(format!("ps5u-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (old, new) = (base.join("old"), base.join("new"));
+        for (dir, stamp) in [
+            (&old, "2026-10-01_090000"),
+            (&old, "2026-10-02_090000"),
+            (&new, "2026-10-02_090000"),
+            (&new, "2026-11-01_090000"),
+        ] {
+            let t = dir.join("PPSA01234");
+            std::fs::create_dir_all(&t).unwrap();
+            std::fs::write(t.join(format!("PPSA01234_user0000abcd_{stamp}.zip")), b"z").unwrap();
+        }
+        let dirs = [
+            new.to_string_lossy().into_owned(),
+            old.to_string_lossy().into_owned(),
+        ];
+        let stamps: Vec<String> = list_backups_in(&dirs, "PPSA01234")
+            .into_iter()
+            .map(|b| b.stamp)
+            .collect();
+        assert_eq!(
+            stamps,
+            [
+                "2026-11-01_090000",
+                "2026-10-02_090000",
+                "2026-10-01_090000"
+            ]
+        );
+        let found = |f: &str| find_backup(&dirs, "PPSA01234", f);
+        assert_eq!(
+            found("PPSA01234_user0000abcd_2026-10-01_090000.zip"),
+            Some(
+                old.join("PPSA01234")
+                    .join("PPSA01234_user0000abcd_2026-10-01_090000.zip")
+            )
+        );
+        assert_eq!(
+            found("PPSA01234_user0000abcd_2026-10-02_090000.zip"),
+            Some(
+                new.join("PPSA01234")
+                    .join("PPSA01234_user0000abcd_2026-10-02_090000.zip")
+            )
+        );
+        assert_eq!(found("../x.zip"), None);
+        assert_eq!(found("PPSA01234_user0000abcd_2027-01-01_090000.zip"), None);
+        assert_eq!(
+            latest_backups_in(&dirs),
+            [("PPSA01234".to_string(), 0xabcd, "2026-11-01_090000".into())]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Load a save file takes a backup the app made (its note says so) as a backup.
+    #[test]
+    fn a_backup_the_app_made_is_told_by_its_note() {
+        let tmp = make_temp_dir("notedtest").unwrap();
+        std::fs::create_dir_all(tmp.join("PPSA01234")).unwrap();
+        std::fs::write(tmp.join("PPSA01234").join("sdimg_x"), b"x").unwrap();
+        let noted = tmp.join("noted.zip");
+        zip_folder_noted(&tmp, "PPSA01234", &noted, &backup_note(None, Some(7))).unwrap();
+        assert!(noted_backup(&noted));
+        let plain_zip = tmp.join("plain.zip");
+        zip_folder_noted(&tmp, "PPSA01234", &plain_zip, "").unwrap();
+        assert!(!noted_backup(&plain_zip));
+        assert!(!noted_backup(&tmp.join("missing.zip")));
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    #[test]
+    fn a_host_is_matched_as_a_whole_address() {
+        assert!(mentions_host(
+            r#"{"addr":"192.168.1.1","x":1}"#,
+            "192.168.1.1"
+        ));
+        assert!(mentions_host("to 192.168.1.1:9021", "192.168.1.1"));
+        assert!(!mentions_host(r#"{"addr":"192.168.1.10"}"#, "192.168.1.1"));
+        assert!(!mentions_host(
+            r#"{"addr":"10.192.168.1.1"}"#,
+            "192.168.1.1"
+        ));
+        assert!(!mentions_host("anything", ""));
+    }
+
+    #[test]
+    fn keep_is_clamped() {
+        assert_eq!(clamp_keep(0), 1);
+        assert_eq!(clamp_keep(500), 50);
+        assert_eq!(clamp_keep(7), 7);
+    }
+
+    #[test]
+    fn interval_defaults_to_ten_minutes_and_old_files_read_so() {
+        assert_eq!(Settings::default().interval_minutes, 10);
+        assert_eq!(Settings::default().interval(), Duration::from_secs(600));
+        // A settings file written before the interval was a choice.
+        let old: Settings =
+            serde_json::from_str(r#"{"enabled":true,"dir":"/b","keep":5,"hosts":["192.0.2.7"]}"#)
+                .unwrap();
+        assert_eq!(old.interval_minutes, 10);
+        assert!(old.enabled);
+        let chosen: Settings = serde_json::from_str(r#"{"interval_minutes":60}"#).unwrap();
+        assert_eq!(chosen.interval(), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn interval_stays_in_its_range() {
+        assert_eq!(clamp_interval(0), 5);
+        assert_eq!(clamp_interval(4), 5);
+        assert_eq!(clamp_interval(5), 5);
+        assert_eq!(clamp_interval(1440), 1440);
+        assert_eq!(clamp_interval(5000), 1440);
+        assert!(INTERVAL_MINUTES.contains(&30) && !INTERVAL_MINUTES.contains(&1441));
+        // A hand-edited file out of range is held to it.
+        let s = Settings {
+            interval_minutes: 1,
+            ..Settings::default()
+        };
+        assert_eq!(s.interval(), Duration::from_secs(5 * 60));
+    }
+
+    #[test]
+    fn the_next_pass_waits_the_interval_after_the_last() {
+        let ten = Duration::from_secs(600);
+        // Waits in short steps, so a changed interval counts soon.
+        assert_eq!(wait_left(Duration::ZERO, ten), Some(RECHECK));
+        assert_eq!(
+            wait_left(Duration::from_secs(590), ten),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(wait_left(ten, ten), None);
+        assert_eq!(wait_left(Duration::from_secs(700), ten), None);
+        // The interval shortened while waiting: due at once.
+        assert_eq!(
+            wait_left(Duration::from_secs(400), Duration::from_secs(300)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_plain_name_is_one_path_component_below_the_folder() {
+        for bad in ["", ".", "..", "a..b", "a/b", "a\\b", "C:x", "a b"] {
+            assert!(!plain(bad), "{bad}");
+        }
+        for good in [
+            "PPSA01650",
+            ".hack",
+            "CUSA00001_user1000000a_2026-01-01_000000.zip",
+        ] {
+            assert!(plain(good), "{good}");
+        }
+        // The folder of every game's saves is not one game's save folder.
+        assert_eq!(
+            ps5_save_image("/user/home/1000000a/savedata_prospero/./x"),
+            None
+        );
+        assert_eq!(
+            title_of_save_image("/user/home/1000000a/savedata/./x"),
+            None
+        );
+    }
+
+    /// Two clients change the settings at once (each sends its consoles at start), or a pass
+    /// and a restore both note what is done: every save must land whole.
+    #[test]
+    fn saves_of_one_file_at_once_all_land_whole() {
+        let dir = make_temp_dir("save-to-test").unwrap();
+        let path = dir.join("state.json");
+        let threads: Vec<_> = (0..8usize)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50usize {
+                        let v: Vec<String> = vec!["x".repeat(t * 400 + i); 4];
+                        save_to(&path, &v).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let back: Vec<String> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back.len(), 4);
+        let _ = cleanup_temp_dir(&dir.to_string_lossy());
+    }
+
+    #[test]
+    fn only_a_new_folder_or_switching_on_needs_the_folder_writable() {
+        let on = Settings {
+            enabled: true,
+            dir: "/backups".into(),
+            ..Settings::default()
+        };
+        let off = Settings {
+            enabled: false,
+            ..on.clone()
+        };
+        // Switching off, or any other change, with the folder away (an unplugged disk).
+        assert!(!dir_check_due(&on, &off, false));
+        assert!(!dir_check_due(&on, &on, false));
+        assert!(!dir_check_due(&off, &off, false));
+        // Naming the folder, or switching on.
+        assert!(dir_check_due(&on, &on, true));
+        assert!(dir_check_due(&off, &on, false));
+        // No folder: nothing to check (switching on without one is refused before).
+        assert!(!dir_check_due(
+            &Settings::default(),
+            &Settings::default(),
+            true
+        ));
+    }
+
+    #[test]
+    fn the_engines_own_routes_are_never_asked_through_a_proxy() {
+        // Set only while the agent is built, and put back at once.
+        let was = std::env::var_os("ALL_PROXY");
+        std::env::set_var("ALL_PROXY", "http://127.0.0.1:9");
+        let a = agent();
+        match was {
+            Some(v) => std::env::set_var("ALL_PROXY", v),
+            None => std::env::remove_var("ALL_PROXY"),
+        }
+        assert!(a.config().proxy().is_none());
+    }
+
+    #[tokio::test]
+    async fn put_refuses_an_interval_out_of_range() {
+        for bad in [4u32, 1441] {
+            let patch: SettingsPatch =
+                serde_json::from_value(json!({ "interval_minutes": bad })).unwrap();
+            let r = put_settings(Json(patch)).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+}

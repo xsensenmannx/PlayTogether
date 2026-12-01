@@ -1,0 +1,3558 @@
+//! Sharing a PS5 save with another account, and moving one to another account on the same
+//! console (#612).
+//!
+//! A PS5 save image is encrypted with a key the console unseals itself, no account involved,
+//! and an image made on one PS5 opens on another (measured on FW 13.60, #809). The account it
+//! belongs to is data: its param.sfo (ACCOUNT_ID and the user id) and the console's save
+//! database. So a save copied into another user's folder as it is does not load as theirs: the
+//! game is told it is corrupted. Two ways make it theirs. What is inside it carries over, the
+//! game's own files: a save is shared as those files, opened decrypted on the console with its
+//! sce_sys left out (that is the owner's account information), and used by opening the other
+//! account's own save of the same game, putting those files in it and closing it, which the
+//! console encrypts again as theirs. And for a user who has no such save to put them in, the
+//! whole image is made theirs: the helper writes their account and user id into its param.sfo
+//! and adds its row to their save database (`restore_owned`, the helper's `save.owner`).
+//!
+//! A game's save is often several images in its folder (`sdimg_STARBOARD`, `sdimg_sce_sdmemory`,
+//! …), and the console keeps its own backup copy of each (`sdimg_sce_bu_<name>`). They go
+//! together: every image of the game (never the console's backup copies) is in the one file, as a
+//! folder of its own, and each goes into the target's image of the same name. Not every game
+//! makes the same images for every account: The Witcher 3 names each save of its own
+//! (`Manual.53db9.7ea54c00.4f3261a`), so another user never has one of the same name. A copy to
+//! a target missing any of them (or with no save of the game) sends the save as Restore to
+//! another user sends a backup: the source's encrypted images, backed up, go into the target's
+//! folder whole and are made theirs (`copy_whole`). A save file holds decrypted files only,
+//! which go into an image the target has: one missing is refused before anything changes, as
+//! is everything when the helper can't change a save's owner. Putting in only some parts could
+//! leave a save the game can't read.
+//!
+//! - **Share** (`POST /api/save-backup/share`): the file.
+//! - **Use a shared save** (`POST /api/save-backup/use-shared`): a file into a user's save.
+//! - **Copy** (`POST /api/save-backup/copy`): share and use in one go, between two users of the
+//!   same console, with no file through the computer's Downloads.
+//! - **Restore to another user** (`POST /api/save-backup/restore-to-user`): a backup holds the
+//!   encrypted images, which only a console can open. The target's save is backed up, the
+//!   backup put into the target's folder as it is, shared from there, the target's own save put
+//!   back, and the shared files used in it. A target with no save of the game, or without one
+//!   of its images, gets the backup's images whole, each made theirs.
+//!
+//! The target's whole save folder is backed up first and put back, every image of it, if any
+//! step fails; the game must not be running. Files shared before 10.6.0 (one image, the files at
+//! the top of the folder) still load.
+//!
+//! The console work goes through [`Console`], so the order of the steps and every refusal can be
+//! tested without a PS5; [`Live`] does it over the engine's own routes.
+
+use std::path::{Path, PathBuf};
+
+use axum::extract::Query;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use ps5upload_core::save_archive::{
+    cleanup_temp_dir, make_temp_dir, restore_prepare, unzip_strict, zip_folder,
+};
+use ps5upload_core::saves::SaveEntry;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::save_backup::{
+    self as local, is_console_backup_image, plain, BEFORE_SHARE_TAG, SHARE_MANIFEST, SYS_DIR,
+};
+
+/// The tag of the backup taken of a save before a backup of another user's replaced it.
+pub const BEFORE_COPY_TAG: &str = "beforecopy";
+/// The `parts` answer of Load a save file when the file was a backup, put back whole.
+pub const RESTORED_WHOLE: &str = "restored-backup";
+/// The manifest `kind` of a shared save holding every image of the game, one folder each. A
+/// version before 10.6.0 refuses it ("only PS5 saves can be shared") instead of misreading it.
+pub const SHARE_KIND: &str = "ps5-saves";
+/// The manifest `kind` of a shared save from before 10.6.0: one image's files.
+const OLD_SHARE_KIND: &str = "ps5";
+
+/// Why a step was refused; `missing` names the target's images that aren't there yet.
+#[derive(Debug, PartialEq)]
+pub struct Failed {
+    pub msg: String,
+    pub missing: Vec<String>,
+}
+
+impl From<String> for Failed {
+    fn from(msg: String) -> Self {
+        Failed {
+            msg,
+            missing: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(msg: &str) -> Self {
+        msg.to_string().into()
+    }
+}
+
+/// An image's name for people: `sdimg_STARBOARD` is "STARBOARD", and `sce_sdmemory` (the image
+/// the console's save API makes for a game's one main save) "main save".
+pub fn part_label(name: &str) -> String {
+    let bare = name.strip_prefix("sdimg_").unwrap_or(name);
+    if bare == "sce_sdmemory" {
+        "main save".into()
+    } else {
+        bare.to_string()
+    }
+}
+
+/// What the steps need from a console.
+pub trait Console {
+    /// The console's address, for holding it while a save operation runs (`local::save_op`).
+    /// None: a console that is not a real one.
+    fn host(&self) -> Option<&str> {
+        None
+    }
+    /// Every save on the console.
+    fn saves(&self) -> Result<Vec<SaveEntry>, String>;
+    /// Whether `title_id` runs now.
+    fn running(&self, title_id: &str) -> Result<bool, String>;
+    /// A save is open in Save Data (one at a time).
+    fn save_open(&self) -> bool;
+    /// The save image names in a PS5 save folder, without the console's backup copies.
+    fn images(&self, folder: &str) -> Result<Vec<String>, String>;
+    /// The size of the save image `image` (a file in a save folder): the most its files can
+    /// ever hold, as the image never grows. None when it is not listed.
+    fn image_size(&self, image: &str) -> Result<Option<u64>, String>;
+    /// What the open save at `mount` holds in its sce_sys (kept when its files are replaced).
+    fn sys_bytes(&self, mount: &str) -> Result<u64, String>;
+    /// Err when the save there now can't be kept before it is replaced.
+    fn can_back_up(&self) -> Result<(), String>;
+    /// Backs up the save folder `entry`, every image of it (tagged `tag`); the backup zip.
+    fn back_up(&self, entry: &SaveEntry, tag: &str) -> Result<PathBuf, String>;
+    /// Whether a save is open now; Err when the console could not be asked.
+    fn open_now(&self) -> Result<bool, String>;
+    /// Opens the save image `image` decrypted (one at a time); its mount point.
+    fn open_image(&self, image: &str) -> Result<String, String>;
+    /// Copies the files of the open save at `mount` into the new local folder `dest`.
+    fn copy_out(&self, mount: &str, dest: &Path) -> Result<(), String>;
+    /// Empties the open save at `mount` but for sce_sys and fills it from `src`.
+    fn fill(&self, mount: &str, src: &Path) -> Result<(), String>;
+    /// One try at closing the open save (written back when it changed).
+    fn close_once(&self) -> Result<Closed, String>;
+    /// The wait between two tries at closing.
+    fn pause(&self) {}
+    /// Puts the folder `src` into the save folder `folder` as it is, without a backup first.
+    fn put_raw(&self, title_id: &str, src: &Path, folder: &str, user_id: u32)
+        -> Result<(), String>;
+    /// Puts the backup zip `zip` back into `folder`, without a backup first.
+    fn put_back(
+        &self,
+        title_id: &str,
+        zip: &Path,
+        folder: &str,
+        user_id: u32,
+    ) -> Result<(), String>;
+    /// Whether this console can change a save's owner at all (`make_owner`).
+    fn can_make_owner(&self) -> bool {
+        false
+    }
+    /// Whether the console keeps a save database for `user`: it does once they have any PS5
+    /// save, and a save can only be made theirs with one.
+    fn user_has_saves(&self, _user: u32) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Adds the files of `src` to the save folder `folder` (made if missing), over any of the
+    /// same name and leaving the rest; the console's own backup copy of each image put is removed.
+    fn add_raw(&self, _src: &Path, _folder: &str) -> Result<(), String> {
+        Err(OWNER_UNSUPPORTED.into())
+    }
+    /// Makes the PS5 save image `image` belong to the user whose folder it is in: the account
+    /// and user in the save, and its row in that user's save database (the helper's save.owner).
+    fn make_owner(&self, _image: &str) -> Result<(), String> {
+        Err(OWNER_UNSUPPORTED.into())
+    }
+    /// Takes away what `add_raw` and `make_owner` added: the console's record of each of
+    /// `images`, and the files (the whole `folder` when `whole`).
+    fn take_away(&self, _folder: &str, _images: &[String], _whole: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// What a console that can't change a save's owner answers (an older helper).
+pub const OWNER_UNSUPPORTED: &str = "this helper can't change a save's owner";
+
+/// What a close of the open save said.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Closed {
+    /// A save was open (false: nothing was, it was closed already).
+    pub was_open: bool,
+}
+
+/// How many times a close is tried before giving up (with [`Console::pause`] between).
+const CLOSE_TRIES: usize = 5;
+
+/// Closes the open save, trying again when a close fails: the helper can refuse one (still in
+/// use, or the write-back failed and it keeps the edited copy for the next close) or the
+/// connection can drop in the middle. Left open, the next open or close of any save would write
+/// that copy over whatever is put in the folder meanwhile. `changed`: files were put in the save.
+/// A close that worked only on a later try, finding nothing open, can't say the files were
+/// written (the helper gives up on a second failed write-back and closes): an Err then. Nor can
+/// a first close finding nothing open: something else closed the save while the files went in
+/// (a helper restarted), so they went into an empty folder, or only some were written back.
+fn close_save(c: &dyn Console, changed: bool) -> Result<(), String> {
+    let mut first: Option<String> = None;
+    let mut last = String::new();
+    for i in 0..CLOSE_TRIES {
+        if i > 0 {
+            c.pause();
+        }
+        match c.close_once() {
+            Ok(closed) => {
+                return match first {
+                    Some(e) if changed && !closed.was_open => Err(format!(
+                        "closing the save failed ({e}), so its new files may not have been kept"
+                    )),
+                    None if changed && !closed.was_open => Err(
+                        "the save was closed by something else while its files were put in, so they may not have been kept"
+                            .into(),
+                    ),
+                    _ => Ok(()),
+                };
+            }
+            Err(e) => {
+                crate::log_warn!("save copy: closing the save failed (try {}): {e}", i + 1);
+                first.get_or_insert_with(|| e.clone());
+                last = e;
+            }
+        }
+    }
+    Err(format!("the save could not be closed ({last})"))
+}
+
+/// How `read_image` says the save image would not open (its first words).
+const IMAGE_OPEN_FAILED: &str = "the save image would not open";
+
+/// Copies the files of the save image `image`, opened decrypted, into the new local folder
+/// `dest`; closed again after.
+fn read_image(c: &dyn Console, image: &str, dest: &Path) -> Result<(), String> {
+    let mount = c
+        .open_image(image)
+        .map_err(|e| format!("{IMAGE_OPEN_FAILED} ({e})"))?;
+    let copied = c.copy_out(&mount, dest);
+    // Read only: closing it changes nothing on the console.
+    let closed = close_save(c, false);
+    copied?;
+    closed
+}
+
+/// The bytes of every file under the local folder `dir`.
+fn local_bytes(dir: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let t = e
+            .file_type()
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        total += if t.is_dir() {
+            local_bytes(&e.path())?
+        } else {
+            e.metadata().map(|m| m.len()).unwrap_or(0)
+        };
+    }
+    Ok(total)
+}
+
+/// The refusal of a save too big for the image it goes into. A PS5 save image has a fixed size
+/// (set when the game made it); a bigger one would fail part way through the upload.
+fn too_small(title_id: &str, who: &str, need: u64, have: u64) -> String {
+    use ps5upload_core::health::human_bytes;
+    format!(
+        "{title_id}'s save on {who} is too small for this save (needs {}, has {}). Start the game as {who}, make a bigger save if the game allows it, or use a save from the same game version.",
+        human_bytes(need),
+        human_bytes(have)
+    )
+}
+
+/// Err (`too_small`) when `need` bytes can't fit the image `image` at all: its whole size, the
+/// most it can ever hold. Asked before anything changes, without opening it.
+fn fits_image(
+    c: &dyn Console,
+    title_id: &str,
+    who: &str,
+    image: &str,
+    need: u64,
+) -> Result<(), String> {
+    match c.image_size(image)? {
+        Some(size) if need > size => Err(too_small(title_id, who, need, size)),
+        _ => Ok(()),
+    }
+}
+
+/// Replaces the files in the save image `image`: opened, emptied but for sce_sys, filled from
+/// `src` and closed (which the console encrypts as the folder owner's). Refused, closed again
+/// with nothing deleted, when `src` is bigger than the image can hold besides its sce_sys.
+fn replace_files(
+    c: &dyn Console,
+    title_id: &str,
+    who: &str,
+    image: &str,
+    src: &Path,
+) -> Result<(), String> {
+    let need = local_bytes(src)?;
+    let mount = c.open_image(image)?;
+    let room = (|| {
+        let Some(size) = c.image_size(image)? else {
+            return Ok(());
+        };
+        let have = size.saturating_sub(c.sys_bytes(&mount)?);
+        if need > have {
+            return Err(too_small(title_id, who, need, have));
+        }
+        Ok(())
+    })();
+    if let Err(e) = room {
+        // Nothing was changed: closing it changes nothing either.
+        return match close_save(c, false) {
+            Ok(()) => Err(e),
+            Err(why) => Err(format!("{e} ({why})")),
+        };
+    }
+    let filled = c.fill(&mount, src);
+    let closed = close_save(c, true);
+    filled?;
+    closed
+}
+
+/// Puts the backup `zip` back into `folder` after a failed step; Err is the sentence telling the
+/// person what to do instead. Never while a save is still open (or the console can't say): the
+/// helper would write its copy over the save put back at the next open or close of any save.
+fn undo(
+    c: &dyn Console,
+    title_id: &str,
+    zip: &Path,
+    folder: &str,
+    user_id: u32,
+) -> Result<(), String> {
+    let file = zip
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut open = c.open_now();
+    for _ in 1..CLOSE_TRIES {
+        if open.is_ok() {
+            break;
+        }
+        c.pause();
+        open = c.open_now();
+    }
+    if open != Ok(false) {
+        crate::log_warn!(
+            "save copy: not putting {file} back into {folder}: a save may still be open ({open:?})"
+        );
+        return Err(format!(
+            "A save is still open on the PS5, so the save there before was not put back: once the PS5 can be reached, restore {file} from Save Data › Restore."
+        ));
+    }
+    c.put_back(title_id, zip, folder, user_id).map_err(|e| {
+        format!(
+            "Putting the save back failed too ({e}); restore {file} from the game's save backups."
+        )
+    })
+}
+
+fn running_error(title_id: &str) -> String {
+    format!("{title_id} is running on the PS5. Close the game, then try again.")
+}
+
+const OPEN_ERROR: &str = "A save is open in Save Data. Close it first.";
+
+/// The title of a PS5 save folder, `/user/home/<8 hex>/savedata_prospero/<TITLE>`.
+fn title_of_folder(folder: &str) -> Result<String, String> {
+    local::ps5_save_image(&format!("{}/x", folder.trim_end_matches('/')))
+        .map(|(t, _)| t)
+        .ok_or_else(|| format!("{folder} is not a PS5 save folder"))
+}
+
+/// The user a PS5 save folder belongs to (`/user/home/<8 hex>/...`): the one the save is put
+/// back as. `asked`: the user the request named, refused when it is someone else.
+fn user_of_folder(folder: &str, asked: Option<u32>) -> Result<u32, String> {
+    title_of_folder(folder)?;
+    let hex = folder
+        .trim_start_matches("/user/home/")
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let user =
+        u32::from_str_radix(hex, 16).map_err(|_| format!("{folder} is not a PS5 save folder"))?;
+    match asked {
+        Some(a) if a != user => Err(format!("{folder} is not user {a:08x}'s save folder")),
+        _ => Ok(user),
+    }
+}
+
+/// Holds the consoles of an operation until dropped (`local::save_op`).
+fn hold(consoles: &[&dyn Console]) -> local::SaveOp {
+    let hosts: Vec<&str> = consoles.iter().filter_map(|c| c.host()).collect();
+    local::save_op(&hosts)
+}
+
+fn checks(c: &dyn Console, title_id: &str) -> Result<(), String> {
+    if c.running(title_id)? {
+        return Err(running_error(title_id));
+    }
+    if c.save_open() {
+        return Err(OPEN_ERROR.into());
+    }
+    Ok(())
+}
+
+/// Every image of the save folder `folder`, as one shared-save zip: `<TITLE>/<image>/<files>`
+/// for each, sce_sys left out, and a manifest naming them. The file's name with it.
+pub fn share(c: &dyn Console, folder: &str) -> Result<(String, Vec<u8>), String> {
+    let shared = share_file(c, folder)?;
+    let bytes = std::fs::read(&shared.zip).map_err(|e| format!("zip: {e}"))?;
+    Ok((shared.name.clone(), bytes))
+}
+
+/// A shared save's zip on this computer's disk, gone with this value.
+pub struct SharedZip {
+    pub name: String,
+    pub zip: PathBuf,
+    tmp: String,
+}
+
+impl Drop for SharedZip {
+    fn drop(&mut self) {
+        let _ = cleanup_temp_dir(&self.tmp);
+    }
+}
+
+/// [`share`], leaving the zip in a file: a save can be larger than is sensible to hold in memory.
+pub fn share_file(c: &dyn Console, folder: &str) -> Result<SharedZip, String> {
+    let _op = hold(&[c]);
+    let folder = folder.trim_end_matches('/');
+    let title_id = title_of_folder(folder)?;
+    checks(c, &title_id)?;
+    let images = c.images(folder)?;
+    if images.is_empty() {
+        return Err(format!("{folder} has no save image"));
+    }
+    let tmp = make_temp_dir(&title_id)?;
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    let result: Result<(String, PathBuf), String> = (|| {
+        let dir = tmp.join(&title_id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("copy: {e}"))?;
+        for name in &images {
+            let dest = dir.join(name);
+            read_image(c, &format!("{folder}/{name}"), &dest)?;
+            let _ = std::fs::remove_dir_all(dest.join(SYS_DIR));
+        }
+        let manifest = json!({
+            "kind": SHARE_KIND,
+            "title_id": title_id,
+            "images": images,
+            "shared_at_ms": local::now_ms(),
+            "app": env!("CARGO_PKG_VERSION"),
+        });
+        std::fs::write(dir.join(SHARE_MANIFEST), manifest.to_string())
+            .map_err(|e| format!("manifest: {e}"))?;
+        let zip = tmp.join("share.zip");
+        zip_folder(&tmp, &title_id, &zip).map_err(|e| format!("zip: {e:#}"))?;
+        let file = format!(
+            "{title_id} save shared {}.zip",
+            local::stamp(local::now_ms())
+        );
+        Ok((file, zip))
+    })();
+    match result {
+        Ok((name, zip)) => Ok(SharedZip {
+            name,
+            zip,
+            tmp: tmp_s,
+        }),
+        Err(e) => {
+            let _ = cleanup_temp_dir(&tmp_s);
+            Err(e)
+        }
+    }
+}
+
+/// One image's files in a shared save. `name` is None for a file from before 10.6.0 that did not
+/// say which image it was.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub name: Option<String>,
+    pub src: PathBuf,
+    /// From a file of one image (before 10.6.0).
+    pub old: bool,
+}
+
+/// An image name a shared save may carry: one folder, not a backup copy. No `:` either: on
+/// Windows `D:name` joined to the unpack folder is a folder on drive D, not one under it (and
+/// `name:x` is a stream of another file), and the name comes from a file someone else made.
+fn image_name_ok(n: &str) -> bool {
+    !n.is_empty()
+        && !n.starts_with('.')
+        && !n.contains(['/', '\\', ':'])
+        && !n.ends_with(".bin")
+        && !is_console_backup_image(n)
+}
+
+/// What a shared save unpacked under `unpacked` holds, checked before anything on the console
+/// changes. Err says why it can't be used.
+pub fn shared_parts(unpacked: &Path, title_id: &str) -> Result<Vec<Part>, String> {
+    let dir = unpacked.join(title_id);
+    let manifest: Value = std::fs::read(dir.join(SHARE_MANIFEST))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or(NO_MANIFEST)?;
+    if manifest.get("title_id").and_then(Value::as_str) != Some(title_id) {
+        return Err(format!("this shared save is not for {title_id}"));
+    }
+    match manifest.get("kind").and_then(Value::as_str) {
+        Some(OLD_SHARE_KIND) => {
+            let name = manifest
+                .get("image")
+                .and_then(Value::as_str)
+                .filter(|n| image_name_ok(n))
+                .map(String::from);
+            let src = local::shared_save_contents(unpacked, title_id)?;
+            Ok(vec![Part {
+                name,
+                src,
+                old: true,
+            }])
+        }
+        Some(SHARE_KIND) => {
+            let names: Vec<String> = manifest
+                .get("images")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if names.is_empty() {
+                return Err("the shared save has no files".into());
+            }
+            let mut parts = Vec::new();
+            for name in names {
+                if !image_name_ok(&name) {
+                    return Err(format!("the shared save names an odd part: {name}"));
+                }
+                let src = dir.join(&name);
+                let _ = std::fs::remove_dir_all(src.join(SYS_DIR));
+                let any = std::fs::read_dir(&src)
+                    .map(|mut d| d.next().is_some())
+                    .unwrap_or(false);
+                if !any {
+                    return Err(format!(
+                        "the shared save's {} has no files",
+                        part_label(&name)
+                    ));
+                }
+                parts.push(Part {
+                    name: Some(name),
+                    src,
+                    old: false,
+                });
+            }
+            Ok(parts)
+        }
+        _ => Err("only PS5 saves can be shared".into()),
+    }
+}
+
+/// A zip with no share manifest in it.
+const NO_MANIFEST: &str =
+    "this is not a shared save (no manifest): share it from Save Data on the other console";
+
+/// Unpacks a shared save's zip under `unpacked`; the folder holding its `<title_id>/`. A zip
+/// with one more folder around that (a shared save unpacked and zipped again: Windows' "Send to
+/// › Compressed folder" keeps the folder it was in) is taken too.
+fn unpack_shared(zip: &Path, unpacked: &Path, title_id: &str) -> Result<PathBuf, String> {
+    let strict = match unzip_strict(zip, unpacked, title_id) {
+        Ok(_) => return Ok(unpacked.to_path_buf()),
+        Err(e) => format!("this file is not a shared save of {title_id}: {e:#}"),
+    };
+    let Some(outer) = wrapper_of(zip, title_id) else {
+        return Err(strict);
+    };
+    let again = unpacked.join("w");
+    std::fs::create_dir_all(&again).map_err(|e| format!("unpack: {e}"))?;
+    unzip_strict(zip, &again, &outer).map_err(|_| strict.clone())?;
+    let base = again.join(&outer);
+    if base.join(title_id).is_dir() {
+        crate::log_info!("save backup: shared save of {title_id} found inside {outer}/");
+        Ok(base)
+    } else {
+        Err(strict)
+    }
+}
+
+/// The one folder a zip has around `<title_id>/`, when every entry is under `<it>/<title_id>/`.
+fn wrapper_of(zip: &Path, title_id: &str) -> Option<String> {
+    let archive = zip::ZipArchive::new(std::fs::File::open(zip).ok()?).ok()?;
+    let mut outer: Option<String> = None;
+    for name in archive.file_names().flatten() {
+        if name.starts_with("__MACOSX/") || name.ends_with(".DS_Store") {
+            continue;
+        }
+        let mut seg = name.split('/');
+        let first = seg.next().filter(|f| !f.is_empty())?;
+        match seg.next() {
+            Some(t) if t == title_id => {}
+            Some("") | None if name.ends_with('/') => {}
+            _ => return None,
+        }
+        match &outer {
+            Some(o) if o != first => return None,
+            Some(_) => {}
+            None => outer = Some(first.to_string()),
+        }
+    }
+    outer.filter(|o| o != "..")
+}
+
+/// The parts of a zip with no share manifest in `dir` (`<title_id>/`): a save backup is refused
+/// as one (#633: the zip beside a shared save, easy to pick instead; it holds the console's
+/// sealed images, which only the PS5 that made it can use), and a folder per part named as the
+/// target's `images` (a shared save whose manifest was lost, zipped again by hand) is taken.
+fn unlabelled_parts(zip: &Path, dir: &Path, images: &[String]) -> Result<Vec<Part>, String> {
+    let noted = local::noted_backup(zip);
+    let entries: Vec<(String, bool)> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    (name, e.file_type().is_ok_and(|t| t.is_dir()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sealed = entries.iter().any(|(n, is_dir)| {
+        !is_dir
+            && (images.contains(n)
+                || n.starts_with("sdimg_")
+                || n.ends_with(".bin")
+                || is_console_backup_image(n))
+    });
+    if noted || sealed {
+        crate::log_info!(
+            "save backup: a backup was picked as a save file ({})",
+            dir.display()
+        );
+        return Err(
+            "this file is a save backup, not a save file: a backup only works on the PS5 \
+                    that made it (Restore… there). To move a save to another PS5, use Copy to › \
+                    Save as a file on the PS5 that has it, and load that file here"
+                .into(),
+        );
+    }
+    let folders: Vec<&String> = entries
+        .iter()
+        .filter(|(n, is_dir)| *is_dir && n != SYS_DIR)
+        .map(|(n, _)| n)
+        .collect();
+    let usable = !folders.is_empty()
+        && folders.iter().all(|n| image_name_ok(n))
+        && folders.iter().any(|n| images.contains(n));
+    if !usable {
+        let seen: Vec<&String> = entries.iter().map(|(n, _)| n).take(12).collect();
+        crate::log_info!(
+            "save backup: no share manifest in {}: {seen:?}",
+            dir.display()
+        );
+        return Err(NO_MANIFEST.into());
+    }
+    let mut parts = Vec::new();
+    for name in folders {
+        let src = dir.join(name);
+        let _ = std::fs::remove_dir_all(src.join(SYS_DIR));
+        let any = std::fs::read_dir(&src).is_ok_and(|mut d| d.next().is_some());
+        if !any {
+            return Err(format!(
+                "the shared save's {} has no files",
+                part_label(name)
+            ));
+        }
+        parts.push(Part {
+            name: Some(name.clone()),
+            src,
+            old: false,
+        });
+    }
+    crate::log_info!(
+        "save backup: a save file without a manifest, {} parts by folder name",
+        parts.len()
+    );
+    Ok(parts)
+}
+
+/// Which of the target's `images` each part goes into: the one of the same name. A file from
+/// before 10.6.0 (one image) also goes into `compat` (the image the caller picked) or the
+/// target's only image. Err lists the parts the target doesn't have.
+pub fn match_parts(
+    parts: &[Part],
+    images: &[String],
+    compat: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>, Vec<String>> {
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+    for p in parts {
+        let same = p
+            .name
+            .as_deref()
+            .and_then(|n| images.iter().find(|i| i.as_str() == n));
+        let fallback = || {
+            if !p.old {
+                return None;
+            }
+            compat
+                .and_then(|c| images.iter().find(|i| i.as_str() == c))
+                .or(if images.len() == 1 {
+                    images.first()
+                } else {
+                    None
+                })
+        };
+        match same.or_else(fallback) {
+            Some(i) => out.push((i.clone(), p.src.clone())),
+            None => missing.push(p.name.clone().unwrap_or_else(|| "save".into())),
+        }
+    }
+    if missing.is_empty() {
+        Ok(out)
+    } else {
+        Err(missing)
+    }
+}
+
+/// Why the parts a user lacks could not be added for them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Slots {
+    /// A shared save file: decrypted files, which only go into an image the user has.
+    File,
+    /// A copy or a backup: the images could be added whole and made theirs, but the helper on
+    /// the PS5 is too old to change a save's owner.
+    Helper,
+}
+
+/// The error for parts a user's save doesn't have yet.
+fn missing_error(title_id: &str, who: &str, missing: Vec<String>, why: Slots) -> Failed {
+    let labels: Vec<String> = missing.iter().map(|m| part_label(m)).collect();
+    // A game makes each save slot the first time it saves there (RDR2 has several, #729). Some
+    // give every save a name of its own (The Witcher 3: `Manual.53db9.7ea54c00.4f3261a`), so
+    // another user never gets a slot of the same name: saving again as them can't help there.
+    let (what, how) = match labels.as_slice() {
+        [one] if one == "main save" => ("main save".to_string(), "once"),
+        [one] => (format!("save slot {one}"), "in that slot"),
+        many => (
+            format!("save slots {}", many.join(", ")),
+            "in each of those slots",
+        ),
+    };
+    let mut cap = who.chars();
+    let who_cap: String = cap
+        .next()
+        .map(|c| c.to_uppercase().chain(cap).collect())
+        .unwrap_or_default();
+    let msg = match why {
+        Slots::File => format!(
+            "{who_cap} doesn't have {title_id}'s {what} yet, and a save file can only go into save slots {who} already has. Start the game as {who} and save {how}, then try again. If the game gives every save a name of its own, use Copy to another user or Copy to another console on the PS5 the save is on instead."
+        ),
+        Slots::Helper => format!(
+            "{who_cap} doesn't have {title_id}'s {what} yet, and the helper running on the PS5 is too old to add a save slot for {who}. Send the helper from this version of the app (Connection), then try again."
+        ),
+    };
+    Failed { msg, missing }
+}
+
+/// Put a shared save (`zip_bytes`) into the save folder `folder` of `user_id`: each image into
+/// theirs of the same name, which the console then keeps as theirs. Their folder is backed up
+/// first (tagged `beforeshare`), unless `backup` is one already taken, and put back, every image
+/// of it, if a step fails. `compat`: the image a file from before 10.6.0 goes into. The images
+/// replaced.
+#[cfg(test)]
+pub fn import(
+    c: &dyn Console,
+    folder: &str,
+    user_id: u32,
+    zip_bytes: &[u8],
+    backup: Option<&Path>,
+    compat: Option<&str>,
+) -> Result<Vec<String>, Failed> {
+    import_as(
+        c,
+        folder,
+        user_id,
+        "this user",
+        ZipIn::Bytes(zip_bytes),
+        backup,
+        compat,
+    )
+}
+
+/// A shared save's zip: in memory (one made here a moment ago) or a file on disk (one that came
+/// over the network, which can be large). The file is only read, where it is: it can be the
+/// user's own copy (Share's received save), which a move into the scratch folder deleted along
+/// with the scratch folder, used or refused.
+enum ZipIn<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+impl ZipIn<'_> {
+    /// The zip on disk: `scratch`, written, for bytes; the file itself for a file.
+    fn on_disk(&self, scratch: &Path) -> std::io::Result<PathBuf> {
+        match self {
+            ZipIn::Bytes(b) => std::fs::write(scratch, b).map(|()| scratch.to_path_buf()),
+            ZipIn::File(p) => Ok(p.to_path_buf()),
+        }
+    }
+}
+
+/// `import`, `who` naming the user the folder belongs to in a refusal.
+fn import_as(
+    c: &dyn Console,
+    folder: &str,
+    user_id: u32,
+    who: &str,
+    zip_in: ZipIn<'_>,
+    backup: Option<&Path>,
+    compat: Option<&str>,
+) -> Result<Vec<String>, Failed> {
+    let _op = hold(&[c]);
+    let folder = folder.trim_end_matches('/');
+    let title_id = title_of_folder(folder)?;
+    if backup.is_none() {
+        c.can_back_up()?;
+    }
+    let tmp = make_temp_dir(&title_id)?;
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    let result = (|| {
+        let zip = zip_in
+            .on_disk(&tmp.join("shared.zip"))
+            .map_err(|e| format!("save the file: {e}"))?;
+        let unpacked = tmp.join("x");
+        std::fs::create_dir_all(&unpacked).map_err(|e| format!("unpack: {e}"))?;
+        let base = unpack_shared(&zip, &unpacked, &title_id)?;
+        let images = c.images(folder)?;
+        let parts = match shared_parts(&base, &title_id) {
+            Ok(p) => p,
+            Err(e) if e == NO_MANIFEST => unlabelled_parts(&zip, &base.join(&title_id), &images)?,
+            Err(e) => return Err(e.into()),
+        };
+        let pairs = match_parts(&parts, &images, compat)
+            .map_err(|m| missing_error(&title_id, who, m, Slots::File))?;
+        checks(c, &title_id)?;
+        // A part too big for its image is refused before anything changes.
+        for (image, src) in &pairs {
+            fits_image(
+                c,
+                &title_id,
+                who,
+                &format!("{folder}/{image}"),
+                local_bytes(src)?,
+            )?;
+        }
+        // Theirs first, so this can be undone.
+        let backup = match backup {
+            Some(b) => b.to_path_buf(),
+            None => {
+                let theirs = SaveEntry {
+                    title_id: title_id.clone(),
+                    user_id: user_id as i32,
+                    path: folder.to_string(),
+                    size: 0,
+                    mtime: 0,
+                    kind: "ps5".into(),
+                };
+                c.back_up(&theirs, BEFORE_SHARE_TAG)
+                    .map_err(|e| format!("could not back up the save there first: {e}"))?
+            }
+        };
+        let replaced = pairs.iter().try_for_each(|(image, src)| {
+            replace_files(c, &title_id, who, &format!("{folder}/{image}"), src)
+                .map_err(|e| format!("{}: {e}", part_label(image)))
+        });
+        match replaced {
+            Ok(()) => {
+                crate::log_info!(
+                    "save backup: shared save of {title_id} put into {folder} ({} parts)",
+                    pairs.len()
+                );
+                Ok(pairs.into_iter().map(|(i, _)| i).collect())
+            }
+            Err(why) => Err(match undo(c, &title_id, &backup, folder, user_id) {
+                Ok(()) => format!("{why}. The save there before was put back."),
+                Err(then) => format!("{why}. {then}"),
+            }
+            .into()),
+        }
+    })();
+    let _ = cleanup_temp_dir(&tmp_s);
+    result
+}
+
+/// The PS5 save of `title_id` owned by `user`, from the console's list. Err says why there is
+/// none (`who` names the user in it).
+fn ps5_save_of<'a>(
+    saves: &'a [SaveEntry],
+    title_id: &str,
+    user: u32,
+    who: &str,
+) -> Result<&'a SaveEntry, String> {
+    let all: Vec<&SaveEntry> = saves
+        .iter()
+        .filter(|s| s.title_id.eq_ignore_ascii_case(title_id) && s.user_id as u32 == user)
+        .collect();
+    if let Some(s) = all.iter().find(|s| s.kind == "ps5") {
+        return Ok(*s);
+    }
+    if !all.is_empty() {
+        return Err(format!(
+            "{who}'s save of {title_id} is not a PS5 save: only PS5 saves can be copied"
+        ));
+    }
+    Err(format!("{who} has no save of {title_id}"))
+}
+
+/// The error when the user a save goes to has none of the game yet.
+fn no_target_save(title_id: &str) -> String {
+    format!(
+        "The other user has no save of {title_id} yet. Start the game once as that user and save, then try again."
+    )
+}
+
+fn target_save<'a>(
+    saves: &'a [SaveEntry],
+    title_id: &str,
+    user: u32,
+) -> Result<&'a SaveEntry, String> {
+    ps5_save_of(saves, title_id, user, "The other user").map_err(|e| {
+        if e.ends_with(&format!("has no save of {title_id}")) {
+            no_target_save(title_id)
+        } else {
+            e
+        }
+    })
+}
+
+/// `target_save`, None when the user has no save of the game at all.
+fn target_or_none<'a>(
+    saves: &'a [SaveEntry],
+    title_id: &str,
+    user: u32,
+) -> Result<Option<&'a SaveEntry>, String> {
+    match target_save(saves, title_id, user) {
+        Ok(to) => Ok(Some(to)),
+        Err(e) if e == no_target_save(title_id) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The tag of the backup of the save a copy sends whole (`copy_whole`).
+pub const COPY_SOURCE_TAG: &str = "copysource";
+
+/// Whether a copy of `from` (on `src`) into `to` (on `dst`; None: no save of the game there) has
+/// to add save slots: Some(the images the target lacks) when it does. A save's files only go
+/// into an image the target has, so those are added whole and made theirs (`copy_whole`). Err,
+/// changing nothing, when the helper there can't do that.
+fn adds_slots(
+    src: &dyn Console,
+    dst: &dyn Console,
+    title_id: &str,
+    from: &SaveEntry,
+    to: Option<&SaveEntry>,
+) -> Result<Option<Vec<String>>, Failed> {
+    let images = src.images(&from.path)?;
+    let missing = match to {
+        Some(to) => lacking(&images, &dst.images(&to.path)?),
+        None => images,
+    };
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    if !dst.can_make_owner() {
+        return Err(match to {
+            Some(_) => missing_error(title_id, "the other user", missing, Slots::Helper),
+            None => no_target_save(title_id).into(),
+        });
+    }
+    Ok(Some(missing))
+}
+
+/// Copies `from` (on `src`) into `to_user`'s saves on `dst` as whole images made theirs, for a
+/// target lacking some of its slots (a game that names every save its own way, like The Witcher
+/// 3, never makes the same slot for another user). The source is backed up (tagged
+/// `copysource`), and that backup goes in as Restore to another user puts one in: the target's
+/// slots of other names stay, theirs of the same name are replaced, and their save folder is
+/// backed up first and put back if a step fails.
+fn copy_whole(
+    src: &dyn Console,
+    dst: &dyn Console,
+    title_id: &str,
+    from: &SaveEntry,
+    to_user: u32,
+    added: Vec<String>,
+) -> Result<Done, Failed> {
+    crate::log_info!(
+        "save copy: {title_id} goes to user {to_user:08x} as whole images, adding {}",
+        added.join(", ")
+    );
+    let zip = src
+        .back_up(from, COPY_SOURCE_TAG)
+        .map_err(|e| format!("could not take a copy of the save to send: {e}"))?;
+    let file = zip
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let d = put_backup(dst, title_id, &file, &zip, to_user)?;
+    Ok(Done {
+        from: from.path.clone(),
+        ..d
+    })
+}
+
+/// Parts in `from` that `to` lacks (names), each image matched by name.
+fn lacking(from: &[String], to: &[String]) -> Vec<String> {
+    from.iter().filter(|f| !to.contains(f)).cloned().collect()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CopyBody {
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    pub title_id: String,
+    pub from_user: u32,
+    pub to_user: u32,
+}
+
+/// What a copy or restore put where: the source (a folder or a backup file), the target folder
+/// and the images replaced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Done {
+    pub from: String,
+    pub to: String,
+    pub parts: Vec<String>,
+}
+
+/// Copies `from_user`'s PS5 save of `title_id`, every image of it, into `to_user`'s: shared, then
+/// used (their folder backed up first, put back on failure).
+pub fn copy_to_user(c: &dyn Console, b: &CopyBody) -> Result<Done, Failed> {
+    let _op = hold(&[c]);
+    let title_id = b.title_id.trim().to_ascii_uppercase();
+    if !plain(&title_id) {
+        return Err("unexpected title ID".into());
+    }
+    if b.from_user == b.to_user {
+        return Err("Pick another user: the save is already theirs.".into());
+    }
+    c.can_back_up()?;
+    let saves = c.saves()?;
+    let from = ps5_save_of(&saves, &title_id, b.from_user, "This user")?;
+    let to = target_or_none(&saves, &title_id, b.to_user)?;
+    checks(c, &title_id)?;
+    if let Some(added) = adds_slots(c, c, &title_id, from, to)? {
+        return copy_whole(c, c, &title_id, from, b.to_user, added);
+    }
+    let Some(to) = to else {
+        return Err(no_target_save(&title_id).into());
+    };
+    let (_, zip) = share(c, &from.path)?;
+    let parts = import_as(
+        c,
+        &to.path,
+        b.to_user,
+        "the other user",
+        ZipIn::Bytes(&zip),
+        None,
+        None,
+    )?;
+    Ok(Done {
+        from: from.path.clone(),
+        to: to.path.clone(),
+        parts,
+    })
+}
+
+/// Puts the backup zip `zip` (a backup of `title_id` by another user) into `to_user`'s save of
+/// the game, every image of it: their save is backed up, the backup goes into their folder as it
+/// is so the console can open it, it is shared from there, their save is put back, and the shared
+/// files used in it.
+pub fn restore_to_user(
+    c: &dyn Console,
+    title_id: &str,
+    file: &str,
+    zip: &Path,
+    to_user: u32,
+) -> Result<Done, Failed> {
+    let _op = hold(&[c]);
+    let title_id = title_id.trim().to_ascii_uppercase();
+    if !plain(&title_id) || !plain(file) || !file.ends_with(".zip") {
+        return Err("unexpected backup name".into());
+    }
+    let (from_user, _) = local::parse_backup_name(&title_id, file)
+        .ok_or_else(|| format!("{file} is not a backup of {title_id}"))?;
+    if from_user == to_user {
+        return Err("This backup is already this user's: use Restore.".into());
+    }
+    put_backup(c, &title_id, file, zip, to_user)
+}
+
+/// `restore_to_user` once the backup is known to be another user's (`title_id` checked
+/// already); `file` names the backup in what is done.
+fn put_backup(
+    c: &dyn Console,
+    title_id: &str,
+    file: &str,
+    zip: &Path,
+    to_user: u32,
+) -> Result<Done, Failed> {
+    let _op = hold(&[c]);
+    let title_id = title_id.to_string();
+    // A backup made on another PS5 opens here too (a save image is not tied to the console that
+    // made it: measured on FW 13.60, #809), so where it was made is not asked.
+    let saves = c.saves()?;
+    let to = match target_save(&saves, &title_id, to_user) {
+        Ok(to) => Some(to.clone()),
+        // No save of the game there: the backup's own images become theirs (`restore_owned`).
+        Err(e) if e == no_target_save(&title_id) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if to.is_some() {
+        c.can_back_up()?;
+    }
+    checks(c, &title_id)?;
+    let tmp = make_temp_dir(&title_id)?;
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    let result = (|| {
+        // Check and unpack the backup before anything on the console changes.
+        unzip_strict(zip, &tmp, &title_id).map_err(|e| format!("unzip: {e:#}"))?;
+        let src = tmp.join(&title_id);
+        restore_prepare(&src).map_err(|e| format!("prepare: {e:#}"))?;
+        let in_backup = image_names(
+            &std::fs::read_dir(&src)
+                .map_err(|e| format!("the backup: {e}"))?
+                .filter_map(|e| e.ok())
+                .map(|e| {
+                    let dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    json!({ "name": e.file_name().to_string_lossy(), "kind": if dir { "dir" } else { "file" } })
+                })
+                .collect::<Vec<_>>(),
+        );
+        if in_backup.is_empty() {
+            return Err("the backup has no save image".into());
+        }
+        let missing = match &to {
+            Some(to) => lacking(&in_backup, &c.images(&to.path)?),
+            None => in_backup.clone(),
+        };
+        if !missing.is_empty() && !c.can_make_owner() {
+            return Err(match &to {
+                Some(_) => missing_error(&title_id, "the other user", missing, Slots::Helper),
+                None => no_target_save(&title_id).into(),
+            });
+        }
+        if !missing.is_empty() {
+            // The files of a save can only go into an image the user has. With one missing, the
+            // backup's images go in whole and are made theirs.
+            return restore_owned(
+                c,
+                &title_id,
+                &src,
+                to.as_ref(),
+                to_user,
+                &in_backup,
+                &missing,
+            )
+            .map_err(|e| match (&to, e.msg == OWNER_UNSUPPORTED) {
+                (Some(_), true) => {
+                    missing_error(&title_id, "the other user", missing, Slots::Helper)
+                }
+                (None, true) => no_target_save(&title_id).into(),
+                _ => e,
+            });
+        }
+        let Some(to) = to.clone() else {
+            return Err(no_target_save(&title_id).into());
+        };
+        let theirs = c
+            .back_up(&to, BEFORE_COPY_TAG)
+            .map_err(|e| format!("could not back up the save there first: {e}"))?;
+        // The backup in the target's folder, opened from there and taken out decrypted.
+        let shared = (|| {
+            c.put_raw(&title_id, &src, &to.path, to_user)?;
+            share(c, &to.path).map(|(_, z)| z).map_err(|e| {
+                // Where it was made is not the reason (another PS5's save opens here, #809), so
+                // the message does not guess one.
+                if e.starts_with(IMAGE_OPEN_FAILED) {
+                    format!("the PS5 would not open the backup's save: {e}")
+                } else {
+                    format!("the backup could not be read: {e}")
+                }
+            })
+        })();
+        // Their own save back, whatever happened.
+        let back = undo(c, &title_id, &theirs, &to.path, to_user);
+        match (shared, back) {
+            (Ok(zip), Ok(())) => import_as(
+                c,
+                &to.path,
+                to_user,
+                "the other user",
+                ZipIn::Bytes(&zip),
+                Some(&theirs),
+                None,
+            ),
+            (Err(why), Ok(())) => Err(format!("{why}. The save there before was put back.").into()),
+            (shared, Err(then)) => {
+                let why = shared.err().unwrap_or_else(|| "copy stopped".into());
+                Err(format!("{why}. {then}").into())
+            }
+        }
+    })();
+    let _ = cleanup_temp_dir(&tmp_s);
+    result.map(|parts| Done {
+        from: file.to_string(),
+        to: to
+            .map(|t| t.path)
+            .unwrap_or_else(|| save_folder_of(to_user, &title_id)),
+        parts,
+    })
+}
+
+/// Where user `user` keeps the PS5 saves of `title_id`.
+fn save_folder_of(user: u32, title_id: &str) -> String {
+    format!("/user/home/{user:08x}/savedata_prospero/{title_id}")
+}
+
+/// Whether the save image file `image` is a PS4 one (its first byte says so; a PS4 save's owner
+/// is more than the account and user in its param.sfo, and is not changed here).
+fn ps4_image(image: &Path) -> bool {
+    use std::io::Read;
+    let mut first = [0u8; 1];
+    std::fs::File::open(image)
+        .and_then(|mut f| f.read_exact(&mut first))
+        .is_ok()
+        && first[0] == 0x01
+}
+
+/// Puts the unpacked backup `src` into `to_user`'s save folder of the game as whole images and
+/// makes each of them that user's (#809): for a user with no save of the game, or without some
+/// of its images, whose own images the backup's files could not go into. `to`: their save folder
+/// when they have one; it is backed up first and put back if a step fails, and a folder made
+/// here is taken away again. `added`: the images of `images` they did not have. The console's own backup copies in the backup (`sdimg_sce_bu_*`,
+/// still the first owner's) do not go across: the console makes its own on the next save.
+fn restore_owned(
+    c: &dyn Console,
+    title_id: &str,
+    src: &Path,
+    to: Option<&SaveEntry>,
+    to_user: u32,
+    images: &[String],
+    added: &[String],
+) -> Result<Vec<String>, Failed> {
+    if images.iter().any(|i| ps4_image(&src.join(i))) {
+        return Err(
+            "This backup is a PS4 save: only a PS5 save can be made another user's.".into(),
+        );
+    }
+    if !c.user_has_saves(to_user)? {
+        return Err("That user has no saved data on this PS5 yet, so a save can't be added for them. Start any PS5 game once as that user and save, then try again.".into());
+    }
+    let folder = to
+        .map(|t| t.path.clone())
+        .unwrap_or_else(|| save_folder_of(to_user, title_id));
+    let theirs = match to {
+        Some(to) => Some(
+            c.back_up(to, BEFORE_COPY_TAG)
+                .map_err(|e| format!("could not back up the save there first: {e}"))?,
+        ),
+        None => None,
+    };
+    for e in std::fs::read_dir(src)
+        .map_err(|e| format!("the backup: {e}"))?
+        .flatten()
+    {
+        if is_console_backup_image(&e.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let put = c.add_raw(src, &folder).and_then(|()| {
+        images
+            .iter()
+            .try_for_each(|i| c.make_owner(&format!("{folder}/{i}")))
+    });
+    let Err(why) = put else {
+        return Ok(images.to_vec());
+    };
+    // Back to how it was: what they had before (and no record of the images added), or nothing.
+    // Their save going back and the added images going away are told apart: a failure taking
+    // the images away must not hide that the save there before is back.
+    let msg = match &theirs {
+        Some(zip) => {
+            let took = c.take_away(&folder, added, false);
+            match (undo(c, title_id, zip, &folder, to_user), took) {
+                (Ok(()), Ok(())) => format!("{why}. The save there before was put back."),
+                (Ok(()), Err(left)) => format!(
+                    "{why}. The save there before was put back, but some added files could not be removed: {left}"
+                ),
+                (Err(then), _) => format!("{why}. {then}"),
+            }
+        }
+        None => match c.take_away(&folder, images, true) {
+            Ok(()) => format!("{why}. Nothing was left in that user's saves."),
+            Err(then) => format!("{why}. {then}"),
+        },
+    };
+    Err(msg.into())
+}
+
+// ── on a real console ───────────────────────────────────────────────────
+
+/// A console, through the engine's own routes.
+pub struct Live<'a> {
+    host: &'a str,
+    /// Where the copies for putting a save back live when backups go only to a server.
+    scratch: ScratchDirs,
+    /// With no backup folder set, where the save a restore replaces is kept. A console just reset
+    /// has none set, and the person holds a backup in a folder they chose.
+    keep_in: Option<PathBuf>,
+}
+
+/// Temp folders removed when the change they were made for is over.
+#[derive(Default)]
+struct ScratchDirs(std::sync::Mutex<Vec<PathBuf>>);
+
+impl Drop for ScratchDirs {
+    fn drop(&mut self) {
+        let dirs = self.0.get_mut().map(std::mem::take).unwrap_or_default();
+        for dir in dirs {
+            let _ = cleanup_temp_dir(&dir.to_string_lossy());
+        }
+    }
+}
+
+impl<'a> Live<'a> {
+    pub fn new(host: &'a str) -> Self {
+        Self {
+            host,
+            scratch: Default::default(),
+            keep_in: None,
+        }
+    }
+
+    /// As `new`, keeping replaced saves in `dir` if no backup folder is set.
+    pub fn keeping_in(host: &'a str, dir: PathBuf) -> Self {
+        Self {
+            keep_in: Some(dir),
+            ..Self::new(host)
+        }
+    }
+}
+
+impl Console for Live<'_> {
+    fn host(&self) -> Option<&str> {
+        Some(self.host)
+    }
+    fn saves(&self) -> Result<Vec<SaveEntry>, String> {
+        local::list_saves(self.host)
+    }
+    fn running(&self, title_id: &str) -> Result<bool, String> {
+        local::title_running(self.host, title_id)
+    }
+    fn save_open(&self) -> bool {
+        local::a_save_is_open(self.host)
+    }
+    fn images(&self, folder: &str) -> Result<Vec<String>, String> {
+        Ok(image_names(&local::folder_entries(self.host, folder)?))
+    }
+    fn image_size(&self, image: &str) -> Result<Option<u64>, String> {
+        let name = image.rsplit('/').next().unwrap_or_default();
+        Ok(local::folder_entries(self.host, local::folder_of(image))?
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|e| e.get("size").and_then(Value::as_u64))
+            .filter(|n| *n > 0))
+    }
+    fn sys_bytes(&self, mount: &str) -> Result<u64, String> {
+        // sce_sys holds files only (param.sfo, icon0.png, …).
+        Ok(
+            local::folder_entries(self.host, &format!("{mount}/{SYS_DIR}"))?
+                .iter()
+                .filter(|e| e.get("kind").and_then(Value::as_str) != Some("dir"))
+                .filter_map(|e| e.get("size").and_then(Value::as_u64))
+                .sum(),
+        )
+    }
+    fn can_back_up(&self) -> Result<(), String> {
+        if self.keep_in.is_none()
+            && local::settings().dir.trim().is_empty()
+            && !crate::save_backup_server::configured()
+        {
+            return Err("Choose a folder or a server for save backups first (Save Data › Automatic backups): the save there now is kept there before its files are replaced.".into());
+        }
+        Ok(())
+    }
+    fn back_up(&self, entry: &SaveEntry, tag: &str) -> Result<PathBuf, String> {
+        let s = local::settings();
+        if !s.dir.trim().is_empty() {
+            return local::back_up_one(self.host, entry, &s.dir, s.keep, Some(tag), &|| Ok(()));
+        }
+        if let Some(dir) = &self.keep_in {
+            return local::back_up_one(
+                self.host,
+                entry,
+                &dir.to_string_lossy(),
+                local::DEFAULT_KEEP,
+                Some(tag),
+                &|| Ok(()),
+            );
+        }
+        // Backups go only to a server: kept there, with a copy here until this is over, to put
+        // the save back from.
+        let dir = make_temp_dir(&entry.title_id)?;
+        if let Ok(mut held) = self.scratch.0.lock() {
+            held.push(dir.clone());
+        }
+        let zip = local::back_up_one(
+            self.host,
+            entry,
+            &dir.to_string_lossy(),
+            1,
+            Some(tag),
+            &|| Ok(()),
+        )?;
+        crate::save_backup_server::keep_on_server(self.host, entry, &zip, tag)?;
+        Ok(zip)
+    }
+    fn open_now(&self) -> Result<bool, String> {
+        local::save_open_state(self.host)
+    }
+    fn open_image(&self, image: &str) -> Result<String, String> {
+        local::open_save(self.host, image)
+    }
+    fn copy_out(&self, mount: &str, dest: &Path) -> Result<(), String> {
+        let dl = make_temp_dir("share")?;
+        let dl_s = dl.to_string_lossy().into_owned();
+        let r = (|| {
+            // Names this computer can't hold are kept reversibly, and `fill` puts them back (#729).
+            local::download(self.host, mount, &dl, "folder")?;
+            let leaf = ps5upload_core::host_names::escape_name(
+                mount.rsplit('/').next().unwrap_or("save_mount"),
+            )?;
+            std::fs::rename(dl.join(leaf), dest).map_err(|e| format!("copy: {e}"))
+        })();
+        let _ = cleanup_temp_dir(&dl_s);
+        r
+    }
+    fn fill(&self, mount: &str, src: &Path) -> Result<(), String> {
+        let host = self.host;
+        // Every page: a listing stops at 256 entries, and what it missed would stay, mixed with
+        // the files that were meant to replace it.
+        for e in local::folder_entries(host, mount)? {
+            let Some(name) = e.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name == "." || name == ".." || name == SYS_DIR {
+                continue;
+            }
+            local::post(
+                "/api/ps5/fs/delete",
+                json!({ "addr": host, "path": format!("{mount}/{name}") }),
+            )?;
+        }
+        local::upload_kept(host, src, mount)
+    }
+    fn close_once(&self) -> Result<Closed, String> {
+        local::close_save(self.host).map(|was_open| Closed { was_open })
+    }
+    fn pause(&self) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    fn put_raw(
+        &self,
+        title_id: &str,
+        src: &Path,
+        folder: &str,
+        user_id: u32,
+    ) -> Result<(), String> {
+        let s = local::settings();
+        local::put_in_place(
+            self.host, title_id, src, folder, user_id, &s, None, false, None,
+        )
+    }
+    fn put_back(
+        &self,
+        title_id: &str,
+        zip: &Path,
+        folder: &str,
+        user_id: u32,
+    ) -> Result<(), String> {
+        local::restore_zip_with(self.host, title_id, zip, folder, user_id, false)
+    }
+    fn can_make_owner(&self) -> bool {
+        // Asked before anything is written: an older helper has no such call, and finding that
+        // out after the backup's images went in leaves another user's save in the folder. Any
+        // other answer (this image isn't there) is a helper that knows the call.
+        let probe = format!("{}/sdimg_ps5upload_probe", save_folder_of(0, "NONE00000"));
+        owner_call(self.host, "info", &probe).err().as_deref() != Some(OWNER_UNSUPPORTED)
+    }
+    fn user_has_saves(&self, user: u32) -> Result<bool, String> {
+        // The folder is missing for a user with no PS5 save yet: a failed listing is "no".
+        let dir = format!("/system_data/savedata_prospero/{user:08x}/db/user");
+        Ok(local::folder_entries(self.host, &dir).is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.get("name").and_then(Value::as_str) == Some("savedata.db"))
+        }))
+    }
+    fn add_raw(&self, src: &Path, folder: &str) -> Result<(), String> {
+        if local::folder_entries(self.host, folder).is_err() {
+            local::post(
+                "/api/ps5/fs/mkdir",
+                json!({ "addr": self.host, "path": folder }),
+            )?;
+        }
+        local::upload_kept(self.host, src, folder)?;
+        // The console's backup copy of an image that was replaced is of the save before.
+        let put: Vec<String> = std::fs::read_dir(src)
+            .map_err(|e| format!("the backup: {e}"))?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        for e in local::folder_entries(self.host, folder)? {
+            let Some(name) = e.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let of = name
+                .strip_prefix("sdimg_sce_bu_")
+                .map(|n| format!("sdimg_{n}"));
+            if of.is_some_and(|of| put.contains(&of)) {
+                let _ = local::post(
+                    "/api/ps5/fs/delete",
+                    json!({ "addr": self.host, "path": format!("{folder}/{name}") }),
+                );
+            }
+        }
+        Ok(())
+    }
+    fn make_owner(&self, image: &str) -> Result<(), String> {
+        owner_call(self.host, "set", image).map(|_| ())
+    }
+    fn take_away(&self, folder: &str, images: &[String], whole: bool) -> Result<(), String> {
+        // Every image is taken away even when one can't be: a file left behind is another
+        // user's save in this user's folder.
+        let mut failed = None;
+        for i in images {
+            let image = format!("{folder}/{i}");
+            if let Err(e) = owner_call(self.host, "forget", &image) {
+                failed.get_or_insert(format!("The PS5 still lists {i} for that user ({e})"));
+            }
+            if !whole {
+                let _ = local::post(
+                    "/api/ps5/fs/delete",
+                    json!({ "addr": self.host, "path": image }),
+                );
+            }
+        }
+        if whole {
+            local::post(
+                "/api/ps5/fs/delete",
+                json!({ "addr": self.host, "path": folder }),
+            )
+            .map_err(|e| format!("The save folder put there could not be removed ({e})"))?;
+        }
+        failed.map_or(Ok(()), Err)
+    }
+}
+
+/// One `save.owner` call through the engine's own route; an older helper's "unknown method" is
+/// [`OWNER_UNSUPPORTED`].
+fn owner_call(host: &str, op: &str, image: &str) -> Result<Value, String> {
+    local::post(
+        "/api/ps5/saves/owner",
+        json!({ "addr": host, "op": op, "image": image }),
+    )
+    .map_err(|e| {
+        let low = e.to_ascii_lowercase();
+        if low.contains("unknown method") || low.contains("unknown_method") {
+            OWNER_UNSUPPORTED.to_string()
+        } else {
+            e
+        }
+    })
+}
+
+/// The save images among a PS5 save folder's entries: its files, without the `.bin` keys,
+/// anything hidden and the console's own backup copies (`sdimg_sce_bu_*`).
+pub fn image_names(entries: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = entries
+        .iter()
+        .filter(|e| e.get("kind").and_then(Value::as_str) != Some("dir"))
+        .filter_map(|e| e.get("name").and_then(Value::as_str))
+        .filter(|n| *n != "." && *n != ".." && image_name_ok(n))
+        .map(String::from)
+        .collect();
+    out.sort();
+    out
+}
+
+// ── HTTP ────────────────────────────────────────────────────────────────
+
+fn failed_json(f: Failed) -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({ "error": f.msg, "missing": f.missing })),
+    )
+        .into_response()
+}
+
+fn done_json(d: Done) -> Response {
+    Json(json!({ "ok": true, "from": d.from, "to": d.to, "parts": d.parts })).into_response()
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, Failed> + Send + 'static,
+    ok: impl FnOnce(T) -> Response,
+) -> Response {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => failed_json(e),
+        Err(e) => local::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ShareBody {
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    /// The save folder (every image of it).
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// One image (an app before 10.6.0): its whole folder is shared.
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
+/// The folder a request names, or the folder of the image it names.
+fn folder_asked(folder: Option<&str>, image: Option<&str>) -> Result<String, String> {
+    match (
+        folder.map(str::trim).filter(|f| !f.is_empty()),
+        image.map(str::trim).filter(|i| !i.is_empty()),
+    ) {
+        (Some(f), _) => Ok(f.trim_end_matches('/').to_string()),
+        (None, Some(i)) => Ok(local::folder_of(i).to_string()),
+        _ => Err("name the save".into()),
+    }
+}
+
+/// `POST /api/save-backup/share` `{addr, folder}` (or `{addr, image}`): every image of the save
+/// as one zip (see `share`).
+pub async fn post_share(Json(b): Json<ShareBody>) -> Response {
+    blocking(
+        move || {
+            let folder = folder_asked(b.folder.as_deref(), b.image.as_deref())?;
+            let host = b.addr.trim().to_string();
+            Ok(share_file(&Live::new(&host), &folder)?)
+        },
+        |shared| {
+            let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(4);
+            let name = shared.name.replace('"', "");
+            // Read a piece at a time; the temp copy goes when this ends, sent or not.
+            tokio::task::spawn_blocking(move || send_file(shared, tx));
+            (
+                [
+                    (
+                        axum::http::header::CONTENT_TYPE,
+                        "application/zip".to_string(),
+                    ),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{name}\""),
+                    ),
+                ],
+                axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+            )
+                .into_response()
+        },
+    )
+    .await
+}
+
+fn send_file(shared: SharedZip, tx: tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>) {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(&shared.zip) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = tx.blocking_send(Err(e));
+            return;
+        }
+    };
+    loop {
+        let mut piece = vec![0u8; 1024 * 1024];
+        match file.read(&mut piece) {
+            Ok(0) => return,
+            Ok(n) => {
+                piece.truncate(n);
+                // A send error means the other side hung up.
+                if tx.blocking_send(Ok(piece.into())).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e));
+                return;
+            }
+        }
+    }
+}
+
+/// Far above any save a PS5 keeps: a request this long is not one.
+const SHARED_ZIP_MAX: u64 = 32 * 1024 * 1024 * 1024;
+
+/// A request body written to `dest`, without holding it in memory. `Err` carries the refusal.
+async fn spool_body(
+    body: axum::body::Body,
+    dest: &Path,
+    max: u64,
+) -> Result<(), (StatusCode, String)> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let trouble = |e: std::io::Error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("save the file: {e}"),
+        )
+    };
+    let mut file = tokio::fs::File::create(dest).await.map_err(trouble)?;
+    let mut stream = body.into_data_stream();
+    let mut total = 0u64;
+    while let Some(piece) = stream.next().await {
+        let piece = piece.map_err(|e| (StatusCode::BAD_REQUEST, format!("receive: {e}")))?;
+        total += piece.len() as u64;
+        if total > max {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "This file is too large to be a save.".to_string(),
+            ));
+        }
+        file.write_all(&piece).await.map_err(trouble)?;
+    }
+    file.flush().await.map_err(trouble)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct UseSharedQuery {
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// An app before 10.6.0 names the image a one-image file goes into.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Checked against the folder's own user, which is the one used.
+    #[serde(default)]
+    pub user_id: Option<u32>,
+}
+
+/// `POST /api/save-backup/use-shared?addr=&folder=&user_id=` with the shared zip as the body.
+pub async fn post_use_shared(Query(q): Query<UseSharedQuery>, body: axum::body::Body) -> Response {
+    // On disk, not in memory: a save can run to gigabytes. Its own temp folder, gone at the end.
+    let tmp = match make_temp_dir("use-shared") {
+        Ok(t) => t,
+        Err(e) => return local::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    let incoming = tmp.join("incoming.zip");
+    if let Err((status, why)) = spool_body(body, &incoming, SHARED_ZIP_MAX).await {
+        let _ = cleanup_temp_dir(&tmp_s);
+        return local::json_error(status, why);
+    }
+    let response = blocking(
+        move || use_shared_file(&q, &incoming),
+        |parts| Json(json!({ "ok": true, "parts": parts })).into_response(),
+    )
+    .await;
+    let _ = tokio::task::spawn_blocking(move || cleanup_temp_dir(&tmp_s)).await;
+    response
+}
+
+/// A shared save on this computer's disk (`incoming`) into the user's save `q` names: what
+/// `POST /api/save-backup/use-shared` does with its body, and Share's received saves
+/// (share/mod.rs). Blocking.
+pub fn use_shared_file(q: &UseSharedQuery, incoming: &Path) -> Result<Vec<String>, Failed> {
+    let folder = folder_asked(q.folder.as_deref(), q.image.as_deref())?;
+    let compat = q
+        .image
+        .as_deref()
+        .and_then(|i| i.rsplit('/').next())
+        .map(String::from);
+    let user_id = user_of_folder(&folder, q.user_id)?;
+    let host = q.addr.trim().to_string();
+    // A backup this app made, picked here (after a reset its user is gone, and Load a
+    // save file is where a person with a backup .zip goes): put back as Restore does,
+    // into this user's save even when it was another user's. The console it was made on
+    // is still checked, and the save there now is kept first.
+    if local::noted_backup(incoming) {
+        let title_id = title_of_folder(folder.trim_end_matches('/'))?;
+        let beside =
+            crate::remote::store::data_dir().map(|d| d.join("save-backups").join("before-restore"));
+        local::restore_zip_any_user(
+            &host,
+            &title_id,
+            incoming,
+            folder.trim_end_matches('/'),
+            user_id,
+            beside,
+        )?;
+        crate::log_info!("save backup: a backup loaded as a save file into {folder}");
+        return Ok(vec![RESTORED_WHOLE.to_string()]);
+    }
+    import_as(
+        &Live::new(&host),
+        &folder,
+        user_id,
+        "this user",
+        ZipIn::File(incoming),
+        None,
+        compat.as_deref(),
+    )
+}
+
+/// `POST /api/save-backup/copy` `{addr, title_id, from_user, to_user}`: one user's PS5 save into
+/// another user's save of the same game on the same console.
+pub async fn post_copy(Json(b): Json<CopyBody>) -> Response {
+    blocking(
+        move || {
+            let host = b.addr.trim().to_string();
+            let d = copy_to_user(&Live::new(&host), &b)?;
+            crate::log_info!("save backup: copied {} to {}", d.from, d.to);
+            Ok(d)
+        },
+        done_json,
+    )
+    .await
+}
+
+/// Copies `from_user`'s PS5 save of `title_id` into `to_user`'s on another console (#709): shared
+/// there, used here, so it's theirs when it arrives. Their folder is backed up first and put back
+/// if it fails, and a game running on either console stops it before anything changes.
+pub fn copy_to_console(
+    from: &dyn Console,
+    to: &dyn Console,
+    title_id: &str,
+    from_user: u32,
+    to_user: u32,
+) -> Result<Done, Failed> {
+    let _op = hold(&[from, to]);
+    let title_id = title_id.trim().to_ascii_uppercase();
+    if !plain(&title_id) {
+        return Err("unexpected title ID".into());
+    }
+    to.can_back_up()?;
+    let source = from.saves()?;
+    let there = to.saves()?;
+    let src = ps5_save_of(&source, &title_id, from_user, "This user")?;
+    let dst = target_or_none(&there, &title_id, to_user)?;
+    checks(from, &title_id)?;
+    checks(to, &title_id)?;
+    if let Some(added) = adds_slots(from, to, &title_id, src, dst)? {
+        return copy_whole(from, to, &title_id, src, to_user, added);
+    }
+    let Some(dst) = dst else {
+        return Err(no_target_save(&title_id).into());
+    };
+    let (_, zip) = share(from, &src.path)?;
+    let parts = import_as(
+        to,
+        &dst.path,
+        to_user,
+        "the other user",
+        ZipIn::Bytes(&zip),
+        None,
+        None,
+    )?;
+    Ok(Done {
+        from: src.path.clone(),
+        to: dst.path.clone(),
+        parts,
+    })
+}
+
+/// What a copy to a user with no save of the game yet (save sync's one-time "first copy") would
+/// refuse, read only. The copy itself is [`copy_to_console`]'s, which sends such a save whole and
+/// makes each image theirs (`restore_owned`, the helper's `save.owner`: their account and user
+/// in its param.sfo, its row in their save database; a game shows Continue after it, measured on
+/// FW 13.60, #809). Refused: no place to keep a copy of the save sent, a helper there that can't
+/// change a save's owner, or a user who has never saved any PS5 game there (they have no save
+/// database yet, and making one has never been tried).
+pub fn first_copy_check(to: &dyn Console, to_user: u32) -> Result<(), String> {
+    to.can_back_up()?;
+    if !to.can_make_owner() {
+        return Err(NO_OWNER_HELPER.into());
+    }
+    if !to.user_has_saves(to_user)? {
+        return Err(NO_SAVE_DATABASE.into());
+    }
+    Ok(())
+}
+
+/// [`first_copy_check`]'s words when the helper there is too old.
+pub const NO_OWNER_HELPER: &str =
+    "The PS5Upload helper on that PS5 is too old to make a save another user's. Update it there, then try again.";
+/// [`first_copy_check`]'s words for a user with no saved data at all on that PS5.
+pub const NO_SAVE_DATABASE: &str =
+    "That user has never saved a PS5 game on that PS5, so a save can't be added for them yet. Start any PS5 game once as that user and save, then try again.";
+
+/// What [`copy_to_console`] would refuse before changing anything, for save sync to say up front
+/// (`save_sync_auto`): no place to keep the target's save first, no PS5 save of the game for
+/// `from_user`, none of it for `to_user` yet (that is the one-time first copy, checked by
+/// [`first_copy_check`]), or images the target lacks that this helper can't make theirs (#809).
+/// Reads only.
+pub fn copy_check(
+    from: &dyn Console,
+    to: &dyn Console,
+    title_id: &str,
+    from_user: u32,
+    to_user: u32,
+) -> Result<(), Failed> {
+    let title_id = title_id.trim().to_ascii_uppercase();
+    if !plain(&title_id) {
+        return Err("unexpected title ID".into());
+    }
+    to.can_back_up()?;
+    let source = from.saves()?;
+    let there = to.saves()?;
+    let src = ps5_save_of(&source, &title_id, from_user, "This user")?;
+    let Some(dst) = target_or_none(&there, &title_id, to_user)? else {
+        return Err(no_target_save(&title_id).into());
+    };
+    adds_slots(from, to, &title_id, src, Some(dst))?;
+    Ok(())
+}
+
+/// An emulator's save onto another console: plain files, so they go as they are, through the
+/// backup and restore every other emulator save uses (the one there is backed up first).
+pub(crate) fn copy_emulator_save(
+    from: &str,
+    to: &str,
+    entry: &SaveEntry,
+    to_path: &str,
+    to_user: u32,
+) -> Result<(), String> {
+    let _op = local::save_op(&[from, to]);
+    let titles = crate::emulator_saves::titles_of(crate::emulator_saves::app_of(entry));
+    if local::running_of(from, &titles)?.is_some() {
+        return Err(running_error(&entry.title_id));
+    }
+    let tmp = make_temp_dir(&entry.title_id)?;
+    let result = local::back_up_one(from, entry, &tmp.to_string_lossy(), 1, None, &|| Ok(()))
+        .and_then(|zip| local::restore_zip(to, &entry.title_id, &zip, to_path, to_user));
+    let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    result
+}
+
+#[derive(Deserialize)]
+pub struct CopyConsoleBody {
+    /// The console the save is on.
+    pub from: String,
+    /// The console it goes to.
+    pub to: String,
+    /// The save folder on `from` (from the saves list).
+    pub from_path: String,
+    /// A PS5 save: the user there. An emulator's: who the folder there belongs to.
+    pub to_user: u32,
+    /// An emulator's save: the folder on `to`. Left out, the same path.
+    #[serde(default)]
+    pub to_path: Option<String>,
+}
+
+/// `POST /api/save-backup/copy-console` `{from, to, from_path, to_user, to_path?}` (#709).
+pub async fn post_copy_console(Json(b): Json<CopyConsoleBody>) -> Response {
+    blocking(
+        move || {
+            let (from, to) = (b.from.trim().to_string(), b.to.trim().to_string());
+            if from == to {
+                return Err("Pick another console: the save is already on this one.".into());
+            }
+            let source = Live::new(&from);
+            let entry = source
+                .saves()?
+                .into_iter()
+                .find(|s| s.path == b.from_path.trim())
+                .ok_or_else(|| "That save is no longer on this PS5.".to_string())?;
+            let d = match entry.kind.as_str() {
+                "ps5" => copy_to_console(
+                    &source,
+                    &Live::new(&to),
+                    &entry.title_id,
+                    entry.user_id as u32,
+                    b.to_user,
+                )?,
+                "ps4" => {
+                    return Err(
+                        "A PS4 save can't be copied to another console this way yet.".into(),
+                    )
+                }
+                _ => {
+                    let to_path = b
+                        .to_path
+                        .as_deref()
+                        .unwrap_or(&entry.path)
+                        .trim()
+                        .to_string();
+                    copy_emulator_save(&from, &to, &entry, &to_path, b.to_user)?;
+                    Done {
+                        from: entry.path.clone(),
+                        to: to_path,
+                        parts: Vec::new(),
+                    }
+                }
+            };
+            crate::log_info!(
+                "save backup: copied {} on {from} to {} on {to}",
+                d.from,
+                d.to
+            );
+            Ok(d)
+        },
+        done_json,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct CopyTargetsQuery {
+    /// The console to copy to.
+    pub to: String,
+    pub title_id: String,
+}
+
+/// `GET /api/save-backup/copy-console/targets?to=&title_id=`: that console's saves of the game,
+/// of every kind, and its users, for picking where a save goes.
+pub async fn get_copy_targets(Query(q): Query<CopyTargetsQuery>) -> Response {
+    let r = tokio::task::spawn_blocking(move || {
+        let host = q.to.trim().to_string();
+        let title = q.title_id.trim().to_string();
+        let saves: Vec<SaveEntry> = local::list_saves(&host)?
+            .into_iter()
+            .filter(|s| s.title_id.eq_ignore_ascii_case(&title))
+            .collect();
+        let users = local::get(&format!("/api/profile/info?addr={}", local::enc(&host)))
+            .ok()
+            .and_then(|v| v.get("users").cloned())
+            .unwrap_or(Value::Array(vec![]));
+        Ok::<_, String>(json!({ "saves": saves, "users": users }))
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => local::json_error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => local::json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RestoreToUserBody {
+    #[serde(alias = "console", alias = "host")]
+    pub addr: String,
+    pub title_id: String,
+    /// The backup's file name (`<title>_user<8 hex>_<stamp>.zip`).
+    pub file: String,
+    pub to_user: u32,
+    /// The backup is on the network share (#592), not in the backup folder.
+    #[serde(default)]
+    pub server: bool,
+    /// The backup is the copy on the PS5's own drive (`save_backup_console`).
+    #[serde(default)]
+    pub on_console: bool,
+}
+
+/// `POST /api/save-backup/restore-to-user` `{addr, title_id, file, to_user, server?, on_console?}`: a backup
+/// of one user's save into another user's save of the game.
+pub async fn post_restore_to_user(Json(b): Json<RestoreToUserBody>) -> Response {
+    blocking(
+        move || {
+            let title_id = b.title_id.trim().to_ascii_uppercase();
+            let file = b.file.trim().to_string();
+            if !plain(&title_id) || !plain(&file) || !file.ends_with(".zip") {
+                return Err("unexpected backup name".into());
+            }
+            let host = b.addr.trim().to_string();
+            let live = Live::new(&host);
+            let d = if b.server || b.on_console {
+                let tmp = make_temp_dir(&title_id)?;
+                let zip = tmp.join("restore.zip");
+                let fetched = if b.on_console {
+                    crate::save_backup_console::fetch_to(&host, &title_id, &file, &zip)
+                } else {
+                    crate::save_backup_server::fetch_to(&title_id, &file, &zip)
+                };
+                let r = fetched
+                    .map_err(Failed::from)
+                    .and_then(|()| restore_to_user(&live, &title_id, &file, &zip, b.to_user));
+                let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+                r?
+            } else {
+                let zip = local::find_backup(&local::settings().read_dirs(), &title_id, &file)
+                    .ok_or_else(|| format!("no backup {file}"))?;
+                restore_to_user(&live, &title_id, &file, &zip, b.to_user)?
+            };
+            crate::log_info!("save backup: {} restored into {}", d.from, d.to);
+            Ok(d)
+        },
+        done_json,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn a_shared_zip_is_written_to_disk_and_a_giant_one_is_told_so() {
+        let tmp = make_temp_dir("spool-test").unwrap();
+        let dest = tmp.join("in.zip");
+        let body = axum::body::Body::from(vec![7u8; 4096]);
+        assert!(spool_body(body, &dest, 8192).await.is_ok());
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), 4096);
+        let body = axum::body::Body::from(vec![7u8; 4096]);
+        let (status, why) = spool_body(body, &dest, 1024).await.unwrap_err();
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(why.contains("too large"));
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    #[test]
+    fn a_zip_from_a_file_is_read_where_it_is() {
+        let tmp = make_temp_dir("zipin-test").unwrap();
+        let (from, scratch) = (tmp.join("a"), tmp.join("b"));
+        std::fs::write(&from, b"zip").unwrap();
+        assert_eq!(ZipIn::File(&from).on_disk(&scratch).unwrap(), from);
+        assert_eq!(std::fs::read(&from).unwrap(), b"zip");
+        assert!(!scratch.exists());
+        assert_eq!(ZipIn::Bytes(b"z").on_disk(&scratch).unwrap(), scratch);
+        assert_eq!(std::fs::read(&scratch).unwrap(), b"z");
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    const T: &str = "PPSA01650";
+
+    /// A shared save is a file from someone else: an image named `D:x` would, on Windows, be
+    /// looked for (and its `sce_sys` deleted) on drive D instead of under the unpack folder.
+    #[test]
+    fn a_shared_save_cannot_name_an_image_outside_its_folder() {
+        for bad in [
+            "D:PPSA01650",
+            "C:",
+            "a:b",
+            "x/y",
+            "x\\y",
+            "..",
+            ".hidden",
+            "",
+        ] {
+            assert!(!image_name_ok(bad), "{bad}");
+        }
+        assert!(image_name_ok("PPSA01650"));
+        assert!(image_name_ok("sdimg_SAVEDATA00"));
+        let tmp = make_temp_dir("odd-part-test").unwrap();
+        let dir = tmp.join(T);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = json!({ "title_id": T, "kind": SHARE_KIND, "images": ["D:PPSA01650"] });
+        std::fs::write(dir.join(SHARE_MANIFEST), manifest.to_string()).unwrap();
+        let e = shared_parts(&tmp, T).unwrap_err();
+        assert!(e.contains("odd part"), "{e}");
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+    const A: u32 = 0x1111_1111;
+    const B: u32 = 0x2222_2222;
+    const MAIN: &str = "sdimg_sce_sdmemory";
+    const STAR: &str = "sdimg_STARBOARD";
+
+    fn folder(user: u32) -> String {
+        format!("/user/home/{user:08x}/savedata_prospero/{T}")
+    }
+
+    fn entry(user: u32, kind: &str) -> SaveEntry {
+        SaveEntry {
+            title_id: T.into(),
+            user_id: user as i32,
+            path: if kind == "ps5" {
+                folder(user)
+            } else {
+                format!("/user/home/{user:08x}/savedata/{T}")
+            },
+            size: 1,
+            mtime: 1,
+            kind: kind.into(),
+        }
+    }
+
+    /// A zip of `T` made of `files` (paths under `<T>/`).
+    fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let tmp = make_temp_dir("copytest").unwrap();
+        for (p, b) in files {
+            let f = tmp.join(T).join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b).unwrap();
+        }
+        let zip = tmp.join("s.zip");
+        zip_folder(&tmp, T, &zip).unwrap();
+        let bytes = std::fs::read(&zip).unwrap();
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+        bytes
+    }
+
+    /// A shared save from before 10.6.0: one image's files at the top.
+    fn old_zip(image: Option<&str>) -> Vec<u8> {
+        let mut m = json!({ "kind": "ps5", "title_id": T });
+        if let Some(i) = image {
+            m["image"] = json!(i);
+        }
+        let m = m.to_string();
+        zip_of(&[("GAME.DAT", b"old"), (SHARE_MANIFEST, m.as_bytes())])
+    }
+
+    /// A backup zip of `T`: encrypted images, keys and the console's backup copies.
+    fn backup_zip(dir: &Path, images: &[&str]) -> PathBuf {
+        backup_zip_from(dir, images, None)
+    }
+
+    /// `backup_zip`, noting the PS5 it was made on.
+    fn backup_zip_from(dir: &Path, images: &[&str], console: Option<&str>) -> PathBuf {
+        let src = dir.join("b");
+        std::fs::create_dir_all(src.join(T)).unwrap();
+        for i in images {
+            std::fs::write(src.join(T).join(i), b"sealed").unwrap();
+        }
+        std::fs::write(src.join(T).join("sdimg_sce_bu_STARBOARD"), b"sealed").unwrap();
+        let zip = dir.join(format!("{T}_user{A:08x}_2026-11-01_101500.zip"));
+        ps5upload_core::save_archive::zip_folder_noted(
+            &src,
+            T,
+            &zip,
+            &local::backup_note(console, None),
+        )
+        .unwrap();
+        zip
+    }
+
+    struct Fake {
+        saves: Vec<SaveEntry>,
+        running: bool,
+        open: bool,
+        no_backup_dir: bool,
+        /// Each folder's images.
+        images: BTreeMap<String, Vec<String>>,
+        /// Replacing this image fails.
+        fail_replace: Option<String>,
+        fail_read: bool,
+        /// Opening an image fails (the console would not mount it).
+        fail_open: bool,
+        /// The image open now.
+        mounted: RefCell<Option<String>>,
+        /// What the next closes say before one works: "reset" (the connection dropped before
+        /// the close), "gone" (it dropped after the console closed it), anything else (the
+        /// helper refused: still open).
+        close_errors: RefCell<Vec<&'static str>>,
+        /// Every close fails (still open).
+        close_stuck: bool,
+        /// Asking whether a save is open fails.
+        probe_fails: bool,
+        /// Tries at closing.
+        closes: Cell<usize>,
+        /// The console can change a save's owner (a helper with save.owner).
+        owner: bool,
+        /// The user a save goes to has no save database yet.
+        no_database: bool,
+        /// Making this image theirs fails.
+        fail_owner: Option<String>,
+        /// Taking the added images away fails.
+        fail_take: bool,
+        /// Image (name) → its size; not listed: unknown.
+        sizes: BTreeMap<String, u64>,
+        /// What every save's sce_sys holds.
+        sys: u64,
+        calls: RefCell<Vec<String>>,
+        /// Image → the game file put in it.
+        replaced: RefCell<BTreeMap<String, Vec<u8>>>,
+        /// What a backup of the save a copy sends whole (`copysource`) gives: a real zip.
+        source_zip: Option<PathBuf>,
+    }
+
+    impl Fake {
+        fn two_users(a: &[&str], b: &[&str]) -> Self {
+            let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect();
+            Fake {
+                saves: vec![entry(A, "ps5"), entry(B, "ps5")],
+                running: false,
+                open: false,
+                no_backup_dir: false,
+                images: BTreeMap::from([(folder(A), v(a)), (folder(B), v(b))]),
+                fail_replace: None,
+                fail_read: false,
+                fail_open: false,
+                mounted: RefCell::default(),
+                close_errors: RefCell::default(),
+                close_stuck: false,
+                probe_fails: false,
+                closes: Cell::default(),
+                owner: false,
+                no_database: false,
+                fail_owner: None,
+                fail_take: false,
+                sizes: BTreeMap::new(),
+                sys: 0,
+                calls: RefCell::default(),
+                replaced: RefCell::default(),
+                source_zip: None,
+            }
+        }
+        fn both(images: &[&str]) -> Self {
+            Self::two_users(images, images)
+        }
+        fn log(&self, s: String) {
+            self.calls.borrow_mut().push(s);
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+        /// Anything that changes the console.
+        fn wrote(&self) -> bool {
+            self.calls().iter().any(|c| {
+                c.starts_with("replace") || c.starts_with("put_") || c.starts_with("back_up")
+            })
+        }
+    }
+
+    impl Console for Fake {
+        fn saves(&self) -> Result<Vec<SaveEntry>, String> {
+            Ok(self.saves.clone())
+        }
+        fn running(&self, _: &str) -> Result<bool, String> {
+            Ok(self.running)
+        }
+        fn save_open(&self) -> bool {
+            self.open
+        }
+        fn images(&self, folder: &str) -> Result<Vec<String>, String> {
+            Ok(self.images.get(folder).cloned().unwrap_or_default())
+        }
+        fn image_size(&self, image: &str) -> Result<Option<u64>, String> {
+            Ok(self.sizes.get(image.rsplit('/').next().unwrap()).copied())
+        }
+        fn sys_bytes(&self, mount: &str) -> Result<u64, String> {
+            assert_eq!(mount, "/mnt/save");
+            Ok(self.sys)
+        }
+        fn can_back_up(&self) -> Result<(), String> {
+            if self.no_backup_dir {
+                Err("no backup folder".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn back_up(&self, entry: &SaveEntry, tag: &str) -> Result<PathBuf, String> {
+            self.log(format!("back_up {} {tag}", entry.path));
+            if tag == COPY_SOURCE_TAG {
+                if let Some(zip) = &self.source_zip {
+                    return Ok(zip.clone());
+                }
+            }
+            Ok(PathBuf::from(format!(
+                "/backups/{T}_user{:08x}_x_{tag}.zip",
+                entry.user_id as u32
+            )))
+        }
+        fn open_now(&self) -> Result<bool, String> {
+            if self.probe_fails {
+                return Err("connection refused".into());
+            }
+            Ok(self.mounted.borrow().is_some())
+        }
+        fn open_image(&self, image: &str) -> Result<String, String> {
+            // One at a time, as the helper.
+            assert!(
+                self.mounted.borrow().is_none(),
+                "{image} opened over another"
+            );
+            if self.fail_open {
+                return Err("mount failed".into());
+            }
+            *self.mounted.borrow_mut() = Some(image.to_string());
+            Ok("/mnt/save".into())
+        }
+        fn copy_out(&self, mount: &str, dest: &Path) -> Result<(), String> {
+            assert_eq!(mount, "/mnt/save");
+            let image = self.mounted.borrow().clone().unwrap();
+            self.log(format!("read {image}"));
+            if self.fail_read {
+                return Err("the console sent a download this computer will not write".into());
+            }
+            std::fs::create_dir_all(dest.join(SYS_DIR)).unwrap();
+            std::fs::write(dest.join(SYS_DIR).join("param.sfo"), b"owner").unwrap();
+            std::fs::write(dest.join("GAME.DAT"), image.as_bytes()).unwrap();
+            Ok(())
+        }
+        fn fill(&self, mount: &str, src: &Path) -> Result<(), String> {
+            assert_eq!(mount, "/mnt/save");
+            let image = self.mounted.borrow().clone().unwrap();
+            self.log(format!("replace {image}"));
+            // The owner's account details and the manifest never go across.
+            assert!(!src.join(SYS_DIR).exists());
+            assert!(!src.join(SHARE_MANIFEST).exists());
+            self.replaced.borrow_mut().insert(
+                image.rsplit('/').next().unwrap().to_string(),
+                std::fs::read(src.join("GAME.DAT")).unwrap_or_default(),
+            );
+            if self.fail_replace.as_deref() == image.rsplit('/').next() {
+                Err("upload failed".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn close_once(&self) -> Result<Closed, String> {
+            self.closes.set(self.closes.get() + 1);
+            if self.close_stuck {
+                return Err("save_unmount_failed: the save is still in use".into());
+            }
+            let next = {
+                let mut q = self.close_errors.borrow_mut();
+                (!q.is_empty()).then(|| q.remove(0))
+            };
+            match next {
+                Some("reset") => Err("connection reset by peer".into()),
+                Some("gone") => {
+                    *self.mounted.borrow_mut() = None;
+                    Err("connection reset by peer".into())
+                }
+                // Something else closed it first (a helper restarted): nothing open now.
+                Some("closed") => {
+                    *self.mounted.borrow_mut() = None;
+                    Ok(Closed { was_open: false })
+                }
+                Some(e) => Err(e.into()),
+                None => Ok(Closed {
+                    was_open: self.mounted.borrow_mut().take().is_some(),
+                }),
+            }
+        }
+        fn put_raw(&self, _: &str, src: &Path, folder: &str, _: u32) -> Result<(), String> {
+            assert!(src.join(STAR).is_file());
+            self.log(format!("put_raw {folder}"));
+            Ok(())
+        }
+        fn can_make_owner(&self) -> bool {
+            self.owner
+        }
+        fn user_has_saves(&self, _: u32) -> Result<bool, String> {
+            Ok(!self.no_database)
+        }
+        fn add_raw(&self, src: &Path, folder: &str) -> Result<(), String> {
+            // The first owner's console backup copies never go across.
+            assert!(!src.join("sdimg_sce_bu_STARBOARD").exists());
+            self.log(format!("put_added {folder}"));
+            Ok(())
+        }
+        fn make_owner(&self, image: &str) -> Result<(), String> {
+            self.log(format!("owner {image}"));
+            if self.fail_owner.as_deref() == image.rsplit('/').next() {
+                Err("save_mount_failed".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn take_away(&self, folder: &str, images: &[String], whole: bool) -> Result<(), String> {
+            self.log(format!("take_away {folder} {} {whole}", images.join(",")));
+            if self.fail_take {
+                Err("still listed".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn put_back(&self, _: &str, zip: &Path, folder: &str, _: u32) -> Result<(), String> {
+            self.log(format!(
+                "put_back {} {folder}",
+                zip.file_name().unwrap().to_string_lossy()
+            ));
+            Ok(())
+        }
+    }
+
+    fn body(from: u32, to: u32) -> CopyBody {
+        CopyBody {
+            addr: "1.2.3.4".into(),
+            title_id: T.to_lowercase(),
+            from_user: from,
+            to_user: to,
+        }
+    }
+
+    #[test]
+    fn parts_have_readable_names() {
+        assert_eq!(part_label("sdimg_STARBOARD"), "STARBOARD");
+        assert_eq!(part_label("sdimg_sce_sdmemory"), "main save");
+        assert_eq!(part_label("SAVEDATA00"), "SAVEDATA00");
+    }
+
+    #[test]
+    fn image_names_leave_out_keys_and_the_consoles_backup_copies() {
+        let entries = vec![
+            json!({"name": ".", "kind": "dir"}),
+            json!({"name": "sce_sys", "kind": "dir"}),
+            json!({"name": "sdimg_STARBOARD", "kind": "file"}),
+            json!({"name": "sdimg_sce_sdmemory", "kind": "file"}),
+            json!({"name": "sdimg_sce_bu_sce_sdmemory", "kind": "file"}),
+            json!({"name": "sdimg_sce_bu_STARBOARD", "kind": "file"}),
+            json!({"name": "STARBOARD.bin", "kind": "file"}),
+            json!({"name": ".hidden", "kind": "file"}),
+        ];
+        assert_eq!(
+            image_names(&entries),
+            vec![STAR.to_string(), MAIN.to_string()]
+        );
+    }
+
+    /// Every image of the game in one file, each its own folder, sce_sys left out; it loads
+    /// back as the same parts.
+    #[test]
+    fn share_puts_every_image_in_one_file() {
+        let c = Fake::both(&[MAIN, STAR]);
+        let (name, zip) = share(&c, &folder(A)).unwrap();
+        assert!(name.starts_with(T) && name.ends_with(".zip"));
+        assert_eq!(
+            c.calls(),
+            vec![
+                format!("read {}/{MAIN}", folder(A)),
+                format!("read {}/{STAR}", folder(A)),
+            ]
+        );
+        let tmp = make_temp_dir("copytest").unwrap();
+        let path = tmp.join("z.zip");
+        std::fs::write(&path, &zip).unwrap();
+        unzip_strict(&path, &tmp, T).unwrap();
+        let parts = shared_parts(&tmp, T).unwrap();
+        let names: Vec<_> = parts.iter().map(|p| p.name.clone().unwrap()).collect();
+        assert_eq!(names, vec![MAIN.to_string(), STAR.to_string()]);
+        assert!(parts
+            .iter()
+            .all(|p| !p.old && !p.src.join(SYS_DIR).exists()));
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    #[test]
+    fn share_is_refused_while_the_game_runs() {
+        let c = Fake {
+            running: true,
+            ..Fake::both(&[MAIN])
+        };
+        assert!(share(&c, &folder(A)).unwrap_err().contains("is running"));
+        assert!(c.calls().is_empty());
+    }
+
+    #[test]
+    fn parts_go_into_the_images_of_the_same_name() {
+        let p = |n: Option<&str>, old: bool| Part {
+            name: n.map(String::from),
+            src: PathBuf::from(n.unwrap_or("x")),
+            old,
+        };
+        let imgs = vec![MAIN.to_string(), STAR.to_string()];
+        let got = match_parts(&[p(Some(STAR), false), p(Some(MAIN), false)], &imgs, None).unwrap();
+        assert_eq!(got[0].0, STAR);
+        assert_eq!(got[1].0, MAIN);
+        // A part the target lacks is named, nothing matched.
+        assert_eq!(
+            match_parts(&[p(Some(STAR), false)], &[MAIN.to_string()], None).unwrap_err(),
+            vec![STAR.to_string()]
+        );
+        // A new file never falls back to another name, even with one image there.
+        assert!(match_parts(&[p(Some("sdimg_X"), false)], &[MAIN.to_string()], None).is_err());
+        // An old file (one image) goes into the target's only image, or the one picked.
+        let old = p(Some("sdimg_X"), true);
+        assert_eq!(
+            match_parts(std::slice::from_ref(&old), &[MAIN.to_string()], None).unwrap()[0].0,
+            MAIN
+        );
+        assert_eq!(
+            match_parts(std::slice::from_ref(&old), &imgs, Some(STAR)).unwrap()[0].0,
+            STAR
+        );
+        assert!(match_parts(&[old], &imgs, None).is_err());
+    }
+
+    /// Copy shares A's whole save and uses it in B's: B backed up once, each image replaced by
+    /// A's image of the same name.
+    #[test]
+    fn copy_moves_every_image_into_the_same_names() {
+        let c = Fake::both(&[MAIN, STAR]);
+        let d = copy_to_user(&c, &body(A, B)).unwrap();
+        assert_eq!(d.to, folder(B));
+        assert_eq!(d.parts, vec![MAIN.to_string(), STAR.to_string()]);
+        let calls = c.calls();
+        assert_eq!(
+            calls.iter().filter(|x| x.starts_with("back_up")).count(),
+            1,
+            "{calls:?}"
+        );
+        assert!(calls.contains(&format!("back_up {} beforeshare", folder(B))));
+        let r = c.replaced.borrow();
+        assert_eq!(r[MAIN], format!("{}/{MAIN}", folder(A)).into_bytes());
+        assert_eq!(r[STAR], format!("{}/{STAR}", folder(A)).into_bytes());
+    }
+
+    /// With a helper that can't change a save's owner, a part the target lacks refuses the copy
+    /// before anything is read or written, and says what would let it go ahead (not "save in
+    /// the same slot": a game that names every save its own way never makes that slot).
+    #[test]
+    fn copy_refuses_a_missing_part_before_changing_anything() {
+        let c = Fake::two_users(&[MAIN, STAR], &[MAIN]);
+        let e = copy_to_user(&c, &body(A, B)).unwrap_err();
+        assert_eq!(e.missing, vec![STAR.to_string()]);
+        assert!(
+            e.msg
+                .starts_with("The other user doesn't have PPSA01650's save slot STARBOARD yet")
+                && e.msg.contains("too old to add a save slot")
+                && !e.msg.contains("save in that slot"),
+            "{}",
+            e.msg
+        );
+        assert!(c.calls().is_empty());
+        // The target having more parts is fine: theirs that the source lacks stay.
+        let c = Fake::two_users(&[MAIN], &[MAIN, STAR]);
+        assert_eq!(
+            copy_to_user(&c, &body(A, B)).unwrap().parts,
+            vec![MAIN.to_string()]
+        );
+    }
+
+    #[test]
+    fn copy_refuses_the_same_user_a_missing_save_and_other_kinds() {
+        let c = Fake::both(&[MAIN]);
+        assert!(copy_to_user(&c, &body(A, A))
+            .unwrap_err()
+            .msg
+            .contains("already theirs"));
+        let c = Fake {
+            saves: vec![entry(A, "ps5")],
+            ..Fake::both(&[MAIN])
+        };
+        let e = copy_to_user(&c, &body(A, B)).unwrap_err().msg;
+        assert!(e.contains("Start the game once as that user"), "{e}");
+        let c = Fake {
+            saves: vec![entry(B, "ps5")],
+            ..Fake::both(&[MAIN])
+        };
+        assert!(copy_to_user(&c, &body(A, B))
+            .unwrap_err()
+            .msg
+            .contains("has no save"));
+        let c = Fake {
+            saves: vec![entry(A, "ps5"), entry(B, "ps4")],
+            ..Fake::both(&[MAIN])
+        };
+        assert!(copy_to_user(&c, &body(A, B))
+            .unwrap_err()
+            .msg
+            .contains("only PS5 saves"));
+        let mut other = entry(B, "ps5");
+        other.title_id = "PPSA09999".into();
+        let c = Fake {
+            saves: vec![entry(A, "ps5"), other],
+            ..Fake::both(&[MAIN])
+        };
+        assert!(copy_to_user(&c, &body(A, B))
+            .unwrap_err()
+            .msg
+            .contains("Start the game once"));
+        let mut bad = body(A, B);
+        bad.title_id = "../x".into();
+        assert!(copy_to_user(&Fake::both(&[MAIN]), &bad).is_err());
+    }
+
+    #[test]
+    fn copy_is_refused_while_the_game_runs_or_a_save_is_open() {
+        let c = Fake {
+            running: true,
+            ..Fake::both(&[MAIN])
+        };
+        assert!(copy_to_user(&c, &body(A, B))
+            .unwrap_err()
+            .msg
+            .contains("is running"));
+        assert!(c.calls().is_empty());
+        let c = Fake {
+            open: true,
+            ..Fake::both(&[MAIN])
+        };
+        assert!(copy_to_user(&c, &body(A, B))
+            .unwrap_err()
+            .msg
+            .contains("open in Save Data"));
+        assert!(c.calls().is_empty());
+        let c = Fake {
+            no_backup_dir: true,
+            ..Fake::both(&[MAIN])
+        };
+        assert!(copy_to_user(&c, &body(A, B)).is_err());
+        assert!(c.calls().is_empty());
+    }
+
+    /// The second image failing puts back the folder backup: every image, the first one too.
+    #[test]
+    fn a_failed_part_puts_the_whole_save_back() {
+        let c = Fake {
+            fail_replace: Some(STAR.into()),
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let e = copy_to_user(&c, &body(A, B)).unwrap_err().msg;
+        assert!(
+            e.contains("STARBOARD: upload failed") && e.contains("put back"),
+            "{e}"
+        );
+        let calls = c.calls();
+        assert!(calls.contains(&format!("replace {}/{MAIN}", folder(B))));
+        assert_eq!(
+            calls.last().unwrap(),
+            &format!("put_back {T}_user{B:08x}_x_beforeshare.zip {}", folder(B))
+        );
+    }
+
+    /// A shared save of `T` from A's save (every image in `images`).
+    fn shared_zip(images: &[&str]) -> Vec<u8> {
+        share(&Fake::both(images), &folder(A)).unwrap().1
+    }
+
+    /// A save file on disk (Share's received save) is still there after it was used, and after
+    /// a refusal: it is the user's only copy. It used to be moved into the scratch folder and
+    /// deleted with it.
+    #[test]
+    fn a_save_file_on_disk_is_kept_used_or_refused() {
+        let dir = make_temp_dir("keepfile").unwrap();
+        let file = dir.join("received.zip");
+        std::fs::write(&file, shared_zip(&[MAIN, STAR])).unwrap();
+        let c = Fake::both(&[MAIN, STAR]);
+        let used = import_as(
+            &c,
+            &folder(B),
+            B,
+            "this user",
+            ZipIn::File(&file),
+            None,
+            None,
+        );
+        assert!(used.is_ok(), "{:?}", used.err().map(|f| f.msg));
+        assert!(file.is_file(), "the received save was deleted by using it");
+        let other = dir.join("other.zip");
+        std::fs::write(&other, zip_of(&[("Pictures/a.png", b"x")])).unwrap();
+        let c = Fake::both(&[MAIN, STAR]);
+        assert!(import_as(
+            &c,
+            &folder(B),
+            B,
+            "this user",
+            ZipIn::File(&other),
+            None,
+            None
+        )
+        .is_err());
+        assert!(other.is_file(), "a refused save file was deleted");
+        let _ = cleanup_temp_dir(&dir.to_string_lossy());
+    }
+
+    /// A save backup picked as a save file (#633) is called that, noted (10.6.0 on) or not, and
+    /// nothing on the console changes.
+    #[test]
+    fn a_backup_picked_as_a_save_file_is_called_a_backup() {
+        let dir = make_temp_dir("copytest").unwrap();
+        for console in [Some("ABCDEF0123"), None] {
+            let zip = std::fs::read(backup_zip_from(&dir, &[MAIN, STAR], console)).unwrap();
+            let c = Fake::both(&[MAIN, STAR]);
+            let e = import(&c, &folder(B), B, &zip, None, None).unwrap_err().msg;
+            assert!(
+                e.starts_with("this file is a save backup, not a save file"),
+                "{e}"
+            );
+            assert!(c.calls().is_empty(), "{:?}", c.calls());
+        }
+        let _ = cleanup_temp_dir(&dir.to_string_lossy());
+    }
+
+    /// A shared save that lost its manifest (unpacked and zipped again) still goes in by its
+    /// parts' folder names; folders that aren't the save's parts are refused as before.
+    #[test]
+    fn a_save_file_without_its_manifest_goes_in_by_part_names() {
+        let c = Fake::both(&[MAIN, STAR]);
+        let zip = zip_of(&[
+            (&format!("{STAR}/GAME.DAT"), b"x"),
+            (&format!("{STAR}/sce_sys/param.json"), b"{}"),
+        ]);
+        let parts = import(&c, &folder(B), B, &zip, None, None).unwrap();
+        assert_eq!(parts, vec![STAR.to_string()]);
+        let c = Fake::both(&[MAIN, STAR]);
+        let other = zip_of(&[("Pictures/a.png", b"x")]);
+        let e = import(&c, &folder(B), B, &other, None, None)
+            .unwrap_err()
+            .msg;
+        assert_eq!(e, NO_MANIFEST);
+        assert!(c.calls().is_empty(), "{:?}", c.calls());
+    }
+
+    /// A shared save zipped again with the folder it was unpacked into around it is taken.
+    #[test]
+    fn a_save_file_inside_one_more_folder_is_found() {
+        let shared = shared_zip(&[MAIN, STAR]);
+        let tmp = make_temp_dir("copytest").unwrap();
+        let zip = tmp.join("in.zip");
+        std::fs::write(&zip, &shared).unwrap();
+        let out = tmp.join("u");
+        std::fs::create_dir_all(&out).unwrap();
+        unzip_strict(&zip, &out, T).unwrap();
+        let wrapped = tmp.join("w");
+        std::fs::create_dir_all(wrapped.join("my save")).unwrap();
+        std::fs::rename(out.join(T), wrapped.join("my save").join(T)).unwrap();
+        let rezipped = tmp.join("again.zip");
+        zip_folder(&wrapped, "my save", &rezipped).unwrap();
+        let bytes = std::fs::read(&rezipped).unwrap();
+        let c = Fake::both(&[MAIN, STAR]);
+        let parts = import(&c, &folder(B), B, &bytes, None, None).unwrap();
+        assert_eq!(parts, vec![MAIN.to_string(), STAR.to_string()]);
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// A close the helper refuses once (the write-back failed, "the next Close tries again")
+    /// is tried again: the save is used, nothing put back.
+    #[test]
+    fn a_close_that_fails_once_is_tried_again() {
+        let c = Fake::both(&[MAIN, STAR]);
+        c.close_errors.borrow_mut().push(
+            "save_writeback_failed: the edited copy could not be written over the save; it is kept and the next Close tries again",
+        );
+        let parts = import(&c, &folder(B), B, &shared_zip(&[MAIN, STAR]), None, None).unwrap();
+        assert_eq!(parts, vec![MAIN.to_string(), STAR.to_string()]);
+        assert_eq!(c.closes.get(), 3);
+        assert!(c.mounted.borrow().is_none());
+        assert!(!c.calls().iter().any(|x| x.starts_with("put_back")));
+    }
+
+    /// The connection dropping in the middle of a close: tried again on a new one.
+    #[test]
+    fn a_connection_drop_during_close_is_tried_again() {
+        let c = Fake::both(&[MAIN]);
+        c.close_errors.borrow_mut().extend(["reset", "reset"]);
+        assert!(import(&c, &folder(B), B, &shared_zip(&[MAIN]), None, None).is_ok());
+        assert_eq!(c.closes.get(), 3);
+        assert!(!c.calls().iter().any(|x| x.starts_with("put_back")));
+        // Dropped after the console closed it: the retry finds nothing open and can't say the
+        // files were kept, so the folder is put back (safe: nothing is open).
+        let c = Fake::both(&[MAIN]);
+        c.close_errors.borrow_mut().push("gone");
+        let e = import(&c, &folder(B), B, &shared_zip(&[MAIN]), None, None)
+            .unwrap_err()
+            .msg;
+        assert!(
+            e.contains("may not have been kept") && e.contains("put back"),
+            "{e}"
+        );
+        assert!(c.calls().last().unwrap().starts_with("put_back"));
+    }
+
+    /// The save closed by something else while its files went in (a helper restarted): the
+    /// first close finds nothing open, so the copy is not reported done and the folder is put
+    /// back. A read-only open closed that way is fine.
+    #[test]
+    fn a_save_closed_under_a_copy_is_not_reported_kept() {
+        let c = Fake::both(&[MAIN]);
+        c.close_errors.borrow_mut().push("closed");
+        let e = import(&c, &folder(B), B, &shared_zip(&[MAIN]), None, None)
+            .unwrap_err()
+            .msg;
+        assert!(
+            e.contains("may not have been kept") && e.contains("put back"),
+            "{e}"
+        );
+        assert_eq!(c.closes.get(), 1);
+        assert!(c.calls().last().unwrap().starts_with("put_back"));
+
+        let c = Fake::both(&[MAIN]);
+        c.close_errors.borrow_mut().push("closed");
+        assert!(close_save(&c, false).is_ok());
+    }
+
+    /// A save still open after every try: the folder is not put back (the helper would write its
+    /// copy over it at the next open or close), and the error names the backup to restore.
+    #[test]
+    fn a_save_left_open_is_never_put_back_over() {
+        let c = Fake {
+            close_stuck: true,
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let e = import(&c, &folder(B), B, &shared_zip(&[MAIN, STAR]), None, None)
+            .unwrap_err()
+            .msg;
+        let kept = format!("{T}_user{B:08x}_x_beforeshare.zip");
+        assert!(
+            e.contains("could not be closed")
+                && e.contains("not put back")
+                && e.contains(&kept)
+                && e.contains("Save Data › Restore"),
+            "{e}"
+        );
+        assert_eq!(c.closes.get(), CLOSE_TRIES);
+        assert!(!c.calls().iter().any(|x| x.starts_with("put_back")));
+        // Nor when the console can't be asked whether one is open.
+        let c = Fake {
+            fail_replace: Some(MAIN.into()),
+            probe_fails: true,
+            ..Fake::both(&[MAIN])
+        };
+        let e = import(&c, &folder(B), B, &shared_zip(&[MAIN]), None, None)
+            .unwrap_err()
+            .msg;
+        assert!(
+            e.contains("not put back") && e.contains("beforeshare"),
+            "{e}"
+        );
+        assert!(!c.calls().iter().any(|x| x.starts_with("put_back")));
+    }
+
+    /// Restore to another user: the backup opened from the target's folder and left open is
+    /// not covered by the target's own save either.
+    #[test]
+    fn restore_to_user_never_puts_back_under_an_open_save() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip(&tmp, &[MAIN, STAR]);
+        let file = zip.file_name().unwrap().to_string_lossy().into_owned();
+        let c = Fake {
+            close_stuck: true,
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let e = restore_to_user(&c, T, &file, &zip, B).unwrap_err().msg;
+        assert!(
+            e.contains("not put back") && e.contains("beforecopy"),
+            "{e}"
+        );
+        assert!(!c.calls().iter().any(|x| x.starts_with("put_back")));
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// The user a shared save goes in as is the folder's own; another one named is refused.
+    #[test]
+    fn the_user_comes_from_the_folder() {
+        assert_eq!(user_of_folder(&folder(B), None), Ok(B));
+        assert_eq!(user_of_folder(&format!("{}/", folder(B)), Some(B)), Ok(B));
+        assert!(user_of_folder(&folder(B), Some(A))
+            .unwrap_err()
+            .contains("not user 11111111's"));
+        assert!(user_of_folder("/user/home/zzzzzzzz/savedata_prospero/PPSA01650", None).is_err());
+        assert!(user_of_folder("/data/x", None).is_err());
+    }
+
+    /// A save bigger than the target's image is refused before anything changes: by the image's
+    /// whole size without opening it, and once open by what is left besides its sce_sys, closed
+    /// again with nothing deleted.
+    #[test]
+    fn a_save_too_big_for_the_image_is_refused_before_anything_changes() {
+        // shared_zip's GAME.DAT is the source image's path (63 bytes for STARBOARD).
+        let zip = shared_zip(&[MAIN, STAR]);
+        let c = Fake {
+            sizes: BTreeMap::from([(MAIN.to_string(), 1 << 20), (STAR.to_string(), 10)]),
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let e = import(&c, &folder(B), B, &zip, None, None).unwrap_err().msg;
+        assert!(
+            e.contains(
+                "PPSA01650's save on this user is too small for this save (needs 63 B, has 10 B)"
+            ) && e.contains("Start the game as this user"),
+            "{e}"
+        );
+        assert!(c.calls().is_empty(), "{:?}", c.calls());
+        assert_eq!(c.closes.get(), 0);
+        // Fits the image, but not beside its sce_sys: refused once open, nothing filled, closed.
+        let c = Fake {
+            sizes: BTreeMap::from([(MAIN.to_string(), 70)]),
+            sys: 40,
+            ..Fake::both(&[MAIN])
+        };
+        let e = import(&c, &folder(B), B, &shared_zip(&[MAIN]), None, None)
+            .unwrap_err()
+            .msg;
+        assert!(e.contains("too small") && e.contains("has 30 B"), "{e}");
+        assert!(!c.calls().iter().any(|x| x.starts_with("replace")));
+        assert!(c.mounted.borrow().is_none());
+        // Copy names the other user; sizes that fit go ahead.
+        let c = Fake {
+            sizes: BTreeMap::from([(MAIN.to_string(), 10)]),
+            ..Fake::both(&[MAIN])
+        };
+        let e = copy_to_user(&c, &body(A, B)).unwrap_err().msg;
+        assert!(e.contains("save on the other user is too small"), "{e}");
+        let c = Fake {
+            sizes: BTreeMap::from([(MAIN.to_string(), 1 << 20)]),
+            sys: 1000,
+            ..Fake::both(&[MAIN])
+        };
+        assert!(copy_to_user(&c, &body(A, B)).is_ok());
+    }
+
+    /// A file shared before 10.6.0 (one image, files at the top) still loads.
+    #[test]
+    fn an_old_one_image_file_still_loads() {
+        let c = Fake::both(&[MAIN]);
+        let parts = import(
+            &c,
+            &folder(B),
+            B,
+            &old_zip(Some("sdimg_SAVEDATA00")),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parts, vec![MAIN.to_string()]);
+        assert_eq!(c.replaced.borrow()[MAIN], b"old".to_vec());
+        // Into the image an old app named, when there are several.
+        let c = Fake::both(&[MAIN, STAR]);
+        let parts = import(&c, &folder(B), B, &old_zip(None), None, Some(STAR)).unwrap();
+        assert_eq!(parts, vec![STAR.to_string()]);
+        // Several and none named: refused, nothing changed.
+        let c = Fake::both(&[MAIN, STAR]);
+        assert!(import(&c, &folder(B), B, &old_zip(None), None, None).is_err());
+        assert!(!c.wrote());
+    }
+
+    #[test]
+    fn a_shared_file_must_be_for_this_game_and_well_formed() {
+        let c = Fake::both(&[MAIN]);
+        let m = |v: Value| v.to_string();
+        let bad = [
+            zip_of(&[("GAME.DAT", b"x")]),
+            zip_of(&[(
+                SHARE_MANIFEST,
+                m(json!({"kind": SHARE_KIND, "title_id": "PPSA09999", "images": [MAIN]}))
+                    .as_bytes(),
+            )]),
+            zip_of(&[(
+                SHARE_MANIFEST,
+                m(json!({"kind": "ps4", "title_id": T})).as_bytes(),
+            )]),
+            // A part that is the console's backup copy, or steps out.
+            zip_of(&[
+                ("sdimg_sce_bu_X/GAME.DAT", b"x"),
+                (
+                    SHARE_MANIFEST,
+                    m(json!({"kind": SHARE_KIND, "title_id": T, "images": ["sdimg_sce_bu_X"]}))
+                        .as_bytes(),
+                ),
+            ]),
+            zip_of(&[(
+                SHARE_MANIFEST,
+                m(json!({"kind": SHARE_KIND, "title_id": T, "images": ["../x"]})).as_bytes(),
+            )]),
+            // A part with no files.
+            zip_of(&[
+                (&format!("{MAIN}/{SYS_DIR}/param.sfo"), b"x"),
+                (
+                    SHARE_MANIFEST,
+                    m(json!({"kind": SHARE_KIND, "title_id": T, "images": [MAIN]})).as_bytes(),
+                ),
+            ]),
+        ];
+        for z in bad {
+            assert!(import(&c, &folder(B), B, &z, None, None).is_err());
+        }
+        assert!(!c.wrote());
+    }
+
+    /// Restore to another user: B kept, the backup put in B's folder and shared from there (every
+    /// image, never the console's backup copies), B put back, then the shared files used in B
+    /// with that same backup.
+    #[test]
+    fn restore_to_user_round_trips_through_the_targets_folder() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip(&tmp, &[MAIN, STAR]);
+        let file = zip.file_name().unwrap().to_string_lossy().into_owned();
+        let c = Fake::both(&[MAIN, STAR]);
+        let d = restore_to_user(&c, T, &file, &zip, B).unwrap();
+        assert_eq!(d.parts, vec![MAIN.to_string(), STAR.to_string()]);
+        let kept = format!("{T}_user{B:08x}_x_beforecopy.zip");
+        assert_eq!(
+            c.calls(),
+            vec![
+                format!("back_up {} beforecopy", folder(B)),
+                format!("put_raw {}", folder(B)),
+                format!("read {}/{MAIN}", folder(B)),
+                format!("read {}/{STAR}", folder(B)),
+                format!("put_back {kept} {}", folder(B)),
+                format!("replace {}/{MAIN}", folder(B)),
+                format!("replace {}/{STAR}", folder(B)),
+            ]
+        );
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    #[test]
+    fn restore_to_user_puts_the_save_back_on_any_failure() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip(&tmp, &[MAIN, STAR]);
+        let file = zip.file_name().unwrap().to_string_lossy().into_owned();
+        // Neither a save that won't open nor one that opened and could not be copied (#729)
+        // is blamed on another PS5: a save made elsewhere opens here.
+        for (fail_open, guess) in [(true, false), (false, false)] {
+            let c = Fake {
+                fail_open,
+                fail_read: !fail_open,
+                ..Fake::both(&[MAIN, STAR])
+            };
+            let e = restore_to_user(&c, T, &file, &zip, B).unwrap_err().msg;
+            assert_eq!(e.contains("another console"), guess, "{e}");
+            assert!(e.contains("put back"), "{e}");
+            assert!(c.calls().last().unwrap().starts_with("put_back"));
+            assert!(!c.calls().iter().any(|x| x.starts_with("replace")));
+        }
+        let c = Fake {
+            fail_replace: Some(STAR.into()),
+            ..Fake::both(&[MAIN, STAR])
+        };
+        assert!(restore_to_user(&c, T, &file, &zip, B).is_err());
+        assert!(c.calls().last().unwrap().starts_with("put_back"));
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// A backup made on another PS5 goes ahead like one made here: a save image opens on any
+    /// console (#809).
+    #[test]
+    fn a_backup_from_another_ps5_goes_ahead() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip_from(&tmp, &[MAIN, STAR], Some("D4F7D5D36123"));
+        let file = zip.file_name().unwrap().to_string_lossy().into_owned();
+        let c = Fake::both(&[MAIN, STAR]);
+        assert!(restore_to_user(&c, T, &file, &zip, B).is_ok());
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// A user with no save of the game gets the backup's images whole, each made theirs; nothing
+    /// of theirs is there to back up, and the first owner's console backup copies stay behind.
+    #[test]
+    fn a_user_with_no_save_of_the_game_gets_the_backup_as_theirs() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip(&tmp, &[MAIN, STAR]);
+        let file = zip.file_name().unwrap().to_string_lossy().into_owned();
+        let c = Fake {
+            saves: vec![entry(A, "ps5")],
+            owner: true,
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let done = restore_to_user(&c, T, &file, &zip, B).unwrap();
+        assert_eq!(done.to, folder(B));
+        assert_eq!(done.parts, vec![STAR.to_string(), MAIN.to_string()]);
+        assert_eq!(
+            c.calls(),
+            vec![
+                format!("put_added {}", folder(B)),
+                format!("owner {}/{STAR}", folder(B)),
+                format!("owner {}/{MAIN}", folder(B)),
+            ]
+        );
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// A user who lacks one of the images: their save is backed up, the backup's images go in
+    /// and are made theirs.
+    #[test]
+    fn a_user_missing_an_image_gets_the_backup_as_theirs() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip(&tmp, &[MAIN, STAR]);
+        let file = zip.file_name().unwrap().to_string_lossy().into_owned();
+        let c = Fake {
+            owner: true,
+            ..Fake::two_users(&[MAIN, STAR], &[MAIN])
+        };
+        let done = restore_to_user(&c, T, &file, &zip, B).unwrap();
+        assert_eq!(done.to, folder(B));
+        let calls = c.calls();
+        assert!(
+            calls[0].starts_with(&format!("back_up {}", folder(B))),
+            "{calls:?}"
+        );
+        assert_eq!(calls[1], format!("put_added {}", folder(B)));
+        assert_eq!(calls.iter().filter(|c| c.starts_with("owner ")).count(), 2);
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// When an image can't be made theirs, a user who had no save is left with none (the folder
+    /// and the console's record of it taken away), and one who had a save gets it back.
+    #[test]
+    fn a_failed_change_of_owner_leaves_things_as_they_were() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip(&tmp, &[MAIN, STAR]);
+        let file = zip.file_name().unwrap().to_string_lossy().into_owned();
+        let c = Fake {
+            saves: vec![entry(A, "ps5")],
+            owner: true,
+            fail_owner: Some(MAIN.into()),
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let e = restore_to_user(&c, T, &file, &zip, B).unwrap_err().msg;
+        assert!(e.starts_with("save_mount_failed. Nothing was left"), "{e}");
+        assert_eq!(
+            c.calls().last().unwrap(),
+            &format!("take_away {} {STAR},{MAIN} true", folder(B))
+        );
+        let c = Fake {
+            owner: true,
+            fail_owner: Some(STAR.into()),
+            ..Fake::two_users(&[MAIN, STAR], &[MAIN])
+        };
+        let e = restore_to_user(&c, T, &file, &zip, B).unwrap_err().msg;
+        assert!(e.ends_with("The save there before was put back."), "{e}");
+        let calls = c.calls();
+        let n = calls.len();
+        assert_eq!(
+            calls[n - 2],
+            format!("take_away {} {STAR} false", folder(B))
+        );
+        assert!(calls[n - 1].starts_with("put_back"), "{calls:?}");
+        // Their save goes back even when the added image could not be taken away.
+        let c = Fake {
+            owner: true,
+            fail_owner: Some(STAR.into()),
+            fail_take: true,
+            ..Fake::two_users(&[MAIN, STAR], &[MAIN])
+        };
+        let e = restore_to_user(&c, T, &file, &zip, B).unwrap_err().msg;
+        assert!(e.ends_with("still listed"), "{e}");
+        assert!(
+            c.calls().last().unwrap().starts_with("put_back"),
+            "{:?}",
+            c.calls()
+        );
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// Refusals of the whole-image way change nothing: a user with no save database yet, a PS4
+    /// save, and a console that can't change an owner (the answers from before it could).
+    #[test]
+    fn making_a_backup_theirs_is_refused_before_anything_changes() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip(&tmp, &[MAIN, STAR]);
+        let file = zip.file_name().unwrap().to_string_lossy().into_owned();
+        let c = Fake {
+            saves: vec![entry(A, "ps5")],
+            owner: true,
+            no_database: true,
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let e = restore_to_user(&c, T, &file, &zip, B).unwrap_err().msg;
+        assert!(e.contains("no saved data on this PS5 yet"), "{e}");
+        assert!(c.calls().is_empty());
+        let c = Fake {
+            saves: vec![entry(A, "ps5")],
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let e = restore_to_user(&c, T, &file, &zip, B).unwrap_err().msg;
+        assert_eq!(e, no_target_save(T));
+        assert!(c.calls().is_empty());
+        // A PS4 image starts with 0x01.
+        let ps4 = tmp.join("ps4");
+        std::fs::create_dir_all(ps4.join(T)).unwrap();
+        std::fs::write(ps4.join(T).join(MAIN), [1u8, 0, 0, 0]).unwrap();
+        std::fs::write(ps4.join(T).join(STAR), b"sealed").unwrap();
+        let zip4 = ps4.join(format!("{T}_user{A:08x}_2026-11-01_101500.zip"));
+        ps5upload_core::save_archive::zip_folder(&ps4, T, &zip4).unwrap();
+        let c = Fake {
+            saves: vec![entry(A, "ps5")],
+            owner: true,
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let e = restore_to_user(&c, T, &file, &zip4, B).unwrap_err().msg;
+        assert!(e.contains("PS4 save"), "{e}");
+        assert!(c.calls().is_empty());
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    #[test]
+    fn restore_to_user_refusals_change_nothing() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip(&tmp, &[MAIN, STAR]);
+        let file = zip.file_name().unwrap().to_string_lossy().into_owned();
+        let c = Fake::both(&[MAIN, STAR]);
+        assert!(restore_to_user(&c, T, &file, &zip, A)
+            .unwrap_err()
+            .msg
+            .contains("use Restore"));
+        let c = Fake {
+            running: true,
+            ..Fake::both(&[MAIN, STAR])
+        };
+        assert!(restore_to_user(&c, T, &file, &zip, B)
+            .unwrap_err()
+            .msg
+            .contains("is running"));
+        assert!(!c.wrote());
+        let c = Fake {
+            saves: vec![entry(A, "ps5")],
+            ..Fake::both(&[MAIN, STAR])
+        };
+        assert!(restore_to_user(&c, T, &file, &zip, B)
+            .unwrap_err()
+            .msg
+            .contains("Start the game once"));
+        assert!(!c.wrote());
+        // The target lacks a part the backup has.
+        let c = Fake::two_users(&[MAIN, STAR], &[MAIN]);
+        let e = restore_to_user(&c, T, &file, &zip, B).unwrap_err();
+        assert_eq!(e.missing, vec![STAR.to_string()]);
+        assert!(!c.wrote());
+        assert!(restore_to_user(&Fake::both(&[MAIN]), T, "x.zip", &zip, B).is_err());
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    #[test]
+    fn a_copy_to_another_console_stops_before_anything_changes_when_it_must() {
+        let from = Fake::two_users(&["sdimg_a"], &["sdimg_a"]);
+        // A game running on the console it goes to.
+        let mut to = Fake::two_users(&["sdimg_a"], &["sdimg_a"]);
+        to.running = true;
+        let e = copy_to_console(&from, &to, "PPSA01650", A, B).unwrap_err();
+        assert!(
+            e.msg.contains("running") || e.msg.contains("close"),
+            "{}",
+            e.msg
+        );
+        // A part of the save the user there hasn't got yet.
+        let to = Fake::two_users(&["sdimg_a"], &[]);
+        let e = copy_to_console(
+            &Fake::two_users(&["sdimg_a"], &["sdimg_a"]),
+            &to,
+            "PPSA01650",
+            A,
+            B,
+        )
+        .unwrap_err();
+        assert_eq!(e.missing, vec!["sdimg_a".to_string()]);
+        // Nobody there has a save of the game.
+        let mut to = Fake::two_users(&["sdimg_a"], &["sdimg_a"]);
+        to.saves.clear();
+        let e = copy_to_console(
+            &Fake::two_users(&["sdimg_a"], &["sdimg_a"]),
+            &to,
+            "PPSA01650",
+            A,
+            B,
+        )
+        .unwrap_err();
+        assert!(e.msg.contains("Start the game once"), "{}", e.msg);
+    }
+
+    /// Save sync asks first what a copy to another console would refuse, changing nothing: a
+    /// target with no save of the game, images the user there lacks with a helper that can't
+    /// make them theirs (#809), no backup place. With the images there, or a helper that can, it
+    /// may go.
+    #[test]
+    fn the_copy_check_says_what_a_copy_would_refuse_and_writes_nothing() {
+        let from = Fake::two_users(&["sdimg_a"], &["sdimg_a"]);
+        let to = Fake::two_users(&["sdimg_a"], &["sdimg_a"]);
+        copy_check(&from, &to, "PPSA01650", A, B).unwrap();
+        assert!(!to.wrote() && to.calls().is_empty());
+        let to = Fake::two_users(&["sdimg_a"], &[]);
+        assert_eq!(
+            copy_check(&from, &to, "PPSA01650", A, B)
+                .unwrap_err()
+                .missing,
+            vec!["sdimg_a".to_string()]
+        );
+        let to = Fake {
+            owner: true,
+            ..Fake::two_users(&["sdimg_a"], &[])
+        };
+        copy_check(&from, &to, "PPSA01650", A, B).unwrap();
+        let mut to = Fake::two_users(&["sdimg_a"], &["sdimg_a"]);
+        to.saves.clear();
+        assert!(copy_check(&from, &to, "PPSA01650", A, B)
+            .unwrap_err()
+            .msg
+            .contains("Start the game once"));
+        let to = Fake {
+            no_backup_dir: true,
+            ..Fake::two_users(&["sdimg_a"], &["sdimg_a"])
+        };
+        assert!(copy_check(&from, &to, "PPSA01650", A, B).is_err());
+        assert!(!to.wrote());
+    }
+
+    // The Witcher 3 names every save of its own: another user never has a slot of the same name.
+    const W_AUTO: &str = "sdimg_Auto.8559a.7ea54c00.4dd04c1";
+    const W_MANUAL: &str = "sdimg_Manual.53db9.7ea54c00.4f3261a";
+    const W_THEIRS: &str = "sdimg_Manual.11aa2.7ea54c00.5000001";
+
+    /// A copy into a user whose save has none of the source's slot names (The Witcher 3): the
+    /// source is backed up, and its images go into the target's folder whole and are made
+    /// theirs, the target's own save backed up first. Their slot of another name stays.
+    #[test]
+    fn a_copy_adds_the_slots_the_other_user_lacks_as_theirs() {
+        let tmp = make_temp_dir("copywhole").unwrap();
+        let c = Fake {
+            owner: true,
+            source_zip: Some(backup_zip(&tmp, &[W_AUTO, W_MANUAL])),
+            ..Fake::two_users(&[W_AUTO, W_MANUAL], &[W_THEIRS])
+        };
+        let d = copy_to_user(&c, &body(A, B)).unwrap();
+        assert_eq!(d.from, folder(A));
+        assert_eq!(d.to, folder(B));
+        assert_eq!(d.parts, vec![W_AUTO.to_string(), W_MANUAL.to_string()]);
+        assert_eq!(
+            c.calls(),
+            vec![
+                format!("back_up {} copysource", folder(A)),
+                format!("back_up {} beforecopy", folder(B)),
+                format!("put_added {}", folder(B)),
+                format!("owner {}/{W_AUTO}", folder(B)),
+                format!("owner {}/{W_MANUAL}", folder(B)),
+            ]
+        );
+        // Nothing was opened or filled: whole images, never the target's own slot.
+        assert!(c.replaced.borrow().is_empty());
+        assert!(!c.calls().iter().any(|x| x.contains(W_THEIRS)));
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// Some slots in common and some not: the whole save goes across (a game's slots go
+    /// together), the same names replaced, the rest added.
+    #[test]
+    fn a_copy_with_some_slots_in_common_sends_the_whole_save() {
+        let tmp = make_temp_dir("copywhole").unwrap();
+        let c = Fake {
+            owner: true,
+            source_zip: Some(backup_zip(&tmp, &[MAIN, STAR])),
+            ..Fake::two_users(&[MAIN, STAR], &[MAIN])
+        };
+        let d = copy_to_user(&c, &body(A, B)).unwrap();
+        assert_eq!(d.parts, vec![STAR.to_string(), MAIN.to_string()]);
+        let calls = c.calls();
+        assert_eq!(calls.iter().filter(|x| x.starts_with("owner ")).count(), 2);
+        assert!(calls.contains(&format!("back_up {} beforecopy", folder(B))));
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// A user with no save of the game gets the copy as theirs too; nothing of theirs to back up.
+    #[test]
+    fn a_copy_to_a_user_with_no_save_of_the_game_makes_it_theirs() {
+        let tmp = make_temp_dir("copywhole").unwrap();
+        let c = Fake {
+            saves: vec![entry(A, "ps5")],
+            owner: true,
+            source_zip: Some(backup_zip(&tmp, &[W_AUTO])),
+            ..Fake::two_users(&[W_AUTO], &[])
+        };
+        let d = copy_to_user(&c, &body(A, B)).unwrap();
+        assert_eq!(d.to, folder(B));
+        assert_eq!(
+            c.calls(),
+            vec![
+                format!("back_up {} copysource", folder(A)),
+                format!("put_added {}", folder(B)),
+                format!("owner {}/{W_AUTO}", folder(B)),
+            ]
+        );
+        // With no save database for them yet, refused before anything is put there.
+        let c = Fake {
+            saves: vec![entry(A, "ps5")],
+            owner: true,
+            no_database: true,
+            source_zip: Some(backup_zip(&tmp, &[W_AUTO])),
+            ..Fake::two_users(&[W_AUTO], &[])
+        };
+        let e = copy_to_user(&c, &body(A, B)).unwrap_err().msg;
+        assert!(e.contains("no saved data on this PS5 yet"), "{e}");
+        assert!(!c.calls().iter().any(|x| x.starts_with("put_")));
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// A failed change of owner during such a copy puts the target's save back.
+    #[test]
+    fn a_failed_whole_copy_puts_the_targets_save_back() {
+        let tmp = make_temp_dir("copywhole").unwrap();
+        let c = Fake {
+            owner: true,
+            fail_owner: Some(W_MANUAL.into()),
+            source_zip: Some(backup_zip(&tmp, &[W_AUTO, W_MANUAL])),
+            ..Fake::two_users(&[W_AUTO, W_MANUAL], &[W_THEIRS])
+        };
+        let e = copy_to_user(&c, &body(A, B)).unwrap_err().msg;
+        assert!(e.ends_with("The save there before was put back."), "{e}");
+        assert!(c.calls().last().unwrap().starts_with("put_back"));
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// The same names copy the old way: files into the target's images, no whole images.
+    #[test]
+    fn a_copy_with_every_slot_there_never_adds_images() {
+        let c = Fake {
+            owner: true,
+            ..Fake::both(&[W_AUTO, W_MANUAL])
+        };
+        copy_to_user(&c, &body(A, B)).unwrap();
+        let calls = c.calls();
+        assert!(!calls
+            .iter()
+            .any(|x| x.contains("copysource") || x.starts_with("owner ")));
+        assert_eq!(c.replaced.borrow().len(), 2);
+    }
+
+    /// Another console: the source backed up there, its images added and made theirs here.
+    #[test]
+    fn a_copy_to_another_console_adds_the_slots_the_user_there_lacks() {
+        let tmp = make_temp_dir("copywhole").unwrap();
+        let from = Fake {
+            source_zip: Some(backup_zip(&tmp, &[W_AUTO])),
+            ..Fake::two_users(&[W_AUTO], &[])
+        };
+        let to = Fake {
+            owner: true,
+            ..Fake::two_users(&[], &[W_THEIRS])
+        };
+        let d = copy_to_console(&from, &to, T, A, B).unwrap();
+        assert_eq!(d.from, folder(A));
+        assert_eq!(
+            from.calls(),
+            vec![format!("back_up {} copysource", folder(A))]
+        );
+        assert_eq!(
+            to.calls(),
+            vec![
+                format!("back_up {} beforecopy", folder(B)),
+                format!("put_added {}", folder(B)),
+                format!("owner {}/{W_AUTO}", folder(B)),
+            ]
+        );
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// A save file holds decrypted files, which only go into a slot the user has: the refusal
+    /// says so, and what to use for a game that names every save its own way.
+    #[test]
+    fn a_save_file_missing_a_slot_says_what_to_use_instead() {
+        let zip = shared_zip(&[W_MANUAL]);
+        let c = Fake {
+            owner: true,
+            ..Fake::two_users(&[W_MANUAL], &[W_THEIRS])
+        };
+        let e = import(&c, &folder(B), B, &zip, None, None).unwrap_err();
+        assert_eq!(e.missing, vec![W_MANUAL.to_string()]);
+        assert!(
+            e.msg.contains("a save file can only go into save slots")
+                && e.msg.contains("use Copy to another user"),
+            "{}",
+            e.msg
+        );
+        assert!(!c.wrote());
+    }
+}

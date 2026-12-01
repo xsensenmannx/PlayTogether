@@ -1,0 +1,1908 @@
+name: ci
+
+# Runs on every push to main, every PR and every merge-queue entry. No user-controlled inputs
+# interpolate into shell commands anywhere in this file — all `run:`
+# blocks use static strings only.
+#
+# Lanes: a PR (and a merge-queue entry) runs only the jobs its change can affect. The `changes`
+# job below lists the changed paths and .github/scripts/ci-changes.mjs maps them to lanes (a path
+# it has no rule for runs everything, and so does any change to a workflow, a lockfile, VERSION
+# or a submodule). Pushes to main and manual runs always run every lane. `PR gate` stays the one
+# check to require: .github/scripts/pr-gate.mjs passes a skipped job only when its lane was off.
+
+on:
+  push:
+    branches: [main]
+    # Explicitly *not* tags — tag pushes are the release workflow's
+    # trigger. Leaving this list out would inherit the "all refs"
+    # default and double-fire on `vX.Y.Z` tags that point at HEAD,
+    # wasting a full CI run on a commit the release workflow is
+    # already validating end-to-end.
+    tags-ignore: ['**']
+  pull_request:
+  # GitHub's merge queue (off until the main ruleset turns it on; RELEASING.md says how). The
+  # queue waits for `PR gate` on the commit it is about to put on main.
+  merge_group:
+  workflow_dispatch:
+  # Nightly: the coverage reports, and nothing else (every other job, the PR gate included, is
+  # off on `schedule`). release-ci-verdict.mjs ignores these runs: a run that only made a report
+  # says nothing about the commit.
+  schedule:
+    - cron: "41 6 * * *"
+
+# One concurrency group per ref: if you push twice in a row (e.g.
+# CHANGELOG typo fix on main), the first run cancels instead of
+# keeping two redundant jobs alive. The nightly coverage run has its own group, so it neither
+# cancels nor is cancelled by main's push runs.
+concurrency:
+  group: ci-${{ github.ref }}${{ github.event_name == 'schedule' && '-nightly' || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # No incremental artifacts in CI: they only pay off when the same tree is
+  # rebuilt on one machine, and here every job starts from a cache saved by a
+  # different commit. They were a large share of the 1-3 GiB per-job caches
+  # (restores took 190-200 s on the test, desktop and android jobs) and the
+  # repository sat at the 10 GiB cache cap, evicting the lint/test/ctest
+  # caches so those jobs compiled cold. Same code, same tests, same flags
+  # otherwise (the profiles in engine/Cargo.toml still apply).
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────
+  # Which lanes this change needs (see the note at the top). Sparse and shallow: it only needs
+  # the change list, which git reads from the commits' trees.
+  # ─────────────────────────────────────────────────────────────────────
+  changes:
+    name: changes (which jobs this change needs)
+    # Off on the nightly schedule, and with it every job that needs it.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      engine: ${{ steps.lanes.outputs.engine }}
+      hub: ${{ steps.lanes.outputs.hub }}
+      hub_only: ${{ steps.lanes.outputs.hub_only }}
+      ctest: ${{ steps.lanes.outputs.ctest }}
+      payload: ${{ steps.lanes.outputs.payload }}
+      client: ${{ steps.lanes.outputs.client }}
+      docs: ${{ steps.lanes.outputs.docs }}
+      docs_only: ${{ steps.lanes.outputs.docs_only }}
+      desktop: ${{ steps.lanes.outputs.desktop }}
+      android: ${{ steps.lanes.outputs.android }}
+      scripts: ${{ steps.lanes.outputs.scripts }}
+      play: ${{ steps.lanes.outputs.play }}
+      all: ${{ steps.lanes.outputs.all }}
+    steps:
+      # A PR run checks out the PR's merge commit: its first parent is the base it merges into,
+      # so HEAD^1..HEAD is exactly what the PR changes there.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: .github/scripts
+
+      - name: List the changed paths and pick the lanes
+        id: lanes
+        env:
+          EVENT: ${{ github.event_name }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          classify() { node .github/scripts/ci-changes.mjs "$@" >> "$GITHUB_OUTPUT"; }
+          case "$EVENT" in
+            pull_request)
+              # --no-renames: a move lists both the old path and the new one.
+              files="$(git diff --no-renames --name-only HEAD^1 HEAD)" || files=""
+              ;;
+            merge_group)
+              # Everything ahead of main in this queue entry (earlier entries included).
+              files=""
+              if git fetch --no-tags --quiet --depth=1 origin "$QUEUE_BASE"; then
+                files="$(git diff --no-renames --name-only "$QUEUE_BASE" HEAD)" || files=""
+              fi
+              ;;
+            *)
+              echo "$EVENT: every lane"
+              classify --all
+              exit 0
+              ;;
+          esac
+          # An empty list (a diff that failed) runs every lane: ci-changes.mjs treats it so.
+          printf '%s\n' "$files" | sed 's/^/changed: /'
+          printf '%s\n' "$files" | classify
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Version sync gate. VERSION (repo root) is the canonical source of
+  # truth; downstream files (payload config.h, Tauri conf, Cargo.toml,
+  # package manifests) must all match it. Runs first because if this
+  # fails there's no point burning cycles on clippy/tests for a release
+  # that would ship with mismatched version strings on the payload
+  # binary vs the desktop bundle.
+  # ─────────────────────────────────────────────────────────────────────
+  version-sync:
+    name: version sync (VERSION is canonical)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          # Always the newest 22.x (security releases; the runner image can lag).
+          check-latest: true
+      - name: Verify downstream files match VERSION
+        run: node scripts/update-version.js --check
+      # PS5Upload Play's contentVersion is this version in the PS5's form (13.0.0 -> 13.000.000).
+      # The built zip is checked in the play-app job.
+      - name: PS5Upload Play carries this version
+        run: node scripts/check-play-version.mjs
+      - name: Website translations (every language has every string and its screenshots)
+        run: node scripts/site-i18n.mjs
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Rust workspace (engine, core, AVA1 crates). Format, clippy, tests.
+  # Gates PRs that touch any Rust code.
+  # ─────────────────────────────────────────────────────────────────────
+  rust-engine:
+    name: rust (engine workspace)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      # Keyed by what it holds: rustc and the locked registry/git crates (a release's version bump
+      # keeps the key). Restored on every run; saved only by a push to main whose exact key
+      # missed, without our own crates' output (.github/scripts/cargo-cache.mjs; RELEASING.md
+      # "CI caches"). A PR reads main's and saves nothing.
+      - name: Cargo cache key
+        id: cache-key
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs key engine/Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ runner.os }}-engine-lint-${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ runner.os }}-engine-lint-${{ steps.cache-key.outputs.rust }}-
+
+      - name: cargo fmt
+        working-directory: engine
+        run: cargo fmt --all -- --check
+
+      # --locked: Cargo.lock must already satisfy every Cargo.toml. Two green
+      # PRs that each touched the lockfile squash-merged into a main where
+      # Cargo.toml asked for a version the lock did not have; nothing here
+      # noticed because cargo quietly re-resolved. Costs nothing on a good tree.
+      - name: cargo clippy
+        working-directory: engine
+        run: cargo clippy --locked --workspace -- -D warnings
+
+      # The hub's container builds from its own lock, pruned from engine/Cargo.lock. A change to
+      # the engine's lock that leaves it behind fails the hub's `cargo build --locked` only at
+      # deploy time. Checked here too because the hub's own job is skipped when this lane runs.
+      - name: The hub's deploy lock matches the engine's
+        env:
+          HUB_LOCK_ONLINE: "1"
+        run: |
+          sh engine/crates/ps5upload-hub/deploy/refresh-lock.sh
+          if ! git diff --exit-code -- engine/crates/ps5upload-hub/deploy/Cargo.lock; then
+            echo "::error::engine/crates/ps5upload-hub/deploy/Cargo.lock is stale. Run: sh engine/crates/ps5upload-hub/deploy/refresh-lock.sh"
+            exit 1
+          fi
+
+      # UnRAR is GPL-incompatible and the engine carries third-party GPL/AGPL code, so only
+      # the separate ps5upload-unrar program may link it (LICENSES/UnRAR-exception.md).
+      - name: UnRAR stays out of the engine
+        working-directory: engine
+        run: |
+          set -euo pipefail
+          # The trees first, each on its own line: piped straight into grep, a `cargo tree` that
+          # failed printed nothing, grep matched nothing, and the check passed without looking.
+          engine_tree="$(cargo tree --locked -p ps5upload-engine --target all -e normal,build)"
+          unrar_tree="$(cargo tree --locked -p ps5upload-unrar --target all -e normal,build)"
+          if ! grep -q 'ps5upload-engine v' <<< "$engine_tree" || ! grep -Eq ' unrar(_sys)? v' <<< "$unrar_tree"; then
+            echo "::error::cargo tree did not print the trees this check reads (the engine's own line, and unrar under ps5upload-unrar)"
+            exit 1
+          fi
+          if grep -E ' unrar(_sys)? v' <<< "$engine_tree"; then
+            echo "::error::ps5upload-engine links unrar; RAR must go through ps5upload-unrar"
+            exit 1
+          fi
+          if grep -E 'ps5upload-(core|fpkg|ava1|engine) v' <<< "$unrar_tree"; then
+            echo "::error::ps5upload-unrar must hold only ps5upload's own code and UnRAR"
+            exit 1
+          fi
+
+      # The webui feature (rust-embed + static serving) is only enabled
+      # in the Docker webui build, not the default workspace clippy/test
+      # above. Compile-check it here so a broken #[cfg(feature = "webui")]
+      # branch doesn't slip through CI and only surface at Docker build
+      # time (as happened in 4.1.0). Full test/lint of the feature isn't
+      # needed — a type-check catches the class of bug we're guarding.
+      #
+      # rust-embed's #[derive(RustEmbed)] #[folder = "webui/"] requires
+      # the directory to exist at compile time — without it the macro
+      # generates no impl and WebAssets::get fails (E0599). The real
+      # content is the Vite build output (client/dist/) and is only
+      # copied in by Dockerfile.webui; here we create a stub with a
+      # dummy index.html so the derive macro is satisfied.
+      - name: create webui stub for rust-embed
+        working-directory: engine/crates/ps5upload-engine
+        run: mkdir -p webui && echo '<!DOCTYPE html><title>stub</title>' > webui/index.html
+      - name: cargo check (webui feature)
+        working-directory: engine
+        run: cargo check -p ps5upload-engine --features webui
+
+      - name: Drop our own crates' build output before caching
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs prune engine/Cargo.lock engine/target
+
+      - name: Save cargo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # The workspace's tests, in two legs that run side by side: the engine crate (and the
+  # integration suite built on it) is about half of the time, everything else the other half.
+  # Together they are `cargo test --workspace --exclude ps5upload-ctest`; a crate added later lands
+  # in `libs` without anyone listing it.
+  rust-engine-tests:
+    name: rust tests (${{ matrix.part }})
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: engine
+            select: -p ps5upload-engine -p ps5upload-tests
+          - part: libs
+            select: --workspace --exclude ps5upload-ctest --exclude ps5upload-engine --exclude ps5upload-tests
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      # Keyed by what it holds: rustc and the locked registry/git crates (a release's version bump
+      # keeps the key). Restored on every run; saved only by a push to main whose exact key
+      # missed, without our own crates' output (.github/scripts/cargo-cache.mjs; RELEASING.md
+      # "CI caches"). A PR reads main's and saves nothing.
+      - name: Cargo cache key
+        id: cache-key
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs key engine/Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ runner.os }}-engine-test-${{ matrix.part }}-${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ runner.os }}-engine-test-${{ matrix.part }}-${{ steps.cache-key.outputs.rust }}-
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        with:
+          tool: cargo-nextest
+
+      # The RAR tests (ps5upload-core, ps5upload-ava1, ps5upload-tests) start the separate
+      # ps5upload-unrar program from target/debug; the `engine` leg does not select it.
+      - name: Build the RAR helper (ps5upload-unrar)
+        working-directory: engine
+        run: cargo build -p ps5upload-unrar
+
+      # The tests run with the temp folder pointed at an empty folder of this job's own, and a
+      # step after them fails if they left anything there: tests that never removed their scratch
+      # folders once filled a developer's temp folder with 38 GB (scripts/check-test-tmp-leaks.sh).
+      - name: Empty temp folder for the tests
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/test-tmp"
+          echo "TEST_TMP=$RUNNER_TEMP/test-tmp" >> "$GITHUB_ENV"
+
+      # nextest runs the test binaries side by side (cargo test runs them one at a time, and most
+      # of these sit in network sleeps); doctests, which nextest does not run, follow separately.
+      # Timing-sensitive binaries are serialized by engine/.config/nextest.toml.
+      # Bounded per step: a hung test fails here in minutes instead of holding the job.
+      # Built first with the usual temp folder: only what the tests leave is checked.
+      - name: cargo nextest
+        working-directory: engine
+        timeout-minutes: 25
+        env:
+          RUST_BACKTRACE: 1
+        run: |
+          cargo nextest run --profile ci --no-run ${{ matrix.select }}
+          TMPDIR="$TEST_TMP" cargo nextest run --profile ci ${{ matrix.select }}
+
+      # After the main run and with its exact package set (matrix.select), so nothing recompiles:
+      # a `cargo test -p ps5upload-engine` here first built the engine a second time. --no-capture
+      # also lifts nextest's slow-test timeout, as the old --nocapture run had none.
+      - name: Check SMB moves against a writable Samba share
+        if: matrix.part == 'engine'
+        working-directory: engine
+        env:
+          PS5UPLOAD_SAMBA_TEST: 127.0.0.1:1445
+          PS5UPLOAD_SAMBA_USER: runner
+          PS5UPLOAD_SAMBA_PASS: ci-smb-fixture-only
+        run: |
+          # Bounded and retried (scripts/ci-apt.sh): a stalled mirror would otherwise hold this
+          # step until the job dies.
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" --no-install-recommends samba samba-vfs-modules attr
+          printf 'ci-smb-fixture-only\nci-smb-fixture-only\n' | sudo smbpasswd -a -s runner
+          share=$(mktemp -d /tmp/ps5upload-smb-XXXXXX)
+          chmod 777 "$share"
+          mkdir -p "$share/data/w/game/sce_sys" "$share/data/w/PS5" "$share/run"
+          printf 'a' > "$share/data/w/a"
+          printf 'bb' > "$share/data/w/b"
+          printf '{"titleId":"PPSA12385"}' > "$share/data/w/game/sce_sys/param.json"
+          printf 'SMB contract fixture\n' > "$share/data/readme.txt"
+          chmod -R a+rwX "$share/data"
+          setfattr -n 'user.DosStream.apple.provenance:$DATA' -v 'fixture' "$share/data/w/game"
+          cat > "$share/smb.conf" <<EOF
+          [global]
+          server role = standalone server
+          pid directory = $share/run
+          smb ports = 1445
+          interfaces = 127.0.0.1
+          bind interfaces only = yes
+          log file = $share/samba.log
+          log level = 3
+          vfs objects = catia fruit streams_xattr
+          fruit:metadata = stream
+          fruit:posix_rename = yes
+          [games]
+          path = $share/data
+          valid users = runner
+          guest ok = no
+          read only = no
+          force user = runner
+          EOF
+          sudo smbd -D -s "$share/smb.conf"
+          trap 'sudo pkill -F "$share/run/smbd.pid" || true; sudo rm -rf "$share"' EXIT
+          for _ in $(seq 1 20); do
+            if (echo > /dev/tcp/127.0.0.1/1445) 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if ! (echo > /dev/tcp/127.0.0.1/1445) 2>/dev/null; then
+            sudo cat "$share/samba.log" || true
+            exit 1
+          fi
+          if ! cargo nextest run --profile ci ${{ matrix.select }} --run-ignored only --no-capture -E 'test(smb_meets_the_remote_contract)'; then
+            sudo find "$share/data" -maxdepth 3 -printf '%M %u %g %p\n'
+            sudo tail -n 250 "$share/samba.log"
+            exit 1
+          fi
+
+      - name: cargo test --doc
+        working-directory: engine
+        timeout-minutes: 10
+        run: TMPDIR="$TEST_TMP" cargo test --doc ${{ matrix.select }}
+
+      - name: Tests left nothing in the temp folder
+        shell: bash
+        run: scripts/check-test-tmp-leaks.sh --check "$TEST_TMP"
+
+      # target/tmp is CARGO_TARGET_TMPDIR, test scratch space, not build output. The UFS2 writer
+      # tests leave sparse images there, one of them 68 GB apparent (lastcg.ffpkg): tar stored it
+      # as 68 GB of zeros and every restore wrote them all back, 200-400 s of the libs job's
+      # restore (the download itself took 14 s). The tests recreate what they need. The prune
+      # drops it, and our own crates' test binaries (most of the old 3.3 GB engine cache).
+      - name: Drop test scratch files and our own crates' build output before caching
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs prune engine/Cargo.lock engine/target
+
+      - name: Save cargo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # Go live and the live feed against a real ffmpeg: the run loop's reconnects, a site failing
+  # beside another, the stream endpoint read over HTTP. `#[ignore]`d elsewhere because they need
+  # ffmpeg/ffprobe (libx264, libx265, libopus) on PATH and take real time; one at a time because
+  # they set the global session and fixed local RTMP ports. Nothing plays sound; output goes to
+  # files. Restores the engine test leg's cache and saves none of its own.
+  rust-golive:
+    name: rust tests (go live, ffmpeg)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Cargo cache key
+        id: cache-key
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs key engine/Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ runner.os }}-engine-test-engine-${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ runner.os }}-engine-test-engine-${{ steps.cache-key.outputs.rust }}-
+
+      # The build the app itself downloads (ffmpeg_tool.rs PINS, linux x86_64): apt's 6.1.1 reports
+      # differently, and what ships is what must pass.
+      - name: Install the pinned ffmpeg
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          url="$(grep -A3 'os: "linux"' engine/crates/ps5upload-engine/src/ffmpeg_tool.rs | grep -A2 'arch: "x86_64"' | sed -n 's/.*url: "\(.*\)",/\1/p')"
+          sum="$(grep -A4 'os: "linux"' engine/crates/ps5upload-engine/src/ffmpeg_tool.rs | grep -A3 'arch: "x86_64"' | sed -n 's/.*sha256: "\(.*\)",/\1/p')"
+          test -n "$url" && test -n "$sum"
+          curl -fsSL --retry 3 --retry-delay 15 --connect-timeout 20 -o "$RUNNER_TEMP/ffmpeg.tar.xz" "$url"
+          echo "$sum  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          tar -xJf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
+          echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/ffmpeg/lib" >> "$GITHUB_ENV"
+          LD_LIBRARY_PATH="$RUNNER_TEMP/ffmpeg/lib" "$RUNNER_TEMP/ffmpeg/bin/ffmpeg" -hide_banner -version | head -1
+
+      - name: cargo test (ignored, ffmpeg)
+        working-directory: engine
+        timeout-minutes: 20
+        env:
+          RUST_BACKTRACE: 1
+        run: cargo test -p ps5upload-engine --lib -- --ignored --test-threads 1 rp_golive live_feed ffmpeg_makes_a_picture_of_a_keyframe ffmpeg_says_why_garbage_makes_no_picture ffmpeg_makes_a_frame_for_a_session_with_no_page
+
+  # The Play Together hub when it is the only Rust that changed: it depends on no workspace crate
+  # and none on it, so its own format, lint and tests are the whole check. When the engine lane
+  # runs, `rust tests (libs)` tests the hub with everything else and this job is skipped.
+  rust-hub:
+    name: rust hub (format, clippy, tests)
+    needs: changes
+    if: needs.changes.outputs.hub_only == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      # The libs test leg's cache, read only: it already holds the hub's dependencies.
+      - name: Cargo cache key
+        id: cache-key
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs key engine/Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ runner.os }}-engine-test-libs-${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ runner.os }}-engine-test-libs-${{ steps.cache-key.outputs.rust }}-
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        with:
+          tool: cargo-nextest
+
+      - name: cargo fmt
+        working-directory: engine
+        run: cargo fmt -p ps5upload-hub -- --check
+
+      - name: cargo clippy
+        working-directory: engine
+        run: cargo clippy --locked -p ps5upload-hub --all-targets -- -D warnings
+
+      - name: cargo nextest
+        working-directory: engine
+        timeout-minutes: 10
+        env:
+          RUST_BACKTRACE: 1
+        run: cargo nextest run --profile ci -p ps5upload-hub
+
+      - name: cargo test --doc
+        working-directory: engine
+        timeout-minutes: 5
+        run: cargo test --doc -p ps5upload-hub
+
+      # After the cargo steps: the refresh resolves offline, from the crates they fetched.
+      - name: The hub's deploy lock matches the engine's
+        run: |
+          sh engine/crates/ps5upload-hub/deploy/refresh-lock.sh
+          if ! git diff --exit-code -- engine/crates/ps5upload-hub/deploy/Cargo.lock; then
+            echo "::error::engine/crates/ps5upload-hub/deploy/Cargo.lock is stale. Run: sh engine/crates/ps5upload-hub/deploy/refresh-lock.sh"
+            exit 1
+          fi
+
+      # The image Fly.io builds from this crate: nothing else builds the Dockerfile, so a broken
+      # one would show only at deploy. Built, never pushed.
+      - name: Build the hub image
+        timeout-minutes: 15
+        run: docker build -t ps5upload-hub:ci engine/crates/ps5upload-hub
+
+  # The C interop suite. The C server and the data layer are process-wide singletons, so the
+  # suite runs one test at a time: a test that holds the server cannot starve the others. That
+  # rule holds inside one machine, so the test files are dealt across two machines, each still
+  # running its share one at a time.
+  rust-ctest:
+    name: rust (payload C over AVA1 ${{ matrix.shard }}/2)
+    needs: changes
+    if: needs.changes.outputs.ctest == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      # Keyed by what it holds: rustc and the locked registry/git crates (a release's version bump
+      # keeps the key). Restored on every run; saved only by a push to main whose exact key
+      # missed, without our own crates' output (.github/scripts/cargo-cache.mjs; RELEASING.md
+      # "CI caches"). A PR reads main's and saves nothing.
+      - name: Cargo cache key
+        id: cache-key
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs key engine/Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ runner.os }}-engine-ctest-${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ runner.os }}-engine-ctest-${{ steps.cache-key.outputs.rust }}-
+
+      - name: cargo test (payload C over AVA1, serial)
+        working-directory: engine
+        timeout-minutes: 25
+        env:
+          RUST_BACKTRACE: 1
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # Every test file is dealt to one of the two shards, longest first by measured time
+          # (.github/scripts/ctest-shard.py; round-robin by name left one shard ~70 s longer than
+          # the rest). A file added later is picked up by one of the two without being listed.
+          args=$(python3 ../.github/scripts/ctest-shard.py "$SHARD" 2) || exit 1
+          mapfile -t args <<< "$args"
+          cargo test -p ps5upload-ctest "${args[@]}" -- --test-threads=1
+
+      # Shard 1 saves: both shards build the same set under the same key.
+      - name: Drop our own crates' build output before caching
+        if: matrix.shard == 1 &&github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs prune engine/Cargo.lock engine/target
+
+      - name: Save cargo cache
+        if: matrix.shard == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # ─────────────────────────────────────────────────────────────────────
+  # AVA1 itself (the protocol library, its fuzzers and its own C interop suite) is tested in
+  # github.com/phantomptr/ava1, checked out here as third_party/ava1. Here: the app's side of it.
+  # ─────────────────────────────────────────────────────────────────────
+  ava1:
+    name: ava1 (app schema, no FTX2)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: The app's AVA1 codecs match protocol/ps5upload-ava1/app.toml
+        run: make ava1-app-gen ARGS=--check
+
+      - name: The ava1 crate pin matches the third_party/ava1 submodule
+        run: make ava1-version-check
+
+      - name: No FTX2 or ports 9113/9114 in the repository
+        run: make check-no-ftx2
+
+  # ─────────────────────────────────────────────────────────────────────
+  # AVA1 sanitizers (review 009 #2a): the whole ctest suite, i.e. every console C path the host can run,
+  # with ASan + UBSan (+ LSan on Linux) on every C unit. A leak, use-after-free, overflow or UB in the
+  # payload C fails here instead of on a console with no debugger. Slow on purpose.
+  # engine/crates/ps5upload-ctest/lsan.supp lists the tests that exit on purpose, each with its reason.
+  # ─────────────────────────────────────────────────────────────────────
+  ava1-ctest-sanitize:
+    name: ps5upload-ctest (ASan + UBSan)
+    needs: changes
+    if: needs.changes.outputs.ctest == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Two shards, test files dealt exactly like rust-ctest (by measured time): the serial
+    # sanitized run was ~15 min on one runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Install clang + sanitizer runtimes
+        timeout-minutes: 20
+        run: bash scripts/ci-apt.sh clang libclang-rt-18-dev
+
+      # Keyed by what it holds: rustc and the locked registry/git crates (a release's version bump
+      # keeps the key). Restored on every run; saved only by a push to main whose exact key
+      # missed, without our own crates' output (.github/scripts/cargo-cache.mjs; RELEASING.md
+      # "CI caches"). A PR reads main's and saves nothing.
+      - name: Cargo cache key
+        id: cache-key
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs key engine/Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ runner.os }}-ava1-san-${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ runner.os }}-ava1-san-${{ steps.cache-key.outputs.rust }}-
+
+      - name: cargo test -p ps5upload-ctest (sanitized, serial)
+        working-directory: engine
+        env:
+          CC: clang
+          AVA1_CTEST_SANITIZE: '1'
+          RUSTFLAGS: -Clinker=clang
+          ASAN_OPTIONS: detect_leaks=1
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/engine/crates/ps5upload-ctest/lsan.supp:print_suppressions=0
+          RUST_BACKTRACE: 1
+          SHARD: ${{ matrix.shard }}
+        run: |
+          args=$(python3 ../.github/scripts/ctest-shard.py "$SHARD" 2) || exit 1
+          mapfile -t args <<< "$args"
+          cargo test -p ps5upload-ctest "${args[@]}" -- --test-threads=1
+
+      # Shard 1 saves: both shards build the same set under the same key.
+      - name: Drop our own crates' build output before caching
+        if: matrix.shard == 1 &&github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs prune engine/Cargo.lock engine/target
+
+      - name: Save cargo cache
+        if: matrix.shard == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Engine/core target portability. This is intentionally separate from
+  # the full release matrix: PRs get a fast compile-only signal that the
+  # host-side engine code still type-checks for the OS/arch combinations
+  # we ship, while publish.yml remains the authoritative bundle builder.
+  # ─────────────────────────────────────────────────────────────────────
+  rust-engine-targets:
+    name: rust engine target (${{ matrix.targets }})
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu
+            target_args: --target x86_64-unknown-linux-gnu
+          # Native arm64 runner — cross-compiling to aarch64 from x86_64
+          # ubuntu-24.04 fails because blake3's NEON SIMD path needs
+          # aarch64-linux-gnu-gcc (not preinstalled, and bringing it in
+          # would mean threading TARGET_CC env vars through every step).
+          # Matches publish.yml's arm64 build leg.
+          - os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-gnu
+            target_args: --target aarch64-unknown-linux-gnu
+          # Both macOS targets on one runner, checked by one cargo invocation: they share the
+          # host-side build scripts and proc macros, and one job instead of two takes one of the
+          # 5 concurrent macOS runners this ~30-job workflow queues for. Windows keeps one target
+          # per job: two targets in one run failed there with "can't find crate for `core`".
+          - os: macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            target_args: --target aarch64-apple-darwin --target x86_64-apple-darwin
+          - os: windows-2022
+            targets: x86_64-pc-windows-msvc
+            target_args: --target x86_64-pc-windows-msvc
+          - os: windows-2022
+            targets: aarch64-pc-windows-msvc
+            target_args: --target aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    # The runner's default shell (PowerShell on Windows): under Git Bash, cargo there did not see
+    # the target rustup had just added ("can't find crate for `core`").
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.targets }}
+
+      # Compile cache (the same steps as publish.yml's release builds): this job had no cache
+      # and compiled every dependency from scratch for each target. Written only from main,
+      # like the cargo caches above (a PR's own entries would be visible to that PR alone);
+      # a PR reads main's. A cache sccache cannot reach is a miss, never a failed build.
+      - name: Install sccache
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        with:
+          tool: sccache@0.18.0
+
+      - name: Point sccache at the Actions cache
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+        with:
+          script: |
+            core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+            // The v2 cache service (the only one GitHub runs now); without this sccache's
+            // backend speaks v1, and every read misses and every write fails.
+            core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'on');
+            core.exportVariable('SCCACHE_ERROR_LOG', `${process.env.RUNNER_TEMP}/sccache.log`);
+            core.exportVariable('SCCACHE_LOG', 'warn');
+            core.exportVariable('SCCACHE_GHA_ENABLED', 'true');
+            core.exportVariable('SCCACHE_GHA_RW_MODE', process.env.RW_MODE);
+            core.exportVariable('SCCACHE_IGNORE_SERVER_IO_ERROR', '1');
+            core.exportVariable('SCCACHE_IDLE_TIMEOUT', '0');
+
+      - name: Start sccache
+        shell: bash
+        # Not on Windows: since Rust 1.100's build-dir layout rustc gets one -L per dependency,
+        # and sccache 0.18 starts rustc with the whole line, past Windows' limit (os error 206).
+        # Cargo alone passes it in a response file. Turn back on once sccache does the same.
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            echo "::notice::sccache is off on Windows (Rust 1.100 command lines are too long for it)"
+          elif sccache --start-server; then
+            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          else
+            echo "::warning::sccache did not start; building without the compile cache"
+          fi
+
+      - name: cargo check core
+        run: cargo check -p ps5upload-core ${{ matrix.target_args }}
+
+      - name: cargo check engine
+        run: cargo check -p ps5upload-engine ${{ matrix.target_args }}
+
+      # The RAR helper ships next to the engine on every desktop target. Built, not only
+      # checked: a check never links, and on Windows UnRAR needs advapi32 at link time (9.0.0's
+      # first release build failed there).
+      - name: cargo build RAR helper
+        run: cargo build -p ps5upload-unrar ${{ matrix.target_args }}
+
+      - name: Compile cache stats
+        if: always()
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          tail -n 20 "$RUNNER_TEMP/sccache.log" 2>/dev/null || true
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Rust desktop shell (client/src-tauri). Uses its own workspace so
+  # it doesn't share target/ with the engine. Tauri pulls heavy
+  # system deps on Linux (webkit/gtk), so we cache aggressively.
+  # ─────────────────────────────────────────────────────────────────────
+  rust-desktop:
+    name: rust desktop (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      # Formatting is platform-independent, so gate it on one runner
+      # rather than paying for it three times. This job previously
+      # installed clippy ONLY, so client/src-tauri was never format-
+      # gated at all while the engine workspace was — six files had
+      # quietly drifted by 5.1.1.
+      - name: cargo fmt
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: client/src-tauri
+        run: cargo fmt --all -- --check
+
+      # Bounded + retried for the same reason as publish.yml's copy: a
+      # stalled apt mirror once burned a whole 45-minute job budget there.
+      # scripts/ci-apt.sh downloads on a 4-minute clock, three times at most, and
+      # leaves the Azure mirror after a failed try; the step's own timeout sits
+      # above all three.
+      - name: Install Tauri Linux deps
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          bash scripts/ci-apt.sh \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libasound2-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            patchelf \
+            build-essential \
+            clang \
+            libclang-dev
+
+      # Keyed by what it holds: rustc and the locked registry/git crates (a release's version bump
+      # keeps the key). Restored on every run; saved only by a push to main whose exact key
+      # missed, without our own crates' output (.github/scripts/cargo-cache.mjs; RELEASING.md
+      # "CI caches"). A PR reads main's and saves nothing.
+      - name: Cargo cache key
+        id: cache-key
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs key client/src-tauri/Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            client/src-tauri/target
+          key: ${{ runner.os }}-desktop-${{ matrix.os }}-${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ runner.os }}-desktop-${{ matrix.os }}-${{ steps.cache-key.outputs.rust }}-
+
+      # tauri.conf.json bundles two out-of-tree resources: the PS5
+      # payload (ps5upload.elf.gz) and the engine sidecar binary.
+      # cargo check parses those resource paths and errors out if
+      # anything is missing, long before any code compiles. Stub the
+      # payload .gz and the engine binary (see the next step).
+      #
+      # The stub is a *fake ELF* (ELF magic + 200 KB of zeros, gzipped),
+      # not an empty gzip: `cargo test` runs probes.rs::
+      # embedded_payload_decompresses_to_elf, which gunzips the embedded
+      # payload and asserts ELF magic + >100 KB. That test guards the
+      # "Send payload" decode path (an empty stub once shipped on mobile
+      # and broke it). The real ~1 MB payload is built + embedded by the
+      # `payload` job here and by publish.yml for releases; this fake one
+      # only has to satisfy the decode plumbing.
+      - name: Stub payload resource
+        shell: bash
+        run: |
+          mkdir -p payload
+          { printf '\x7fELF'; head -c 204800 /dev/zero; } > payload/ps5upload.elf
+          gzip -nf payload/ps5upload.elf   # -> payload/ps5upload.elf.gz
+
+      # The desktop shell only include_bytes! the engine binary (it is extracted and started at
+      # run time, which no test here does), so a placeholder at the same path is enough. The real
+      # engine is built and checked by the rust-engine jobs; releases build it in publish.yml.
+      # Building it here cost 4-9 min per OS.
+      - name: Stub engine sidecar (needed as a Tauri resource)
+        shell: bash
+        run: |
+          mkdir -p engine/target/release
+          exe=engine/target/release/ps5upload-engine
+          helper=engine/target/release/ps5upload-unrar
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; helper="$helper.exe"; fi
+          printf 'engine stub for CI\n' > "$exe"
+          # The RAR helper is embedded next to the engine the same way (build.rs).
+          printf 'unrar helper stub for CI\n' > "$helper"
+
+      # No separate `cargo check --all-targets`: clippy --all-targets type-checks the same code.
+      # --locked for the same reason as the engine workspace's clippy step.
+      - name: cargo clippy
+        working-directory: client/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # See the engine job: only the separate ps5upload-unrar program may link UnRAR.
+      - name: UnRAR stays out of the desktop app
+        working-directory: client/src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The tree first: inside `if cargo tree | grep`, a cargo tree that failed just made the
+          # condition false (pipefail does not apply to an `if`), and the check passed unread.
+          tree="$(cargo tree --locked --target all -e normal,build)"
+          if ! grep -q 'ps5upload-core v' <<< "$tree"; then
+            echo "::error::cargo tree did not print the desktop app's tree (no ps5upload-core in it)"
+            exit 1
+          fi
+          if grep -E ' unrar(_sys)? v' <<< "$tree"; then
+            echo "::error::the desktop app links unrar; RAR must go through ps5upload-unrar"
+            exit 1
+          fi
+
+      - name: cargo test
+        working-directory: client/src-tauri
+        env:
+          RUST_BACKTRACE: 1
+        run: cargo test
+
+      - name: Drop our own crates' build output before caching
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs prune client/src-tauri/Cargo.lock client/src-tauri/target
+
+      - name: Save cargo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            client/src-tauri/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Client frontend — TypeScript typecheck, ESLint, Vitest, Vite build.
+  # ─────────────────────────────────────────────────────────────────────
+  client-frontend:
+    name: client (ts + vite)
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: ubuntu-24.04
+    # Typecheck, lint, ~4900 unit tests and the build (the browser tests are client-e2e below).
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          # Always the newest 22.x (security releases; the runner image can lag).
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install deps
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        working-directory: client
+        run: npm run typecheck
+
+      - name: ESLint
+        working-directory: client
+        run: npm run lint
+
+      - name: Vitest
+        working-directory: client
+        run: npm test
+
+      # i18n coverage gate. validate-repo runs this locally and
+      # TESTING.md elevates it to a release gate; CI was the missing
+      # link. Static command, no event-derived input. Reviewed for
+      # GitHub Actions injection risk: safe.
+      - name: i18n coverage
+        run: npm run i18n:check
+
+      - name: Vite production build
+        working-directory: client
+        run: npm run build:vite
+
+      # The engine embeds these two built pages, committed as files (and the website carries the
+      # guest page, site/join/index.html); a source edit without a rebuild would pass everything
+      # else and never reach a phone.
+      - name: Embedded guest and pad pages (and the site's guest page) match their sources
+        run: node scripts/check-embedded-pages.mjs
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Client browser tests (Playwright), split three ways so they run beside the job above instead
+  # of after it. Same lane; each shard builds what the suite serves (the production build for the
+  # app-csp project, the console page for its own test).
+  # ─────────────────────────────────────────────────────────────────────
+  client-e2e:
+    name: client browser tests (${{ matrix.shard }}/3)
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          # Always the newest 22.x (security releases; the runner image can lag).
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install deps
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+
+      # The app-csp project serves the production build (e2e/fixtures/serve-dist-csp.mjs).
+      - name: Vite production build
+        working-directory: client
+        run: npm run build:vite
+
+      - name: Install Playwright Chromium
+        working-directory: client
+        run: npx playwright install --with-deps chromium
+
+      - name: Build the console page for its browser test
+        working-directory: client
+        run: npm run build:console
+
+      - name: Browser workflow smoke test
+        working-directory: client
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: npx playwright test --shard="$SHARD/3"
+
+      # What it takes to see why a browser test failed on a runner: traces and screenshots.
+      - name: Upload Playwright results
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: playwright-results-${{ matrix.shard }}
+          path: output/playwright/
+          retention-days: 14
+
+  # ─────────────────────────────────────────────────────────────────────
+  # A change to FAQ.md or CHANGELOG.md alone: only the tests that read them (the client lane runs
+  # the same tests, so this job is off whenever that lane is on; ci-changes.mjs: docs_only).
+  # ─────────────────────────────────────────────────────────────────────
+  docs:
+    name: docs (bundled FAQ and changelog)
+    needs: changes
+    if: needs.changes.outputs.docs_only == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          # Always the newest 22.x (security releases; the runner image can lag).
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install deps
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+
+      # Every test that imports virtual:doc/faq or virtual:doc/changelog, and the What's new logic
+      # built on the changelog.
+      - name: Vitest (the tests that read FAQ.md and CHANGELOG.md)
+        working-directory: client
+        run: >-
+          npx vitest run
+          src/components/MarkdownView.test.tsx
+          src/lib/faqDoc.test.ts
+          src/lib/faqSiteParity.test.ts
+          src/lib/installErrorDoc.test.ts
+          src/lib/changelogDoc.test.ts
+          src/lib/releaseNotes.test.ts
+          src/lib/whatsNew.test.ts
+          src/screens/Home/WhatsNewCard.test.ts
+
+      # Bundles both documents, and the browser suite's app-csp server needs the build to start.
+      - name: Vite production build
+        working-directory: client
+        run: npm run build:vite
+
+      - name: Install Playwright Chromium
+        working-directory: client
+        run: npx playwright install --with-deps chromium
+
+      - name: The What's new and FAQ screens in the browser
+        working-directory: client
+        run: npx playwright test e2e/bundled-docs.spec.ts
+
+      - name: Upload Playwright results
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: playwright-results-docs
+          path: output/playwright/
+          retention-days: 14
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Security scan: dependencies with known vulnerabilities (cargo audit,
+  # npm audit) and secrets anywhere in the git history (gitleaks). The same
+  # script as `make security`; accepted findings are listed in it, with why.
+  # ─────────────────────────────────────────────────────────────────────
+  security-scan:
+    name: security scan
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GITLEAKS_VERSION: 8.30.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+          # gitleaks reads every commit, not only the tip.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          check-latest: true
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        with:
+          tool: cargo-audit
+      - name: Install gitleaks (checksum-verified release)
+        run: |
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$tarball"
+          curl -fsSLO "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${tarball}\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$tarball" gitleaks
+          install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+      - name: Scan
+        run: bash scripts/security-scan.sh
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Repo scripts and hygiene. Runs the same parser/audit layer exposed by
+  # `make lint-scripts` / `npm run scripts:check`.
+  # ─────────────────────────────────────────────────────────────────────
+  # Ubuntu on every change (it also runs the .github/scripts tests); macOS and Windows only when
+  # a script or something scripts read changed.
+  repo-scripts:
+    name: repo scripts
+    needs: changes
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.scripts == 'true' && '["ubuntu-24.04","macos-15","windows-2022"]' || '["ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          # Always the newest 22.x (security releases; the runner image can lag).
+          check-latest: true
+
+      - name: Check script syntax
+        run: npm run scripts:check
+
+      - name: Audit scripts
+        # Strict mode: fail CI if any tracked script/test utility
+        # has zero references AND isn't on the manualEntrypoints
+        # allowlist. Previously this only printed warnings, so a
+        # renamed-without-callers script silently slipped through.
+        # Static command, no event-derived input.
+        run: node scripts/audit-scripts.mjs --strict
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Coverage reports. This is a reporting job, not the primary gate:
+  # rust-engine and client-frontend above fail fast on correctness.
+  # Artifacts contain HTML + lcov for trend tracking and local inspection.
+  # ─────────────────────────────────────────────────────────────────────
+  coverage:
+    name: coverage reports
+    # A report, not a gate (pr-gate does not need it): ~35 min of instrumented tests is not worth
+    # holding a runner on every PR, queue entry or push to main. Nightly (the schedule above) and
+    # on a manual run.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # `continue-on-error` below does NOT cover the timeout: a job that hits
+    # `timeout-minutes` is reported as *cancelled*, which cancels the whole
+    # run and leaves main red over a job that is explicitly not a gate. It
+    # reached 20m17s on 2026-09-16 against a 16m02s green run the day
+    # before, so the headroom here is deliberate — keep it well clear of
+    # the real runtime as the test suite grows. On 2026-10-06 one test pass took
+    # ~34 min under instrumentation (scripts/coverage.mjs now runs the suite once).
+    timeout-minutes: 60
+    # Reporting job — not a gate. cargo-llvm-cov occasionally trails
+    # rustc's profraw format version (we hit "raw profile version
+    # mismatch: ... expected version = 9" when rustc bumped to v10),
+    # and we don't want a coverage tool's release cadence to block
+    # PRs on unrelated correctness work. The artifact is for trend
+    # inspection, not enforcement.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          # Always the newest 22.x (security releases; the runner image can lag).
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install client deps
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        with:
+          tool: cargo-llvm-cov
+
+      # scripts/coverage.mjs runs the instrumented suite under nextest when it is installed:
+      # the same tests, side by side instead of one binary at a time (the serial pass took
+      # ~26 of this job's ~32 min). engine/.config/nextest.toml still serializes the
+      # timing-sensitive binaries.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Generate coverage
+        id: coverage
+        run: npm run coverage
+
+      # always(): the client report is already there when the engine half fails.
+      - name: Upload coverage artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-reports
+          path: |
+            coverage/
+            client/coverage/
+          retention-days: 14
+
+      # This job cannot fail the run (continue-on-error), and it once failed on every main run
+      # for days with nothing showing it. The warning lands on the run's summary page.
+      - name: Say when there is no full report
+        if: always() && steps.coverage.outcome != 'success'
+        run: |
+          echo "::warning::coverage reports: no full report for this commit (generate step: ${{ steps.coverage.outcome }}). See the job log."
+          echo "Coverage: no full report for this commit (generate step: ${{ steps.coverage.outcome }})." >> "$GITHUB_STEP_SUMMARY"
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Payload ELF — compile against the ps5-payload-sdk so we catch any
+  # breakage to the C code, plus the lockfile guard (make test-root) and the
+  # Linux launcher self-test, which validate-repo runs and CI did not. The
+  # ELFs go to `payload-selftests` below as an artifact; publish.yml builds
+  # the release copies on tagged runs.
+  # ─────────────────────────────────────────────────────────────────────
+  payload:
+    name: payload (ELF)
+    needs: changes
+    if: needs.changes.outputs.payload == 'true'
+    runs-on: ubuntu-24.04
+    # 45: the converter's Docker toolchain is built here when its cache is gone.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          # Always the newest 22.x (security releases; the runner image can lag).
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      # make payload embeds the console web page (payload/Makefile: build/webui_page.c runs
+      # `npm run build:console` in client/), so the client's dependencies must be installed.
+      - name: Install client deps (console web page)
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+
+      - name: Install payload toolchain
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # Add LLVM apt repo for llvm-22 (not in Ubuntu 24.04 default repos)
+          sudo bash scripts/install-llvm-apt.sh 22
+          # Bounded and retried: a stalled apt mirror must not hold the job (scripts/ci-apt.sh).
+          bash scripts/ci-apt.sh clang-22 llvm-22-dev lld-22 unzip python3
+
+      # The shared installer reads scripts/ps5-sdk.env, verifies the official
+      # release checksum, and is also used by developer bootstrap scripts and
+      # publish.yml. One pin therefore controls every payload build.
+      - name: Install pinned PS5 Payload SDK
+        run: sudo env PS5_SDK_INSTALL_DIR=/opt/ps5-payload-sdk bash scripts/install-ps5-sdk.sh
+
+      # The converter the helper carries (payload/convert, `make console-convert`) is Rust built
+      # in Docker. Its toolchain image is cached as a `docker save` tarball under a key made of
+      # what it is built from; build.sh tags it with a hash of the same files and skips the build
+      # when the loaded image has that tag. Saved from main only (the repo's cache rule).
+      - name: Restore the converter's toolchain image
+        id: convert-image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/convert-toolchain.tar
+          key: ${{ runner.os }}-${{ runner.arch }}-convert-toolchain-${{ hashFiles('payload/convert/Dockerfile', 'payload/convert/prepare-rust-std.py', 'scripts/ps5-sdk.env') }}
+
+      - name: Load the converter's toolchain image
+        if: steps.convert-image.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/convert-toolchain.tar"
+
+      - name: Build the converter (make console-convert)
+        timeout-minutes: 20
+        env:
+          DOCKER_BUILDKIT: 1
+        run: make console-convert
+
+      - name: Write the converter's toolchain image for the cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.convert-image.outputs.cache-hit != 'true'
+        run: docker save -o "$RUNNER_TEMP/convert-toolchain.tar" "$(bash payload/convert/build.sh --image)"
+
+      - name: Save the converter's toolchain image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.convert-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/convert-toolchain.tar
+          key: ${{ steps.convert-image.outputs.cache-primary-key }}
+
+      - name: Build payload
+        env:
+          PS5_PAYLOAD_SDK: /opt/ps5-payload-sdk
+          # The SDK's prospero-llvm-config only looks for LLVM versions it knows,
+          # so point it at the CI-installed LLVM 22 explicitly.
+          LLVM_CONFIG: /usr/bin/llvm-config-22
+        run: make payload
+
+      - name: Lockfile guard (client/package-lock.json keeps its libc fields)
+        run: make test-root
+
+      - name: Linux launcher self-test
+        run: sh scripts/release/linux-launcher-selftest.sh
+
+      - name: Verify ELF
+        run: |
+          file payload/ps5upload.elf payload/installer/ps5upload-installer.elf
+          test -s payload/ps5upload.elf
+          test -s payload/ps5upload.elf.gz
+          test -s payload/installer/ps5upload-installer.elf
+          test -s payload/installer/ps5upload-installer.elf.gz
+          gzip -t payload/ps5upload.elf.gz payload/installer/ps5upload-installer.elf.gz
+          # Sanity-check the payload is a real build, not a zero-byte
+          # stub. Current payload is ~600 KB (runtime + takeover +
+          # register + blake3 SIMD backends); drop the floor to 200 KB
+          # so legitimate shrinkage from future refactors doesn't false-
+          # positive while still catching a broken/empty build.
+          size_bytes=$(stat -c '%s' payload/ps5upload.elf)
+          echo "ps5upload.elf: ${size_bytes} bytes"
+          if [ "$size_bytes" -lt 200000 ]; then
+            echo "::error::payload ELF is smaller than expected — build may have failed silently"
+            exit 1
+          fi
+          # AVA1: the engine stamps its key into exactly one trust slot (SPEC.md §5.1).
+          python3 -c "d=open('payload/ps5upload.elf','rb').read(); n=d.count(b'AVA1TRUST'); assert n==1, n"
+          # The helper says its version, and it is this one (the app never sends another by itself).
+          make check-helper-version
+          dpi_size_bytes=$(stat -c '%s' payload/installer/ps5upload-installer.elf)
+          echo "ps5upload-installer.elf: ${dpi_size_bytes} bytes"
+          if [ "$dpi_size_bytes" -lt 50000 ]; then
+            echo "::error::PS5Upload installer ELF is smaller than expected"
+            exit 1
+          fi
+
+      - name: Hand the ELFs to the self-test job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: payload-elves-ci
+          path: |
+            payload/ps5upload.elf
+            payload/ps5upload.elf.gz
+            payload/installer/ps5upload-installer.elf
+            payload/installer/ps5upload-installer.elf.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # ─────────────────────────────────────────────────────────────────────
+  # `make test-payload` — the gate CONTRIBUTING.md and TESTING.md ask for
+  # locally, which CI only claimed to run until now: it validates the two
+  # ELFs above, then runs the ~75 host self-tests in payload/tests
+  # (-Wall -Wextra -Werror), the archive extractor's host tests,
+  # check-per-console-isolation.sh and check-sony-api-lock.sh.
+  #
+  # On macOS on purpose, the platform the gate is written for and run on:
+  # the self-tests compile payload sources that include <sys/sysctl.h>
+  # (activity.c and nine others), which glibc removed in 2.32, so they cannot
+  # build on an ubuntu runner; and GCC's -Wformat-truncation rejects three
+  # files clang accepts (payload/extractor/src/xsink.c:136,172,
+  # payload/tests/unregister_outcome_selftest.c:121-123). `-o payload` reuses
+  # the ELFs the payload job built instead of needing the PS5 SDK + LLVM here.
+  # ─────────────────────────────────────────────────────────────────────
+  payload-selftests:
+    name: payload host self-tests (make test-payload)
+    needs: [changes, payload]
+    if: needs.changes.outputs.payload == 'true'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: payload-elves-ci
+          path: payload
+
+      # sqlite3.c/.h are not committed; the SDK installer fetches the pinned,
+      # checksum-verified amalgamation into payload/third_party/sqlite3. The
+      # SDK itself lands in the runner's temp dir and is not used.
+      - name: Fetch the pinned SQLite amalgamation
+        run: PS5_SDK_INSTALL_DIR="$RUNNER_TEMP/ps5-payload-sdk" bash scripts/install-ps5-sdk.sh
+
+      - name: make test-payload
+        env:
+          PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-payload-sdk
+        run: make -o payload test-payload
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Android APK (Tauri mobile). Verifies the whole mobile pipeline builds
+  # end-to-end: the engine linked in-process, the payload embedded, the
+  # Tauri lib cross-compiled to aarch64-linux-android, and Gradle
+  # assembling an installable debug APK. Uses the same fake-ELF payload
+  # stub as rust-desktop — this is a build-verification job, not a
+  # release. publish.yml builds the real, signed APK with the actual
+  # payload. The debug APK is uploaded as an artifact for manual testing.
+  # ─────────────────────────────────────────────────────────────────────
+  android:
+    name: android (apk build)
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          # Always the newest 22.x (security releases; the runner image can lag).
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Rust + Android targets
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      # Keyed by what it holds: rustc and the locked registry/git crates (a release's version bump
+      # keeps the key). Restored on every run; saved only by a push to main whose exact key
+      # missed, without our own crates' output (.github/scripts/cargo-cache.mjs; RELEASING.md
+      # "CI caches"). A PR reads main's and saves nothing.
+      - name: Cargo cache key
+        id: cache-key
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs key client/src-tauri/Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            client/src-tauri/target
+          key: ${{ runner.os }}-android-${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ runner.os }}-android-${{ steps.cache-key.outputs.rust }}-
+
+      # Gradle's dependency cache.
+      #
+      # v5.4.5's CI failed here: Maven Central answered 403 for
+      # kotlin-stdlib and Gradle could not configure the project, so the
+      # build died before compiling anything of ours. Nothing was wrong
+      # with the code -- the publish workflow built the same commit
+      # minutes later.
+      #
+      # gen/android is scaffolded fresh every run, so the Gradle project
+      # is new each time, but ~/.gradle/caches persists across runs when
+      # cached. With the artifacts already local, a transient Maven
+      # outage stops being a build failure.
+      #
+      # Keyed by the Tauri CLI version, which writes the generated project and so pins its
+      # Gradle and plugin versions (it was tauri.conf.json, whose version field made a new
+      # ~560 MB entry on every release). Any older cache is a useful start (restore-keys) and a
+      # miss only costs a download. Saved by a push to main whose exact key missed, at the end
+      # of the job, as the cargo caches are: a PR's copy is visible to that PR alone.
+      - name: Gradle cache key
+        id: gradle-key
+        run: node .github/scripts/cargo-cache.mjs tauri-cli client/package-lock.json >> "$GITHUB_OUTPUT"
+
+      - name: Restore Gradle dependencies
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-android-gradle-${{ steps.gradle-key.outputs.key }}
+          restore-keys: ${{ runner.os }}-android-gradle-
+
+      - name: Install client deps
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+
+      # Fake-ELF payload stub (see rust-desktop's note): satisfies the
+      # embedded-payload decode + this build without the real ~1 MB ELF.
+      - name: Stub payload resource
+        shell: bash
+        run: |
+          mkdir -p payload
+          { printf '\x7fELF'; head -c 204800 /dev/zero; } > payload/ps5upload.elf
+          gzip -nf payload/ps5upload.elf
+
+      # Pin the NDK to a known-good major version rather than blindly
+      # taking whatever the runner image ships. An NDK rotation on the
+      # runner image can silently break the build (new clang warnings →
+      # errors, libc symbol changes, etc.). If the pinned major is absent
+      # we fall back to the newest available and warn.
+      - name: Resolve NDK
+        shell: bash
+        run: |
+          # Preferred NDK major (r27 = NDK 27.x). Update when CI is
+          # validated against a newer one.
+          PREFERRED_MAJOR="27"
+          ndk=""
+          for candidate in \
+            "$ANDROID_HOME/ndk/${PREFERRED_MAJOR}."* \
+            "$ANDROID_HOME/ndk/"*; do
+            if [ -d "$candidate" ]; then
+              ndk="$candidate"
+              break
+            fi
+          done
+          if [ -z "$ndk" ]; then
+            echo "::error::no NDK found under $ANDROID_HOME/ndk"
+            exit 1
+          fi
+          # Warn if we couldn't get the preferred major.
+          case "$(basename "$ndk")" in
+            "${PREFERRED_MAJOR}"*) ;;
+            *) echo "::warning::preferred NDK r${PREFERRED_MAJOR} not found, using $(basename "$ndk")" ;;
+          esac
+          echo "NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "Using NDK: $ndk"
+
+      - name: Scaffold Android project (gen/ is gitignored)
+        working-directory: client
+        run: npx tauri android init
+
+      # Keep the manifest patch in the build-verification path too, so a
+      # regression in android-postinit-patch.sh is caught by CI (release
+      # parity; the loopback + backup config is harmless for debug).
+      - name: Patch manifest (loopback cleartext + backup rules)
+        run: bash scripts/release/android-postinit-patch.sh
+
+      - name: Build debug APK (arm64 + armv7)
+        working-directory: client
+        run: npx tauri android build --debug --apk --target aarch64 --target armv7
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ps5upload-android-debug-apk
+          path: client/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      # What publish.yml checks on the signed APK, here too: a missing manifest line or renderer
+      # handler is a PR failure rather than a release that silently ships without Android.
+      - name: Check the debug APKs
+        run: |
+          mapfile -t apks < <(find client/src-tauri/gen/android/app/build/outputs/apk -name '*.apk')
+          test "${#apks[@]}" -gt 0
+          python3 scripts/release/verify-android-apk.py "${apks[@]}"
+
+      - name: Drop our own crates' build output before caching
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs prune client/src-tauri/Cargo.lock client/src-tauri/target
+
+      - name: Save cargo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            client/src-tauri/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Save Gradle dependencies
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
+  # ─────────────────────────────────────────────────────────────────────
+  # PS5Upload Play (apps/play): the native PS5 app, built in Docker by its own Makefile
+  # (`make -C apps/play release`), and its zip checked against VERSION
+  # (scripts/check-play-version.mjs). Passes with a note while the app is not in the tree (no
+  # apps/play/Makefile). The toolchain image and the app's downloaded deps are cached by the hash
+  # of its build files, saved from main only (the repo's cache rule).
+  # ─────────────────────────────────────────────────────────────────────
+  play-app:
+    name: PS5Upload Play (native app)
+    needs: changes
+    if: needs.changes.outputs.play == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          check-latest: true
+
+      - name: Is the app in this tree?
+        id: app
+        run: |
+          scripts/play-app-ci.sh present | tee -a "$GITHUB_OUTPUT"
+          node scripts/check-play-version.mjs
+
+      - name: Restore the app's toolchain
+        id: play-cache
+        if: steps.app.outputs.present == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ${{ runner.temp }}/play-toolchain.tar
+            apps/play/.deps
+          key: ${{ runner.os }}-${{ runner.arch }}-play-toolchain-${{ hashFiles('apps/play/docker/**', 'apps/play/tooling/**', 'apps/play/tools/**', 'apps/play/Makefile') }}
+
+      - name: Load the app's toolchain image
+        if: steps.app.outputs.present == 'true' && steps.play-cache.outputs.cache-hit == 'true'
+        run: if [ -s "$RUNNER_TEMP/play-toolchain.tar" ]; then docker load -i "$RUNNER_TEMP/play-toolchain.tar"; fi
+
+      - name: Build PS5Upload Play (make -C apps/play release) and check its zip
+        if: steps.app.outputs.present == 'true'
+        timeout-minutes: 30
+        env:
+          DOCKER_BUILDKIT: 1
+        run: |
+          set -euo pipefail
+          scripts/play-app-ci.sh images "$RUNNER_TEMP/images-before"
+          scripts/play-app-ci.sh build "$RUNNER_TEMP/play-zip"
+          ls -la "$RUNNER_TEMP/play-zip"
+
+      - name: Hand the zip on
+        if: steps.app.outputs.present == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ps5upload-play-ci
+          path: ${{ runner.temp }}/play-zip/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Write the app's toolchain image for the cache
+        if: steps.app.outputs.present == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.play-cache.outputs.cache-hit != 'true'
+        run: scripts/play-app-ci.sh save "$RUNNER_TEMP/images-before" "$RUNNER_TEMP/play-toolchain.tar"
+
+      - name: Save the app's toolchain
+        if: steps.app.outputs.present == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.play-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ${{ runner.temp }}/play-toolchain.tar
+            apps/play/.deps
+          key: ${{ steps.play-cache.outputs.cache-primary-key }}
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Aggregate gate. One stable check that turns green only when every
+  # required job above succeeded. Branch protection on `main` requires
+  # THIS single context ("PR gate") instead of each matrix job by name,
+  # so adding/removing a matrix leg never silently drops it from the gate.
+  #
+  # `coverage` is deliberately excluded — it's continue-on-error (a
+  # reporting job, not a correctness gate), so a flaky coverage tool must
+  # not block a PR.
+  #
+  # `if: always()` is load-bearing: without it a FAILED dependency would
+  # SKIP this job, and GitHub counts a skipped required check as passing —
+  # letting a broken PR merge. With always() + the result check below, the
+  # gate runs regardless and fails when any dependency didn't succeed.
+  #
+  # Lanes: a job may be skipped only when the `changes` job said its lane was off.
+  # .github/scripts/pr-gate.mjs holds each job's lane and fails on a job it does not know, so a
+  # job added here without a lane fails the gate instead of passing it unchecked.
+  #
+  # Off on the nightly schedule: that run makes the coverage reports and nothing else.
+  # ─────────────────────────────────────────────────────────────────────
+  pr-gate:
+    name: PR gate
+    if: always() && github.event_name != 'schedule'
+    needs:
+      - changes
+      - version-sync
+      - rust-engine
+      - rust-engine-tests
+      - rust-golive
+      - rust-hub
+      - rust-ctest
+      - ava1
+      - ava1-ctest-sanitize
+      - rust-engine-targets
+      - rust-desktop
+      - client-frontend
+      - client-e2e
+      - docs
+      - repo-scripts
+      - security-scan
+      - payload
+      - payload-selftests
+      - android
+      - play-app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Every job this change needed succeeded; the others were skipped on purpose
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/pr-gate.mjs

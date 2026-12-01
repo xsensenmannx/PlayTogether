@@ -1,0 +1,22 @@
+[package]
+name = "ps5upload-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+flate2 = "1"
+ps5upload-core = { path = "../ps5upload-core" }
+ava1.workspace = true
+ava1-chaos.workspace = true
+ps5upload-ava1 = { path = "../ps5upload-ava1" }
+tokio = { workspace = true, features = ["net", "time", "io-util", "rt-multi-thread", "macros", "io-std"] }
+uuid.workspace = true
+
+[dev-dependencies]
+# Reserve a test port without listening on it (bench wait_for_ports tests).
+socket2 = "0.6"

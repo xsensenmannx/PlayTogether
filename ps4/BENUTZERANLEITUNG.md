@@ -1,0 +1,251 @@
+# Play Together – Benutzeranleitung für PS4 und PS4 Pro
+
+Play Together ist eine eigenständige App für PS4, PS4 Pro, PC und Handy. Auf
+der Konsole startest du eine laufende Runde als Gast 2–4, streamst Remote Play
+von einer PS5 oder startest und schließt Spiele auf einer LAN-PS5. Auf PC und
+Handy läuft der Play Together Host, der die Runde bereitstellt. Die PS4-App
+hostet selbst nichts.
+
+**Stand:** Version 0.4.3, App-Version 01.06.
+
+> Die Bilder in dieser Anleitung sind Vorschauen aus dem echten UI-Layout, am
+> PC gerendert. Ein Screenshot von echter PS4-Hardware folgt nach dem
+> Konsolentest. Bedienung und Texte entsprechen der App.
+
+![Startseite mit nummerierten Karten](screenshots/play-together-home-annotated.png)
+
+## 1. Die Startseite
+
+| Nummer | Karte | Wofür? |
+|---|---|---|
+| **1** | **PLAY TOGETHER** | Als Gast 2–4 einer Runde auf einem PC oder Handy beitreten. |
+| **2** | **REMOTE PLAY** | Eine PS5 direkt steuern, über LAN oder PSN/Internet. |
+| **3** | **SPIELE** | Die Spielebibliothek einer LAN-PS5 öffnen, ein Spiel starten oder schließen. |
+| **4** | **EINSTELLUNGEN** | Auflösung, Bildrate, Bitrate, Lautstärke und PSN-Konto. |
+
+Unter den Karten steht **LETZTER HOST**. Das ist die zuletzt verwendete Adresse
+des Play Together Hosts. Sie wird gespeichert, damit der nächste Beitritt
+schnell geht. Darunter zeigt die App einen kurzen Hinweis, was auf dem Host
+laufen muss.
+
+Die Fußzeile erklärt die Steuerung:
+
+- **X** – öffnen, bestätigen oder starten
+- **LINKS/RECHTS** – Karte auswählen
+- **OPTIONEN** – direkt zu den Einstellungen
+- **O** – zurück oder App beenden
+
+Der blaue Balken oben und das Dreieck links sind nur das Markenzeichen. Sie
+haben keine eigene Funktion. Unten rechts stehen Version und Title-ID.
+
+## 2. Installation
+
+1. Lade `PlayTogether-BREW00091.pkg` von der
+   [Release-Seite](https://github.com/xsensenmannx/PlayTogether/releases/latest).
+2. Kopiere die PKG auf einen USB-Stick oder installiere sie direkt auf der
+   PS4, zum Beispiel über den Paket-Installer deines HEN/GoldHEN.
+3. Starte **Play Together** auf dem PS4-Home-Bildschirm.
+4. Beim ersten Start erscheint die Startseite. Es sind noch kein Host und keine
+   PS5 gespeichert.
+
+Die PKG ist die normale Installation. Die ELF-Datei ist nur für einen
+ELF-Loader oder zum Debuggen gedacht.
+
+## 3. Schnellstart: in fünf Minuten in einer Runde
+
+1. Starte **Play Together** auf dem PC oder Handy und öffne dort eine Runde.
+2. Starte das Spiel auf der PS5.
+3. Notiere die Host-Adresse, zum Beispiel `192.168.1.42:19113`.
+4. Öffne auf der PS4 **1 · PLAY TOGETHER**, trage die Adresse und deinen
+   Gastnamen ein und wähle **BEITRETEN**.
+5. Bestätige den Gast auf dem Host. Bild und Ton starten automatisch.
+
+## 4. Play Together: als Gast beitreten
+
+### Auf dem Host vorbereiten
+
+1. Starte **Play Together** auf dem PC oder Handy.
+2. Öffne dort die Runde **Play Together** und starte ein Spiel auf der PS5.
+3. Notiere die angezeigte Host-Adresse, zum Beispiel `192.168.1.42:19113`.
+4. Falls die Runde einen Code verwendet: Notiere den sechsstelligen Code oder
+   den 32-stelligen Invite-Key. Ein kompletter Join-Link funktioniert auch.
+
+### Auf der PS4 beitreten
+
+1. Wähle auf der Startseite **1 · PLAY TOGETHER** und drücke **X**.
+2. Wähle **HOST-ADRESSE** und drücke **X**. Gib die IP-Adresse, den DNS-Namen
+   oder den kompletten Join-Link ein.
+3. Wähle **GASTNAME** und trage den Namen ein, den der Host sehen soll.
+4. Wähle **CODE** nur, wenn die Runde einen Code oder Invite-Key hat. Das Feld
+   kann leer bleiben.
+5. Wähle **BEITRETEN** und drücke **X**.
+6. Der Host bestätigt den Gast im Play Together-Fenster. Erst danach startet
+   der Stream.
+7. Sobald Bild und Ton da sind, steuert dein DS4 den Gastspieler auf der PS5.
+
+### Während des Spiels
+
+- **L1 + R1 + OPTIONEN** – Stream verlassen
+- **X** – nach dem Verlassen zurück zum Beitritt
+- **O** – zurück zur Startseite
+- Der virtuelle Controller wird beim Verlassen freigegeben, damit keine Taste
+  auf der PS5 hängen bleibt.
+
+### Verbindung und Reconnect
+
+- Die PS4 merkt sich Adresse, Name und Code. Beim nächsten Mal reicht
+  **BEITRETEN**.
+- Bei einem Verbindungsabbruch versucht die App bis zu 60 Sekunden lang, mit
+  dem Resume-Token weiterzumachen.
+- Wenn der Host das Spiel neu startet, zeigt die PS4 **HOST STARTET NEU** und
+  kehrt automatisch auf denselben Spielerplatz zurück.
+- Die RTT-Anzeige misst die PS4 selbst über Ping/Pong.
+
+### Aus dem Internet beitreten
+
+Die App akzeptiert eine IPv4-Adresse, einen DNS-Namen und einen optionalen
+Port. Für einen Beitritt außerhalb des LANs gibt es zwei Wege:
+
+1. **Portfreigabe:** Leite `19113/TCP` im Router auf den PC oder das Handy
+   weiter, auf dem der Play Together Host läuft. Trage dann die öffentliche
+   IPv4-Adresse oder den DNS-Namen auf der PS4 ein.
+2. **VPN:** Bringe PS4 und Host in dasselbe VPN-Netz. Das ist sicherer und
+   braucht keine Portfreigabe.
+
+> **Wichtig:** Diese Version spricht normales `ws://`, nicht `wss://`. Code und
+> Stream sind damit nicht verschlüsselt. Öffne den Port nicht ungeschützt ins
+> Internet. Nutze ein vertrauenswürdiges Netz, eine Firewall-Freigabe oder ein
+> VPN. WebRTC und QR-Import sind auf der PS4 nicht implementiert.
+
+### Wenn der Beitritt nicht klappt
+
+| Meldung / Problem | Was tun? |
+|---|---|
+| Keine Verbindung | Host läuft nicht, IP/Port falsch oder Firewall blockt `19113/TCP`. |
+| Host bestätigt nicht | Im Play Together-Fenster den Gast freigeben. Prüfen, ob noch ein Platz für Spieler 2–4 frei ist. |
+| Code wird abgelehnt | Sechsstelligen Code oder 32-stelligen Invite-Key vollständig eingeben. |
+| Bild stockt | Auf dem Host H.264 statt HEVC wählen, 720p testen, Bitrate senken oder LAN statt Internet nutzen. |
+| Kein Ton | Lautstärke in den Einstellungen und am TV prüfen; auf dem Host die Audioausgabe kontrollieren. |
+| Controller reagiert nicht | DS4 muss verbunden sein. Nach einem Reconnect den Stream einmal verlassen und neu beitreten. |
+| `HOST STARTET NEU` | Bis zu 60 Sekunden warten. Die App verbindet sich selbst wieder. |
+
+## 5. Remote Play: PS5 direkt steuern
+
+### PS5 im LAN pairen
+
+1. Auf der PS5: **Einstellungen → System → Remote Play → Gerät verknüpfen**.
+   Die PS5 zeigt eine achtstellige PIN.
+2. Auf der PS4: Startseite → **2 · REMOTE PLAY** → **X**.
+3. Wähle **+ PS5 IM LAN HINZUFUEGEN** und drücke **X**.
+4. Trage die LAN-IP der PS5 und die achtstellige PIN ein. Speichere den Host.
+5. Wähle den Host und drücke **X**. Der Stream startet.
+
+Die App kann 720p und 1080p mit 30 oder 60 FPS, H.264 in Hardware und
+Opus-Audio. Rumble, Lichtleiste, Touch und Bewegungssensoren des DS4 werden
+weitergegeben.
+
+### PS5 über PSN / Internet
+
+1. Erzeuge mit chiaki-ng einen PSN-Token und kopiere ihn nach
+   `/data/ps4remoteplay/psn_token.txt` auf der PS4.
+2. Trage in den **EINSTELLUNGEN** die Base64-PSN-Account-ID ein.
+3. Öffne **REMOTE PLAY → PSN-GERAETE / INTERNET** und wähle die PS5.
+4. Die App zeigt eine Prüfung (Preflight). Fehlt der Refresh-Token, ist das
+   optional; die übrigen Punkte sollten **OK** sein.
+5. Starte den Stream. Wenn PSN fehlschlägt, bietet die App nach zwei Sekunden
+   den **LAN-FALLBACK** an. Mit **X** startest du ihn sofort.
+
+Die App führt keinen PSN-Login durch. Der Token muss extern erzeugt und per
+FTP kopiert werden. Behandle die Datei wie ein Passwort.
+
+## 6. Spielebibliothek: Spiele auf der LAN-PS5 starten
+
+1. Starte den **Play Together Host** auf der PS5.
+2. Aktiviere im Host **LAN-Zugriff**. Ohne diese Freigabe bleibt Port `9180`
+   geschlossen.
+3. Paire die PS5 einmal unter **REMOTE PLAY → HOSTS → + PS5 IM LAN
+   HINZUFUEGEN**. Die Spielebibliothek nutzt diese LAN-Verbindung.
+4. Auf der PS4: Startseite → **3 · SPIELE** → **X**.
+5. Die App lädt die installierten Spiele. Mit **HOCH/RUNTER** auswählen.
+6. **X** startet das ausgewählte Spiel.
+7. **DREIECK** schließt das laufende Spiel. Die App fragt vorher nach.
+8. **QUADRAT** lädt die Liste neu, **L1/R1** wechselt zwischen gespeicherten
+   LAN-PS5s, **O** geht zurück.
+
+Die Bibliothek spricht direkt mit der Spiele-API des Hosts auf Port `9180`.
+Der Token wird nur im Speicher gehalten und nicht auf die Festplatte
+geschrieben. Spiel-Icons gibt es noch nicht; System-Apps und ungültige
+Title-IDs werden ausgeblendet.
+
+| Fehler | Bedeutung |
+|---|---|
+| `401` | Token abgelaufen. Host neu starten und Bibliothek neu laden. |
+| `403` | LAN-Zugriff ist im Play Together Host ausgeschaltet. |
+| `404` | Der Host ist zu alt und kennt die Route nicht. |
+| `409` | Es läuft bereits ein anderes Spiel. Erst schließen, dann starten. |
+| `503` | Der Host startet noch. Kurz warten und neu laden. |
+
+> Das Schließen eines Spiels beendet es hart. Ungespeicherter Fortschritt kann
+> verloren gehen.
+
+## 7. Einstellungen
+
+Die Einstellungen gelten für **neue** Verbindungen. Eine laufende Verbindung
+wird nicht umgestellt.
+
+| Einstellung | Werte |
+|---|---|
+| **AUFLÖSUNG** | 1280 × 720 oder 1920 × 1080 |
+| **BILDRATE** | 30 oder 60 FPS |
+| **BITRATE** | 5–50 MBit/s, je nach Netzwerk |
+| **LAUTSTÄRKE** | 0–100 % |
+| **PSN-ACCOUNT-ID** | Base64-Account-ID aus chiaki-ng |
+| **PSN-TOKEN** | Status der Datei `/data/ps4remoteplay/psn_token.txt` |
+
+Mit **LINKS/RECHTS** änderst du den Wert, mit **X** gehst du weiter. **O**
+führt zurück.
+
+## 8. Controller und Tastenkürzel
+
+| Taste | Funktion |
+|---|---|
+| **X** | Öffnen, bestätigen, Spiel starten |
+| **O** | Zurück, abbrechen, App beenden |
+| **LINKS/RECHTS** | Karte oder Einstellungswert wählen |
+| **HOCH/RUNTER** | Liste oder Menüzeile wählen |
+| **OPTIONEN** | Einstellungen öffnen |
+| **DREIECK** | Host pairen, Host löschen, Spiel schließen |
+| **QUADRAT** | Liste aktualisieren, Host löschen |
+| **L1/R1** | Host wechseln; im Stream zusammen mit OPTIONEN verlassen |
+
+Der DS4 wird mit allen Tasten, beiden Sticks, L2/R2-Druck, zwei Touch-Fingern,
+Gyro, Beschleunigung, Rumble und Lichtleiste unterstützt. Die Player-Farbe
+wird gesetzt, solange das Spiel keine eigene Farbe vorgibt.
+
+## 9. Log und Fehlerbericht
+
+Die App schreibt nach `/data/ps4remoteplay/rp.log`. Token werden vor dem
+Schreiben redigiert. Für einen Fehlerbericht brauchen wir:
+
+- PS4-Modell (FAT, Slim oder Pro) und Firmware
+- GoldHEN-/HEN-Version
+- genaue Bildschirmmeldung
+- LAN- oder Internetverbindung, IP/DNS und Port
+- Version des Play Together Hosts
+- `rp.log` und, bei einem harten Absturz, den Kernel-Log
+
+Die vollständige Abnahmeliste steht in
+[TESTER-CHECKLISTE.md](TESTER-CHECKLISTE.md).
+
+## 10. Grenzen dieser Version
+
+- Keine Host-Funktionen auf der PS4: keine Uploads, kein Dateibrowser, keine
+  Spielkonvertierung, keine Invite- oder QR-Erstellung.
+- Kein TLS/WSS, kein WebRTC und kein QR-Import. Internet nur über
+  Portfreigabe, Firewall-Freigabe oder VPN.
+- Keine Spiel-Icons in der Bibliothek.
+- HEVC nur in Software; H.264 ist der Hardware-Pfad und die empfohlene
+  Einstellung für 1080p60.
+- Kein HDR, keine DualSense-Haptik oder adaptiven Trigger, kein Mikrofon und
+  kein PSN-Login in der App.
+- Die Spielebibliothek funktioniert nur über LAN, nicht über PSN.
