@@ -3,6 +3,12 @@
 Play Together for PS4 and PS4 Pro. The detailed console changelog is in
 [ps4/CHANGELOG.md](ps4/CHANGELOG.md).
 
+## 0.4.4
+
+- Clearer host wording in the join screen and games-library errors.
+- Home-screen subtitle now names all three modes.
+- Version 0.4.4, package version 01.07.
+
 ## 0.4.3
 
 - Complete Play Together branding on the console: host labels, join screen,

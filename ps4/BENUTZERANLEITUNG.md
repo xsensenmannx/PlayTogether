@@ -6,7 +6,7 @@ von einer PS5 oder startest und schließt Spiele auf einer LAN-PS5. Auf PC und
 Handy läuft der Play Together Host, der die Runde bereitstellt. Die PS4-App
 hostet selbst nichts.
 
-**Stand:** Version 0.4.3, App-Version 01.06.
+**Stand:** Version 0.4.4, App-Version 01.07.
 
 > Die Bilder in dieser Anleitung sind Vorschauen aus dem echten UI-Layout, am
 > PC gerendert. Ein Screenshot von echter PS4-Hardware folgt nach dem

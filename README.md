@@ -14,7 +14,7 @@
   <a href="https://github.com/xsensenmannx/PlayTogether/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/xsensenmannx/PlayTogether?display_name=tag&sort=semver&color=4f8cff" /></a>
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-AGPL--3.0-green" /></a>
   <img alt="platforms" src="https://img.shields.io/badge/platforms-PS4_·_PS4_Pro_·_PC_·_Android_·_iPhone-lightgrey" />
-  <img alt="version" src="https://img.shields.io/badge/console-0.4.3_·_01.06-4f8cff" />
+  <img alt="version" src="https://img.shields.io/badge/console-0.4.4_·_01.07-4f8cff" />
 </p>
 
 <p align="center">

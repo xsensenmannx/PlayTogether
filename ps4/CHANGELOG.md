@@ -3,6 +3,14 @@
 The native PS4/PS4 Pro client. Host and desktop/phone app versions are in the
 top-level [CHANGELOG.md](../CHANGELOG.md).
 
+## 0.4.4
+
+- Clearer host wording in the join screen, the games-library checks and the
+  error messages: the app now says **Play Together Host** instead of payload.
+- The home-screen subtitle names Play Together, Remote Play and the games
+  library.
+- Version 0.4.4, package version 01.07.
+
 ## 0.4.3
 
 - Complete Play Together branding on the console: the home screen, join screen,

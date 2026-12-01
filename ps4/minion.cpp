@@ -228,7 +228,7 @@ static void minion_curl_error(CURLcode code, char *error, size_t error_size)
             break;
         case CURLE_COULDNT_CONNECT:
             rp_copy(text, sizeof(text),
-                    "PS5 NICHT ERREICHBAR - PS5 AN, PAYLOAD GESTARTET UND LAN-ZUGRIFF AN");
+                    "PS5 NICHT ERREICHBAR - PS5 AN, HOST GESTARTET UND LAN-ZUGRIFF AN");
             break;
         case CURLE_OPERATION_TIMEDOUT:
             rp_copy(text, sizeof(text), "ZEITUEBERSCHREITUNG - PS5 ANTWORTET NICHT");
@@ -323,9 +323,9 @@ static void minion_http_error(MinionHttp *reply, const char *action,
     switch (reply->status)
     {
         case 400: reason = "PLAY TOGETHER LEHNT DIE ANFRAGE AB"; break;
-        case 401: reason = "TOKEN ABGELEHNT - PLAY TOGETHER-PAYLOAD NEU STARTEN"; break;
+        case 401: reason = "TOKEN ABGELEHNT - PLAY TOGETHER HOST NEU STARTEN"; break;
         case 403: reason = "LAN-ZUGRIFF IN PLAY TOGETHER IST AUS"; break;
-        case 404: reason = "PLAY TOGETHER KENNT DIE ROUTE NICHT (PAYLOAD ZU ALT?)"; break;
+        case 404: reason = "PLAY TOGETHER KENNT DIE ROUTE NICHT (HOST ZU ALT?)"; break;
         case 409:
             if (strcmp(detail, "other_game_running") == 0)
                 reason = "AUF DER PS5 LAEUFT BEREITS EIN ANDERES SPIEL";

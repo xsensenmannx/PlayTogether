@@ -478,7 +478,7 @@ static void draw_home(RpCanvas &canvas)
     rp_text(canvas, 386, 358, 2.7f, RP_MUTED,
             "EINLADEN  -  MITSPIELEN  -  GEMEINSAM");
     rp_text(canvas, 386, 404, 2.0f, RP_MUTED,
-            "PS4 / PS4 PRO  -  DIE APP FUER PLAY TOGETHER UND REMOTE PLAY");
+            "PS4 / PS4 PRO  -  PLAY TOGETHER, REMOTE PLAY UND SPIELE");
 
     struct Card
     {
@@ -631,7 +631,7 @@ static void draw_join_setup(RpCanvas &canvas)
 
     rp_text(canvas, 120, 200, 2.8f, RP_WHITE, "MIT FREUNDEN SPIELEN");
     rp_text(canvas, 120, 248, 2.0f, RP_MUTED,
-            "Play Together auf PC oder Handy starten, eine Runde oeffnen und die angezeigte Adresse eintragen.");
+            "Play Together Host auf PC oder Handy starten, eine Runde oeffnen und die angezeigte Adresse eintragen.");
     rp_text(canvas, 120, 286, 2.0f, RP_MUTED,
             "Der Host gibt den Beitritt frei. Danach steuerst du deinen eigenen Controller auf der PS5.");
 
@@ -679,7 +679,7 @@ static void draw_join_setup(RpCanvas &canvas)
     }
 
     rp_text(canvas, 120, 890, 1.9f, RP_MUTED,
-            "TIPP: IP/DNS-NAME STEHT IM PLAY TOGETHER FENSTER. AUS DEM INTERNET: PORT 19113 WEITERLEITEN.");
+            "TIPP: IP/DNS-NAME STEHT IM HOST-FENSTER. AUS DEM INTERNET: PORT 19113 WEITERLEITEN.");
     rp_draw_footer(canvas, "X AENDERN/BEITRETEN   HOCH/RUNTER AUSWAHL   O ZURUECK");
 }
 
@@ -1231,7 +1231,7 @@ static void draw_games_error(RpCanvas &canvas)
     rp_text(canvas, 210, 525, 2.0f, RP_MUTED,
             "1. PS5 EINGESCHALTET UND MIT DEM NETZ VERBUNDEN");
     rp_text(canvas, 210, 562, 2.0f, RP_MUTED,
-            "2. PLAY TOGETHER-PAYLOAD AUF DER PS5 GESTARTET");
+            "2. PLAY TOGETHER HOST AUF DER PS5 GESTARTET");
     rp_text(canvas, 210, 599, 2.0f, RP_MUTED,
             "3. LAN-ZUGRIFF IN PLAY TOGETHER AKTIVIERT");
     rp_text(canvas, 210, 636, 2.0f, RP_MUTED,
