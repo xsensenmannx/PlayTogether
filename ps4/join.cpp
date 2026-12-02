@@ -12,6 +12,7 @@
  */
 
 #include "join.h"
+#include "hwdec.h"
 #include "log.h"
 
 #include <unistd.h>
@@ -19,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <netdb.h>
@@ -29,6 +31,12 @@
 extern "C"
 {
 #include <opus/opus.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/x509_crt.h>
+#include <mbedtls/error.h>
+#include <mbedtls/net_sockets.h>
 }
 
 #define JOIN_DEFAULT_PORT 19113
@@ -49,12 +57,12 @@ extern "C"
 #define JOIN_WS_KEY "dGhlIHNhbXBsZSBub25jZQ=="
 
 /* Die Engine 13.x zeigt dem Host, welches Geraet beitritt, und warnt, wenn
- * dessen App den laufenden Codec nicht kann. Die PS4 sagt deshalb ehrlich:
- * H.264-Hardware, kein HEVC/Main10, keine libScePad-Rohbits, kein Kind 7.
- * Aeltere Engines ignorieren das Feld. */
-#define JOIN_CLIENT_INFO \
+ * dessen App den laufenden Codec nicht kann. Die PS4 meldet HEVC nur, wenn
+ * der Hardwaredecoder (libSceVideodec2 + HEVC-Modul) wirklich initialisiert
+ * werden konnte. Aeltere Engines ignorieren das Feld. */
+#define JOIN_CLIENT_INFO_FMT \
     ",\"client\":{\"kind\":\"ps4\",\"app\":\"playtogether\",\"v\":\"" RP_VERSION \
-    "\",\"caps\":{\"hevc\":false,\"main10\":false,\"raw_pad\":false,\"timing\":false}}"
+    "\",\"caps\":{\"hevc\":%s,\"main10\":false,\"raw_pad\":false,\"timing\":false}}"
 
 /* ------------------------------------------------------------------------- */
 /* Kleine Helfer                                                             */
@@ -316,12 +324,60 @@ static bool join_has_scheme(const char *text, const char *scheme)
     return true;
 }
 
+/* Aus einer Join-Seite (â€¦/join#i=â€¦) oder einer Basis-URL wird der
+ * WebSocket-Pfad der Engine. Der Host veroeffentlicht seinen Internet-Link
+ * bereits als â€¦/<basis>/api/join/ws; beide Formen sind erlaubt. */
+static void join_ws_path(const char *raw_path, char *out, size_t out_size)
+{
+    char path[160];
+    path[0] = 0;
+    if (raw_path && raw_path[0] == '/')
+        rp_copy(path, sizeof(path), raw_path);
+
+    size_t length = strlen(path);
+    while (length > 0 && path[length - 1] == '/')
+        path[--length] = 0;
+
+    static const char endpoint[] = "/api/join/ws";
+    size_t endpoint_length = sizeof(endpoint) - 1;
+    if (length >= endpoint_length &&
+        strcmp(path + length - endpoint_length, endpoint) == 0)
+    {
+        rp_copy(out, out_size, path);
+        return;
+    }
+
+    if (length >= 5 && strcmp(path + length - 5, "/join") == 0)
+    {
+        path[length - 5] = 0;
+        length -= 5;
+    }
+
+    static const char api_join[] = "/api/join";
+    size_t api_length = sizeof(api_join) - 1;
+    if (length >= api_length && strcmp(path + length - api_length, api_join) == 0)
+    {
+        snprintf(out, out_size, "%s/ws", path);
+        return;
+    }
+
+    if (length == 0)
+        rp_copy(out, out_size, endpoint);
+    else
+        snprintf(out, out_size, "%s%s", path, endpoint);
+}
+
 static bool join_parse_address(const char *input, char *host, size_t host_size,
-                               uint16_t *port, char *invite, size_t invite_size,
+                               uint16_t *port, bool *secure, char *ws_path, size_t ws_path_size,
+                               char *invite, size_t invite_size,
                                char *error, size_t error_size)
 {
     if (invite && invite_size)
         invite[0] = 0;
+    if (secure)
+        *secure = false;
+    if (ws_path && ws_path_size)
+        ws_path[0] = 0;
 
     if (!input)
         input = "";
@@ -336,7 +392,7 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
         start[--length] = 0;
 
     /* Ein kompletter Einladungslink darf den Langschluessel mitbringen:
-     * http://host:19113/join#i=<32 Hex-Zeichen>. */
+     * https://host/basis/join#i=<32 Hex-Zeichen>. */
     int link_invite = join_link_invite(start, invite, invite_size);
     if (link_invite < 0)
     {
@@ -345,19 +401,27 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
         return false;
     }
 
+    bool tls = false;
+    int port_value = JOIN_DEFAULT_PORT;
     if (join_has_scheme(start, "http://")) start += 7;
     else if (join_has_scheme(start, "ws://")) start += 5;
-    else if (join_has_scheme(start, "https://") || join_has_scheme(start, "wss://"))
-    {
-        snprintf(error, error_size,
-                 "Verschluesselte Adressen (https/wss) werden noch nicht unterstuetzt. "
-                 "Bitte IP:PORT oder einen ws://-Link eingeben.");
-        return false;
-    }
+    else if (join_has_scheme(start, "https://")) { start += 8; tls = true; port_value = 443; }
+    else if (join_has_scheme(start, "wss://")) { start += 6; tls = true; port_value = 443; }
 
-    char *slash = strpbrk(start, "/?#");
+    /* Query und Fragment gehoeren nicht zum Pfad. Danach beginnt der Pfad
+     * am ersten Schraegstrich; davor steht host[:port]. */
+    char *fragment = strpbrk(start, "?#");
+    if (fragment)
+        *fragment = 0;
+
+    char raw_path[160];
+    raw_path[0] = 0;
+    char *slash = strchr(start, '/');
     if (slash)
+    {
+        rp_copy(raw_path, sizeof(raw_path), slash);
         *slash = 0;
+    }
 
     if (start[0] == '[')
     {
@@ -366,8 +430,6 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
     }
 
     char host_part[64];
-    int port_value = JOIN_DEFAULT_PORT;
-
     char *colon = strrchr(start, ':');
     if (colon && strchr(start, ':') == colon)
     {
@@ -430,8 +492,228 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
         }
     }
 
+    join_ws_path(raw_path, ws_path, ws_path_size);
     rp_copy(host, host_size, host_part);
     *port = (uint16_t)port_value;
+    if (secure)
+        *secure = tls;
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* TLS                                                                       */
+/* ------------------------------------------------------------------------- */
+
+struct RpJoinTls
+{
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config config;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_entropy_context entropy;
+    mbedtls_x509_crt ca;
+    int fd;
+};
+
+static int join_tls_send_cb(void *ctx, const unsigned char *data, size_t size)
+{
+    RpJoinTls *tls = (RpJoinTls *)ctx;
+    int written = (int)send(tls->fd, data, size, 0);
+    if (written < 0)
+    {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            return MBEDTLS_ERR_SSL_WANT_WRITE;
+        return MBEDTLS_ERR_NET_SEND_FAILED;
+    }
+    return written;
+}
+
+static int join_tls_recv_cb(void *ctx, unsigned char *data, size_t size)
+{
+    RpJoinTls *tls = (RpJoinTls *)ctx;
+    int got = (int)recv(tls->fd, data, size, 0);
+    if (got < 0)
+    {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            return MBEDTLS_ERR_SSL_WANT_READ;
+        return MBEDTLS_ERR_NET_RECV_FAILED;
+    }
+    return got;
+}
+
+bool RpJoinClient::tls_start(int socket, char *error, size_t error_size)
+{
+    tls_stop();
+
+    RpJoinTls *state = (RpJoinTls *)calloc(1, sizeof(RpJoinTls));
+    if (!state)
+    {
+        snprintf(error, error_size, "Kein Speicher fuer TLS.");
+        return false;
+    }
+    state->fd = socket;
+    mbedtls_ssl_init(&state->ssl);
+    mbedtls_ssl_config_init(&state->config);
+    mbedtls_ctr_drbg_init(&state->drbg);
+    mbedtls_entropy_init(&state->entropy);
+    mbedtls_x509_crt_init(&state->ca);
+
+    const char *ca_file = 0;
+    if (access(RP_CA_FILE, R_OK) == 0)
+        ca_file = RP_CA_FILE;
+    else if (access("/app0/sce_sys/cacert.pem", R_OK) == 0)
+        ca_file = "/app0/sce_sys/cacert.pem";
+    if (!ca_file)
+    {
+        snprintf(error, error_size,
+                 "CA-Bundle fehlt. Bitte die App mit installiertem PKG starten.");
+        tls = state;
+        tls_stop();
+        return false;
+    }
+    int rc = mbedtls_x509_crt_parse_file(&state->ca, ca_file);
+    if (rc < 0)
+    {
+        snprintf(error, error_size, "CA-Bundle ungueltig (%s).", ca_file);
+        tls = state;
+        tls_stop();
+        return false;
+    }
+
+    static const char personal[] = "PlayTogether-PS4-TLS";
+    rc = mbedtls_ctr_drbg_seed(&state->drbg, mbedtls_entropy_func,
+                               &state->entropy,
+                               (const unsigned char *)personal, sizeof(personal) - 1);
+    if (rc != 0)
+    {
+        snprintf(error, error_size, "TLS-Zufall: -0x%04x", (unsigned)-rc);
+        tls = state;
+        tls_stop();
+        return false;
+    }
+
+    rc = mbedtls_ssl_config_defaults(&state->config, MBEDTLS_SSL_IS_CLIENT,
+                                     MBEDTLS_SSL_TRANSPORT_STREAM,
+                                     MBEDTLS_SSL_PRESET_DEFAULT);
+    if (rc != 0)
+    {
+        snprintf(error, error_size, "TLS-Konfiguration: -0x%04x", (unsigned)-rc);
+        tls = state;
+        tls_stop();
+        return false;
+    }
+    mbedtls_ssl_conf_min_version(&state->config, MBEDTLS_SSL_MAJOR_VERSION_3,
+                                 MBEDTLS_SSL_MINOR_VERSION_3);
+    mbedtls_ssl_conf_authmode(&state->config, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_ca_chain(&state->config, &state->ca, 0);
+    mbedtls_ssl_conf_rng(&state->config, mbedtls_ctr_drbg_random, &state->drbg);
+
+    rc = mbedtls_ssl_setup(&state->ssl, &state->config);
+    if (rc != 0)
+    {
+        snprintf(error, error_size, "TLS-Setup: -0x%04x", (unsigned)-rc);
+        tls = state;
+        tls_stop();
+        return false;
+    }
+    rc = mbedtls_ssl_set_hostname(&state->ssl, host);
+    if (rc != 0)
+    {
+        snprintf(error, error_size, "TLS-Hostname: -0x%04x", (unsigned)-rc);
+        tls = state;
+        tls_stop();
+        return false;
+    }
+    mbedtls_ssl_set_bio(&state->ssl, state, join_tls_send_cb, join_tls_recv_cb, 0);
+
+    uint32_t deadline = rp_now_ms() + JOIN_HANDSHAKE_TIMEOUT_MS;
+    while (!stopping())
+    {
+        rc = mbedtls_ssl_handshake(&state->ssl);
+        if (rc == 0)
+            break;
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)
+        {
+            if (!join_before(rp_now_ms(), deadline))
+            {
+                snprintf(error, error_size,
+                         "TLS-Handshake Zeitueberschreitung. Bitte Uhrzeit der PS4 pruefen.");
+                tls = state;
+                tls_stop();
+                return false;
+            }
+            join_sleep_ms(10);
+            continue;
+        }
+
+        uint32_t flags = mbedtls_ssl_get_verify_result(&state->ssl);
+        if (flags)
+        {
+            char detail[160];
+            detail[0] = 0;
+            mbedtls_x509_crt_verify_info(detail, sizeof(detail), "", flags);
+            size_t used = strlen(detail);
+            while (used > 0 && (detail[used - 1] == '\n' || detail[used - 1] == '\r'))
+                detail[--used] = 0;
+            snprintf(error, error_size, "TLS-Zertifikat: %s",
+                     detail[0] ? detail : "Pruefung fehlgeschlagen");
+        }
+        else
+        {
+            char text[96];
+            mbedtls_strerror(rc, text, sizeof(text));
+            snprintf(error, error_size, "TLS-Handshake: %s%s",
+                     text[0] ? text : "Fehler", "");
+        }
+        tls = state;
+        tls_stop();
+        return false;
+    }
+
+    tls = state;
+    rp_log_write("join", "TLS bereit: %s %s, SNI %s",
+                 mbedtls_ssl_get_version(&state->ssl),
+                 mbedtls_ssl_get_ciphersuite(&state->ssl), host);
+    return true;
+}
+
+void RpJoinClient::tls_stop()
+{
+    if (!tls)
+        return;
+    mbedtls_ssl_free(&tls->ssl);
+    mbedtls_ssl_config_free(&tls->config);
+    mbedtls_ctr_drbg_free(&tls->drbg);
+    mbedtls_entropy_free(&tls->entropy);
+    mbedtls_x509_crt_free(&tls->ca);
+    free(tls);
+    tls = 0;
+}
+
+bool RpJoinClient::transport_send(int fd, const void *data, size_t size)
+{
+    if (!tls)
+        return join_send_all(fd, data, size);
+
+    const uint8_t *cursor = (const uint8_t *)data;
+    uint32_t deadline = rp_now_ms() + JOIN_SEND_TIMEOUT_MS;
+    while (size > 0)
+    {
+        int written = mbedtls_ssl_write(&tls->ssl, cursor, size);
+        if (written > 0)
+        {
+            cursor += written;
+            size -= (size_t)written;
+            continue;
+        }
+        if (written == MBEDTLS_ERR_SSL_WANT_READ || written == MBEDTLS_ERR_SSL_WANT_WRITE)
+        {
+            if (!join_before(rp_now_ms(), deadline))
+                return false;
+            join_sleep_ms(5);
+            continue;
+        }
+        return false;
+    }
     return true;
 }
 
@@ -439,7 +721,7 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
 /* WebSocket                                                                 */
 /* ------------------------------------------------------------------------- */
 
-static bool join_ws_send_frame(int fd, uint8_t opcode, const uint8_t *data, size_t size)
+bool RpJoinClient::ws_send(int fd, uint8_t opcode, const uint8_t *data, size_t size)
 {
     uint8_t header[14];
     size_t used = 0;
@@ -466,7 +748,7 @@ static bool join_ws_send_frame(int fd, uint8_t opcode, const uint8_t *data, size
     memcpy(header + used, mask, 4);
     used += 4;
 
-    if (!join_send_all(fd, header, used))
+    if (!transport_send(fd, header, used))
         return false;
     if (size == 0)
         return true;
@@ -476,7 +758,7 @@ static bool join_ws_send_frame(int fd, uint8_t opcode, const uint8_t *data, size
         return false;
     for (size_t index = 0; index < size; index++)
         masked[index] = data[index] ^ mask[index & 3];
-    bool ok = join_send_all(fd, masked, size);
+    bool ok = transport_send(fd, masked, size);
     free(masked);
     return ok;
 }
@@ -524,6 +806,12 @@ RpJoinClient::RpJoinClient()
     memset(invite, 0, sizeof(invite));
     memset(resume_token, 0, sizeof(resume_token));
     memset(address_text, 0, sizeof(address_text));
+    secure = false;
+    port = JOIN_DEFAULT_PORT;
+    memset(ws_path, 0, sizeof(ws_path));
+    rp_copy(ws_path, sizeof(ws_path), "/api/join/ws");
+    hevc_hw = false;
+    tls = 0;
 
     audio = 0;
     opus = 0;
@@ -595,14 +883,32 @@ bool RpJoinClient::start(const char *address, const char *guest_name, const char
     if (error && error_size)
         error[0] = 0;
 
-    uint16_t port = JOIN_DEFAULT_PORT;
+    uint16_t target_port = JOIN_DEFAULT_PORT;
+    bool target_secure = false;
+    char target_path[192];
+    target_path[0] = 0;
     char invite_key[80];
     invite_key[0] = 0;
-    if (!join_parse_address(address, host, sizeof(host), &port,
+    if (!join_parse_address(address, host, sizeof(host), &target_port,
+                            &target_secure, target_path, sizeof(target_path),
                             invite_key, sizeof(invite_key), error, error_size))
         return false;
 
-    rp_copy(address_text, sizeof(address_text), address);
+    port = target_port;
+    secure = target_secure;
+    rp_copy(ws_path, sizeof(ws_path), target_path);
+
+    /* HEVC wird nur angeboten, wenn der Hardwarepfad jetzt wirklich
+     * initialisierbar ist. Die Softwareentlastung bleibt als Fallback. */
+    hevc_hw = rp_hw_hevc_supported();
+    if (hevc_hw)
+        rp_log_write("join", "HEVC-Hardware verfuegbar");
+    else
+        rp_log_write("join", "HEVC-Hardware nicht verfuegbar; Host bekommt H.264");
+
+    char endpoint[128];
+    snprintf(endpoint, sizeof(endpoint), "%s:%u", host, (unsigned)port);
+    rp_copy(address_text, sizeof(address_text), endpoint);
     rp_copy(name, sizeof(name), guest_name && guest_name[0] ? guest_name : "PS4");
 
     /* Code: Leerzeichen und Bindestriche entfernen, Grossbuchstaben. */
@@ -686,18 +992,10 @@ bool RpJoinClient::start(const char *address, const char *guest_name, const char
 
     /* Der Socket wird im Thread geoeffnet; die Adresse ist geprueft. */
     char display[160];
-    snprintf(display, sizeof(display), "VERBINDE MIT %s:%u", host, port);
+    snprintf(display, sizeof(display), "VERBINDE %s MIT %s:%u",
+             secure ? "VERSCHLUESSELT" : "MIT", host, (unsigned)port);
     set_state(CONNECTING, display);
     set_reason("");
-
-    /* Port an den Thread weitergeben: als Teil der Adresse im Hosttext. */
-    char connect_host[80];
-    snprintf(connect_host, sizeof(connect_host), "%s", host);
-    rp_copy(host, sizeof(host), connect_host);
-    /* Der Port wird ueber address_text nicht gebraucht; im Thread neu gelesen. */
-    char with_port[96];
-    snprintf(with_port, sizeof(with_port), "%s:%u", host, port);
-    rp_copy(address_text, sizeof(address_text), with_port);
 
     thread_running.store(true);
     int rc = pthread_create(&thread, 0, thread_entry, this);
@@ -732,6 +1030,7 @@ void RpJoinClient::stop()
         thread_created.store(false);
     }
     thread_running.store(false);
+    tls_stop();
 
     decoder.stop();
 
@@ -772,26 +1071,20 @@ void *RpJoinClient::thread_entry(void *user)
 bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
 {
     *out_socket = -1;
-
-    char connect_address[96];
-    {
-        pthread_mutex_lock(&lock);
-        snprintf(connect_address, sizeof(connect_address), "%s", address_text);
-        pthread_mutex_unlock(&lock);
-    }
+    tls_stop();
 
     char host_only[64];
-    rp_copy(host_only, sizeof(host_only), connect_address);
-    char *colon = strrchr(host_only, ':');
-    int port = JOIN_DEFAULT_PORT;
-    if (colon && strchr(host_only, ':') == colon)
-    {
-        *colon = 0;
-        port = atoi(colon + 1);
-    }
-
     char service[8];
-    snprintf(service, sizeof(service), "%d", port);
+    int target_port = JOIN_DEFAULT_PORT;
+    bool use_tls = false;
+    {
+        pthread_mutex_lock(&lock);
+        rp_copy(host_only, sizeof(host_only), host);
+        target_port = port;
+        use_tls = secure;
+        pthread_mutex_unlock(&lock);
+    }
+    snprintf(service, sizeof(service), "%d", target_port);
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -826,7 +1119,7 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
     int rc = connect(fd, (struct sockaddr *)&target, sizeof(target));
     if (rc < 0 && errno != EINPROGRESS)
     {
-        snprintf(error, error_size, "Verbindung zu %s:%d: %s", host_only, port, strerror(errno));
+        snprintf(error, error_size, "Verbindung zu %s:%d: %s", host_only, target_port, strerror(errno));
         close(fd);
         return false;
     }
@@ -856,7 +1149,7 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
                 else
                 {
                     snprintf(error, error_size, "Verbindung zu %s:%d: %s",
-                             host_only, port, strerror(socket_error ? socket_error : errno));
+                             host_only, target_port, strerror(socket_error ? socket_error : errno));
                 }
                 break;
             }
@@ -869,7 +1162,7 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
         if (!connected)
         {
             if (!error[0])
-                snprintf(error, error_size, "Zeitueberschreitung bei %s:%d.", host_only, port);
+                snprintf(error, error_size, "Zeitueberschreitung bei %s:%d.", host_only, target_port);
             close(fd);
             return false;
         }
@@ -878,6 +1171,16 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
     if (flags >= 0)
         fcntl(fd, F_SETFL, flags);
     join_set_timeouts(fd);
+
+    if (use_tls)
+    {
+        if (!tls_start(fd, error, error_size))
+        {
+            close(fd);
+            return false;
+        }
+    }
+
     *out_socket = fd;
     return true;
 }
@@ -885,6 +1188,29 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
 bool RpJoinClient::recv_all(int fd, void *data, size_t size, uint32_t deadline_ms)
 {
     uint8_t *cursor = (uint8_t *)data;
+    if (tls)
+    {
+        while (size > 0)
+        {
+            if (stopping())
+                return false;
+            if (!join_before(rp_now_ms(), deadline_ms))
+                return false;
+
+            int got = mbedtls_ssl_read(&tls->ssl, cursor, size);
+            if (got > 0)
+            {
+                cursor += got;
+                size -= (size_t)got;
+                continue;
+            }
+            if (got == MBEDTLS_ERR_SSL_WANT_READ || got == MBEDTLS_ERR_SSL_WANT_WRITE)
+                continue;
+            return false;
+        }
+        return true;
+    }
+
     while (size > 0)
     {
         if (stopping())
@@ -949,18 +1275,19 @@ void RpJoinClient::retry_pause()
 bool RpJoinClient::handshake(int fd, char *error, size_t error_size)
 {
     char host_only[80];
-    rp_copy(host_only, sizeof(host_only), address_text);
-    char *colon = strrchr(host_only, ':');
-    int port = JOIN_DEFAULT_PORT;
-    if (colon && strchr(host_only, ':') == colon)
+    char path[192];
+    int target_port = JOIN_DEFAULT_PORT;
     {
-        *colon = 0;
-        port = atoi(colon + 1);
+        pthread_mutex_lock(&lock);
+        rp_copy(host_only, sizeof(host_only), host);
+        rp_copy(path, sizeof(path), ws_path);
+        target_port = port;
+        pthread_mutex_unlock(&lock);
     }
 
-    char request[640];
+    char request[768];
     int length = snprintf(request, sizeof(request),
-                          "GET /api/join/ws HTTP/1.1\r\n"
+                          "GET %s HTTP/1.1\r\n"
                           "Host: %s:%d\r\n"
                           "Upgrade: websocket\r\n"
                           "Connection: Upgrade\r\n"
@@ -968,13 +1295,13 @@ bool RpJoinClient::handshake(int fd, char *error, size_t error_size)
                           "Sec-WebSocket-Version: 13\r\n"
                           "User-Agent: PlayTogether-PS4\r\n"
                           "\r\n",
-                          host_only, port, JOIN_WS_KEY);
+                          path, host_only, target_port, JOIN_WS_KEY);
     if (length <= 0 || length >= (int)sizeof(request))
     {
         snprintf(error, error_size, "HTTP-Anfrage zu lang.");
         return false;
     }
-    if (!join_send_all(fd, request, (size_t)length))
+    if (!transport_send(fd, request, (size_t)length))
     {
         snprintf(error, error_size, "Host nimmt keine Verbindung an (%s).", strerror(errno));
         return false;
@@ -1048,29 +1375,34 @@ void RpJoinClient::send_hello(int fd)
         pthread_mutex_unlock(&lock);
     }
 
+    char client[224];
+    snprintf(client, sizeof(client), JOIN_CLIENT_INFO_FMT, hevc_hw ? "true" : "false");
+    char extra[420];
+    snprintf(extra, sizeof(extra), "%s%s", resume, client);
+
     if (invite[0])
         snprintf(hello, sizeof(hello),
-                 "{\"hello\":{\"name\":\"%s\",\"invite\":\"%s\"%s" JOIN_CLIENT_INFO "}}",
-                 safe_name, invite, resume);
+                 "{\"hello\":{\"name\":\"%s\",\"invite\":\"%s\"%s}}",
+                 safe_name, invite, extra);
     else if (code[0])
         snprintf(hello, sizeof(hello),
-                 "{\"hello\":{\"name\":\"%s\",\"code\":\"%s\"%s" JOIN_CLIENT_INFO "}}",
-                 safe_name, code, resume);
+                 "{\"hello\":{\"name\":\"%s\",\"code\":\"%s\"%s}}",
+                 safe_name, code, extra);
     else
         snprintf(hello, sizeof(hello),
-                 "{\"hello\":{\"name\":\"%s\"%s" JOIN_CLIENT_INFO "}}",
-                 safe_name, resume);
+                 "{\"hello\":{\"name\":\"%s\"%s}}",
+                 safe_name, extra);
 
-    join_ws_send_frame(fd, 0x1, (const uint8_t *)hello, strlen(hello));
-    rp_log_write("join", "hello sent (%s)", resume[0] ? "resume" :
-                 (invite[0] ? "invite" : (code[0] ? "code" : "nearby")));
+    ws_send(fd, 0x1, (const uint8_t *)hello, strlen(hello));
+    rp_log_write("join", "hello sent (%s, hevc=%d)", resume[0] ? "resume" :
+                 (invite[0] ? "invite" : (code[0] ? "code" : "nearby")), hevc_hw ? 1 : 0);
 }
 
 void RpJoinClient::send_ping(int fd, uint32_t now)
 {
     char ping[48];
     snprintf(ping, sizeof(ping), "{\"ping\":%u}", (unsigned)now);
-    join_ws_send_frame(fd, 0x1, (const uint8_t *)ping, strlen(ping));
+    ws_send(fd, 0x1, (const uint8_t *)ping, strlen(ping));
 }
 
 void RpJoinClient::send_stats(int fd)
@@ -1091,7 +1423,7 @@ void RpJoinClient::send_stats(int fd)
 
 void RpJoinClient::send_text(int fd, const char *text)
 {
-    join_ws_send_frame(fd, 0x1, (const uint8_t *)text, strlen(text));
+    ws_send(fd, 0x1, (const uint8_t *)text, strlen(text));
 }
 
 void RpJoinClient::send_leave(int fd)
@@ -1200,7 +1532,7 @@ void RpJoinClient::send_pad(int fd, uint32_t now, bool force)
         }
     }
 
-    if (!join_ws_send_frame(fd, 0x2, frame, used))
+    if (!ws_send(fd, 0x2, frame, used))
         return;
 
     sequence++;
@@ -1371,11 +1703,11 @@ int RpJoinClient::session_loop(int fd)
 
             if (opcode == 0x9)
             {
-                join_ws_send_frame(fd, 0xA, control, (size_t)length);
+                ws_send(fd, 0xA, control, (size_t)length);
             }
             else if (opcode == 0x8)
             {
-                join_ws_send_frame(fd, 0x8, control, (size_t)length);
+                ws_send(fd, 0x8, control, (size_t)length);
                 return 1;
             }
             continue;
@@ -1845,6 +2177,7 @@ void RpJoinClient::run()
 
         if (!handshake(fd, error, sizeof(error)))
         {
+            tls_stop();
             close(fd);
             bool retry = joined_once && resume_token[0] &&
                          resume_until_ms && join_before(rp_now_ms(), resume_until_ms);
@@ -1865,6 +2198,7 @@ void RpJoinClient::run()
         send_hello(fd);
 
         int result = session_loop(fd);
+        tls_stop();
         close(fd);
 
         if (stopping() || result == 2)

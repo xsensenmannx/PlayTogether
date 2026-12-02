@@ -267,22 +267,22 @@ bool RpH264Decoder::start_codec(bool hevc, char *error, size_t error_size)
         }
     }
 
-    /* H.264 bevorzugt ueber libSceVideodec2 (1080p60). Schlaegt das Modul
-     * oder die Speicherreservierung fehl, decodiert FFmpeg wie bisher. HEVC
-     * bleibt beim Softwarepfad. */
+    /* H.264 und HEVC bevorzugt ueber libSceVideodec2 (1080p60). Schlaegt
+     * das Modul, der HEVC-Core oder die Speicherreservierung fehl, decodiert
+     * FFmpeg wie bisher. */
     hardware = 0;
-    if (!hevc)
     {
         RpHwH264Decoder *candidate = new RpHwH264Decoder();
         char hardware_error[160] = { 0 };
-        if (candidate->start(hardware_error, sizeof(hardware_error)))
+        if (candidate->start(hevc, hardware_error, sizeof(hardware_error)))
         {
             hardware = candidate;
-            rp_log_write("video", "H.264-Hardwaredecoder aktiv");
+            rp_log_write("video", "%s-Hardwaredecoder aktiv", hevc ? "HEVC" : "H.264");
         }
         else
         {
-            rp_log_write("video", "H.264-Hardwaredecoder nicht verfuegbar: %s",
+            rp_log_write("video", "%s-Hardwaredecoder nicht verfuegbar: %s",
+                         hevc ? "HEVC" : "H.264",
                          hardware_error[0] ? hardware_error : "unbekannt");
             delete candidate;
         }

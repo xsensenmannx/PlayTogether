@@ -22,6 +22,7 @@ public:
     ~RpHwH264Decoder();
 
     bool start(char *error, size_t error_size);
+    bool start(bool hevc, char *error, size_t error_size);
     void stop();
     bool running() const;
 
@@ -34,3 +35,8 @@ private:
     struct Impl;
     Impl *impl;
 };
+
+/* Prueft einmalig, ob libSceVideodec2 auf dieser Konsole einen HEVC-
+ * Decoder anlegen kann. Nur dann darf die Join-Anfrage caps.hevc=true
+ * melden; ein reines Software-HEVC bleibt davon getrennt. */
+bool rp_hw_hevc_supported();

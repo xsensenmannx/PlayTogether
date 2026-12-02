@@ -9,14 +9,16 @@
 #include <mutex>
 
 struct OpusDecoder;
+struct RpJoinTls;
 
 /*
  * Play Together: ein Gast an einer laufenden Runde auf dem Host-Rechner.
  *
- * Die App verbindet sich direkt mit dem Play Together Host im LAN
- * (ws://<host>:<port>/api/join/ws), sagt Hallo, wartet auf die Freigabe des
- * Hosts und bekommt dann Bild, Ton und einen eigenen virtuellen Controller.
- * Das ist derselbe Weg, den die Android-, Linux- und Windows-App nehmen.
+ * Die App verbindet sich direkt mit dem Play Together Host - im LAN ueber
+ * ws://<host>:<port>/api/join/ws, ueber das Internet ueber
+ * wss://<host>/<basis>/api/join/ws. Der verschluesselte Weg nutzt mbedTLS
+ * mit dem mitgelieferten CA-Bundle und SNI, damit auch ein Host hinter
+ * einem oeffentlichen Reverse-Proxy erreichbar ist.
  *
  * Der Netzwerk-Thread besitzt den Socket. Decoder und Opus laufen in
  * eigenen Threads; die UI ruft nur start/stop, Controller-Updates und
@@ -40,8 +42,9 @@ public:
     RpJoinClient();
     ~RpJoinClient();
 
-    /* Adresse darf "IP", "IP:PORT", "http://IP:PORT" oder eine Join-URL sein.
-     * Ohne Port gilt 19113 (Play-Together-Standard). */
+    /* Adresse darf "IP", "IP:PORT", "http://IP:PORT", "https://host/basis"
+     * oder eine vollstaendige Join-URL sein. Ohne Schema gilt ws://, ohne
+     * Port 19113. Bei https/wss gilt Port 443 und TLS mit CA-Pruefung. */
     bool start(const char *address, const char *name, const char *code,
                RpAudio *audio, char *error, size_t error_size);
     void stop();
@@ -98,8 +101,12 @@ private:
     void run();
 
     bool open_socket(char *error, size_t error_size, int *out_socket);
+    bool tls_start(int socket, char *error, size_t error_size);
+    void tls_stop();
+    bool transport_send(int socket, const void *data, size_t size);
     bool handshake(int socket, char *error, size_t error_size);
     bool recv_all(int socket, void *data, size_t size, uint32_t deadline_ms);
+    bool ws_send(int socket, uint8_t opcode, const uint8_t *data, size_t size);
     void retry_pause();
     int session_loop(int socket);
     void send_hello(int socket);
@@ -151,6 +158,13 @@ private:
     char invite[80];
     char resume_token[160];
     char address_text[96];
+    /* Ziel der Verbindung, einmal beim Start geparst. open_socket und
+     * handshake lesen nur noch diese Felder. */
+    bool secure;
+    uint16_t port;
+    char ws_path[192];
+    bool hevc_hw;
+    RpJoinTls *tls;
 
     RpAudio *audio;
     RpH264Decoder decoder;

@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Play Together - Einstiegspunkt und Oberflaeche.
  *
  * Aufbau:
@@ -20,6 +20,8 @@
 #include "psn.h"
 #include "join.h"
 #include "minion.h"
+#include "camera.h"
+#include "qr.h"
 
 #include <pthread.h>
 #include <unistd.h>
@@ -55,6 +57,7 @@ enum Screen
     SCREEN_MESSAGE,
     SCREEN_WAKE,
     SCREEN_JOIN_SETUP,
+    SCREEN_JOIN_QR,
     SCREEN_JOIN,
     SCREEN_GAMES
 };
@@ -147,6 +150,19 @@ static char g_games_notice[224];
 static bool g_games_notice_error = false;
 static uint32_t g_games_notice_time = 0;
 static uint32_t g_games_repeat_time = 0;
+
+/* QR-Import: Vorschau, Status und die zuletzt erkannte Adresse. */
+static constexpr int QR_PREVIEW_WIDTH = 48;
+static constexpr int QR_PREVIEW_HEIGHT = 30;
+static uint8_t g_qr_preview[QR_PREVIEW_WIDTH * QR_PREVIEW_HEIGHT];
+static bool g_qr_preview_valid = false;
+static bool g_qr_camera_ready = false;
+static bool g_qr_status_error = false;
+static char g_qr_status[192];
+static char g_qr_notice[192];
+static uint32_t g_qr_notice_time = 0;
+static uint32_t g_qr_next_update = 0;
+static uint32_t g_qr_next_scan = 0;
 
 static void message_show(const char *title, const char *line1, const char *line2,
                          const char *hint, bool error, int action);
@@ -556,7 +572,7 @@ static void home_input()
 
     if (g_home_selected == 0)
     {
-        g_join_selected = g_storage.settings.join_address[0] ? 3 : 0;
+        g_join_selected = g_storage.settings.join_address[0] ? 4 : 0;
         g_screen = SCREEN_JOIN_SETUP;
     }
     else if (g_home_selected == 1)
@@ -624,6 +640,201 @@ static void start_join()
     g_screen = SCREEN_JOIN;
 }
 
+/* ------------------------------------------------------------------------- */
+/* QR-Import                                                                 */
+/* ------------------------------------------------------------------------- */
+
+static void qr_apply(const char *text)
+{
+    rp_copy(g_storage.settings.join_address, sizeof(g_storage.settings.join_address), text);
+    /* Ein Join-Link bringt seinen Invite-Key im Fragment mit; join.cpp liest
+     * ihn direkt aus der Adresse. Ein alter Code aus einer frueheren Runde
+     * darf die neue Verbindung nicht ueberschreiben. */
+    g_storage.settings.join_code[0] = 0;
+    g_storage.save_settings();
+
+    rp_camera_close();
+    g_qr_camera_ready = false;
+    g_qr_preview_valid = false;
+    snprintf(g_qr_notice, sizeof(g_qr_notice), "QR-CODE UEBERNOMMEN: %s", text);
+    g_qr_notice_time = rp_now_ms();
+    rp_log_write("qr", "Adresse uebernommen: %s", text);
+
+    g_join_selected = 0;
+    g_screen = SCREEN_JOIN_SETUP;
+}
+
+static void qr_scan_usb()
+{
+    char text[192];
+    char error[192];
+    text[0] = 0;
+    error[0] = 0;
+    if (rp_qr_scan_usb(text, sizeof(text), error, sizeof(error)))
+    {
+        qr_apply(text);
+        return;
+    }
+    rp_copy(g_qr_status, sizeof(g_qr_status), error);
+    g_qr_status_error = true;
+}
+
+static void qr_open()
+{
+    g_screen = SCREEN_JOIN_QR;
+    g_qr_preview_valid = false;
+    g_qr_status_error = false;
+    g_qr_notice[0] = 0;
+    snprintf(g_qr_status, sizeof(g_qr_status), "Kamera wird gestartet...");
+
+    uint32_t user_id = g_user > 0 ? (uint32_t)g_user : 0;
+    char error[160];
+    error[0] = 0;
+    g_qr_camera_ready = rp_camera_open(user_id, error, sizeof(error));
+    if (g_qr_camera_ready)
+    {
+        snprintf(g_qr_status, sizeof(g_qr_status),
+                 "Kamera aktiv - QR-Code in den Rahmen halten.");
+        g_qr_next_update = 0;
+        g_qr_next_scan = rp_now_ms() + 300;
+    }
+    else
+    {
+        rp_copy(g_qr_status, sizeof(g_qr_status),
+                error[0] ? error : "Keine Kamera gefunden.");
+        g_qr_status_error = true;
+    }
+}
+
+static void qr_close()
+{
+    rp_camera_close();
+    g_qr_camera_ready = false;
+    g_qr_preview_valid = false;
+    g_join_selected = 3;
+    g_screen = SCREEN_JOIN_SETUP;
+}
+
+static void qr_tick()
+{
+    if (!g_qr_camera_ready)
+        return;
+
+    uint32_t now = rp_now_ms();
+    if (now < g_qr_next_update)
+        return;
+    g_qr_next_update = now + 100;
+
+    RpCameraView view;
+    view.yuy2 = 0;
+    view.width = 0;
+    view.height = 0;
+    char error[160];
+    error[0] = 0;
+    if (!rp_camera_update(&view, error, sizeof(error)))
+    {
+        if (!g_qr_preview_valid)
+        {
+            rp_copy(g_qr_status, sizeof(g_qr_status),
+                    error[0] ? error : "Kamera liefert noch kein Bild.");
+            g_qr_status_error = true;
+        }
+        return;
+    }
+
+    g_qr_status_error = false;
+    snprintf(g_qr_status, sizeof(g_qr_status),
+             "Kamera aktiv - QR-Code in den Rahmen halten.");
+    for (int y = 0; y < QR_PREVIEW_HEIGHT; y++)
+    {
+        int source_y = (y * view.height) / QR_PREVIEW_HEIGHT;
+        if (source_y >= view.height)
+            source_y = view.height - 1;
+        for (int x = 0; x < QR_PREVIEW_WIDTH; x++)
+        {
+            int source_x = (x * view.width) / QR_PREVIEW_WIDTH;
+            if (source_x >= view.width)
+                source_x = view.width - 1;
+            g_qr_preview[y * QR_PREVIEW_WIDTH + x] =
+                view.yuy2[((size_t)source_y * (size_t)view.width + (size_t)source_x) * 2];
+        }
+    }
+    g_qr_preview_valid = true;
+
+    if (now < g_qr_next_scan)
+        return;
+    g_qr_next_scan = now + 500;
+
+    char text[192];
+    text[0] = 0;
+    if (rp_qr_decode_yuy2(view.yuy2, view.width, view.height, text, sizeof(text)))
+        qr_apply(text);
+}
+
+static void draw_join_qr(RpCanvas &canvas)
+{
+    rp_draw_background(canvas);
+    rp_draw_header(canvas, "QR-IMPORT", "HOST-ADRESSE OHNE TIPPSEN UEBERNEHMEN");
+
+    rp_text(canvas, 120, 170, 2.8f, RP_WHITE, "QR-CODE SCANNEN");
+    rp_text(canvas, 120, 214, 1.9f, RP_MUTED,
+            "Richte die PS4-Kamera auf den QR-Code im Play-Together-Host. Der Code wird automatisch uebernommen.");
+    rp_text(canvas, 120, 246, 1.9f, RP_MUTED,
+            "Ohne Kamera: Datei playtogether-join.png auf einen USB-Stick legen und X druecken.");
+
+    const int preview_x = 576;
+    const int preview_y = 286;
+    const int preview_width = 768;
+    const int preview_height = 480;
+    canvas.rect(preview_x - 6, preview_y - 6, preview_width + 12, preview_height + 12,
+                RP_CARD_SOFT);
+
+    if (g_qr_preview_valid)
+    {
+        const int block = 16;
+        for (int y = 0; y < QR_PREVIEW_HEIGHT; y++)
+        {
+            for (int x = 0; x < QR_PREVIEW_WIDTH; x++)
+            {
+                uint8_t value = g_qr_preview[y * QR_PREVIEW_WIDTH + x];
+                RpColor color = { value, value, value };
+                canvas.rect(preview_x + x * block, preview_y + y * block,
+                            block, block, color);
+            }
+        }
+        canvas.rect(preview_x - 6, preview_y - 6, preview_width + 12, 3, RP_GREEN);
+        canvas.rect(preview_x - 6, preview_y + preview_height + 3, preview_width + 12, 3, RP_GREEN);
+        canvas.rect(preview_x - 6, preview_y - 6, 3, preview_height + 12, RP_GREEN);
+        canvas.rect(preview_x + preview_width + 3, preview_y - 6, 3, preview_height + 12, RP_GREEN);
+    }
+    else
+    {
+        canvas.rect(preview_x, preview_y, preview_width, preview_height, RP_CARD);
+        rp_text_centered(canvas, preview_x + preview_width / 2, preview_y + 200, 2.6f,
+                         RP_MUTED, "KAMERA-VORSCHAU");
+        rp_text_centered(canvas, preview_x + preview_width / 2, preview_y + 250, 1.8f,
+                         RP_MUTED, "NOCH KEIN BILD");
+    }
+
+    rp_text_wrapped(canvas, 180, 790, 1560, 1.9f,
+                    g_qr_status_error ? RP_YELLOW : RP_GREEN,
+                    g_qr_status, 28, 2);
+    rp_text(canvas, 120, 900, 1.7f, RP_MUTED,
+            "USB: PLAYTOGETHER-JOIN.PNG ODER .JPG IM WURZELVERZEICHNIS DES STICKS");
+    rp_draw_footer(canvas, "X USB-BILD SCANNEN   O ZURUECK");
+}
+
+static void join_qr_input()
+{
+    if (pad_pressed(ORBIS_PAD_BUTTON_CIRCLE))
+    {
+        qr_close();
+        return;
+    }
+    if (pad_pressed(ORBIS_PAD_BUTTON_CROSS))
+        qr_scan_usb();
+}
+
 static void draw_join_setup(RpCanvas &canvas)
 {
     rp_draw_background(canvas);
@@ -658,29 +869,33 @@ static void draw_join_setup(RpCanvas &canvas)
         { "HOST-ADRESSE", address, "IP, DNS-NAME ODER KOMPLETTER JOIN-LINK" },
         { "GASTNAME", name, "SO ERSCHEINST DU BEIM HOST" },
         { "CODE", code, "6-ZEICHEN-CODE ODER 32-HEX-INVITE-KEY" },
+        { "QR-IMPORT", "KAMERA ODER USB-BILD", "QR-CODE DES HOSTS SCANNEN" },
         { "BEITRETEN", "SPIELERPLATZ ANFRAGEN", "DER HOST BESTAETIGT DEN BEITRITT" },
     };
 
-    int y = 350;
-    for (int index = 0; index < 4; index++)
+    int y = 330;
+    for (int index = 0; index < 5; index++)
     {
         bool selected = index == g_join_selected;
-        int height = 118;
+        int height = 98;
         canvas.rect(120, y, 1680, height, selected ? RP_CARD_SOFT : RP_CARD);
         if (selected)
-            canvas.rect(120, y, 7, height, index == 3 ? RP_GREEN : RP_ACCENT);
-        rp_text(canvas, 160, y + 20, 2.6f, RP_WHITE, rows[index].label);
-        rp_text(canvas, 700, y + 20, 2.6f,
+            canvas.rect(120, y, 7, height, index == 4 ? RP_GREEN : RP_ACCENT);
+        rp_text(canvas, 160, y + 16, 2.4f, RP_WHITE, rows[index].label);
+        rp_text(canvas, 700, y + 16, 2.4f,
                 index == 0 && !g_storage.settings.join_address[0] ? RP_YELLOW
                                                                   : (selected ? RP_GREEN : RP_MUTED),
                 rows[index].value);
-        rp_text(canvas, 160, y + 72, 1.9f, RP_MUTED, rows[index].hint);
-        y += height + 10;
+        rp_text(canvas, 160, y + 58, 1.8f, RP_MUTED, rows[index].hint);
+        y += height + 8;
     }
 
-    rp_text(canvas, 120, 890, 1.9f, RP_MUTED,
-            "TIPP: IP/DNS-NAME STEHT IM HOST-FENSTER. AUS DEM INTERNET: PORT 19113 WEITERLEITEN.");
-    rp_draw_footer(canvas, "X AENDERN/BEITRETEN   HOCH/RUNTER AUSWAHL   O ZURUECK");
+    if (g_qr_notice[0] && rp_now_ms() - g_qr_notice_time < 8000)
+        rp_text(canvas, 120, 890, 1.7f, RP_GREEN, g_qr_notice);
+    else
+        rp_text(canvas, 120, 890, 1.7f, RP_MUTED,
+                "TIPP: AUS DEM INTERNET HTTPS/WSS-ADRESSE DES HOSTS EINTRAGEN ODER QR-CODE SCANNEN.");
+    rp_draw_footer(canvas, "X AENDERN/SCANNEN/BEITRETEN   HOCH/RUNTER AUSWAHL   O ZURUECK");
 }
 
 static void join_setup_input()
@@ -698,7 +913,7 @@ static void join_setup_input()
     }
     if (pad_pressed(ORBIS_PAD_BUTTON_DOWN))
     {
-        if (g_join_selected < 3)
+        if (g_join_selected < 4)
             g_join_selected++;
     }
     if (!pad_pressed(ORBIS_PAD_BUTTON_CROSS))
@@ -713,6 +928,8 @@ static void join_setup_input()
     else if (g_join_selected == 2)
         keypad_open(KEYPAD_JOIN_CODE, "EINLADUNGSCODE", JOIN_CODE_KEYS, 7, 40,
                     g_storage.settings.join_code);
+    else if (g_join_selected == 3)
+        qr_open();
     else
         start_join();
 }
@@ -887,7 +1104,7 @@ static void join_input()
         if (ended || rp_now_ms() - g_join_leave_time >= 1500)
         {
             finish_join();
-            g_join_selected = 3;
+            g_join_selected = 4;
             g_screen = SCREEN_JOIN_SETUP;
         }
         return;
@@ -898,7 +1115,7 @@ static void join_input()
         if (pad_pressed(ORBIS_PAD_BUTTON_CROSS))
         {
             finish_join();
-            g_join_selected = 3;
+            g_join_selected = 4;
             g_screen = SCREEN_JOIN_SETUP;
         }
         else if (pad_pressed(ORBIS_PAD_BUTTON_CIRCLE))
@@ -2016,7 +2233,7 @@ static void message_input()
     if (target == SCREEN_HOSTS)
         g_host_selected = 0;
     else if (target == SCREEN_JOIN_SETUP)
-        g_join_selected = 3;
+        g_join_selected = 4;
     g_screen = (Screen)target;
 }
 
@@ -2463,10 +2680,14 @@ int main(void)
                 case SCREEN_MESSAGE: message_input(); break;
                 case SCREEN_WAKE: wake_input(); break;
                 case SCREEN_JOIN_SETUP: join_setup_input(); break;
+                case SCREEN_JOIN_QR: join_qr_input(); break;
                 case SCREEN_JOIN: join_input(); break;
                 case SCREEN_GAMES: games_input(); break;
             }
         }
+
+        if (g_screen == SCREEN_JOIN_QR)
+            qr_tick();
 
         g_video.begin_frame();
         switch (g_screen)
@@ -2482,6 +2703,7 @@ int main(void)
             case SCREEN_MESSAGE: draw_message_screen(g_video); break;
             case SCREEN_WAKE: draw_wake(g_video); break;
             case SCREEN_JOIN_SETUP: draw_join_setup(g_video); break;
+            case SCREEN_JOIN_QR: draw_join_qr(g_video); break;
             case SCREEN_JOIN: draw_join(g_video); break;
             case SCREEN_GAMES: draw_games(g_video); break;
         }
@@ -2498,6 +2720,7 @@ int main(void)
 
     g_backend.stop();
     g_audio.stop();
+    rp_camera_close();
     g_video.shutdown();
     free(g_frame_buffer);
     g_frame_buffer = 0;

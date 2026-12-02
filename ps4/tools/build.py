@@ -53,7 +53,7 @@ PSN_BUILD = Path(os.environ.get("PS4_PSN_BUILD", DEPS_DIR / "chiaki-psn-build"))
 TITLE = "Play Together"
 TITLE_ID = "BREW00091"
 CONTENT_ID = "IV0000-BREW00091_00-PLAYTOGETHER0000"
-APP_VER = "01.07"
+APP_VER = "01.08"
 CATEGORY = "gd"
 PAID = "0x3800000000000011"
 PKG_NAME = f"PlayTogether-{TITLE_ID}.pkg"
@@ -234,6 +234,7 @@ def build(out_dir: Path, psn: bool = True) -> Path:
         "-I", str(CHIAKI_SRC / "third-party" / "jerasure" / "include"),
         "-I", str(CHIAKI_SRC / "third-party" / "gf-complete" / "include"),
         "-I", str(APP_DIR),
+        "-I", str(APP_DIR / "third_party" / "quirc"),
         "-I", str(PSN_DIR),
         "-I", str(PSN_DIR / "include"),
     ]
@@ -248,6 +249,19 @@ def build(out_dir: Path, psn: bool = True) -> Path:
             "-DCHIAKI_PS4=1", "-DCHIAKI_DISABLE_AIA=1",
             "-DRP_ENABLE_PSN=1",
             "-O2", "-std=c++17", "-c", "-o", str(obj), str(source),
+        ])
+        objects.append(str(obj))
+
+    quirc_dir = APP_DIR / "third_party" / "quirc"
+    quirc_sources = sorted(quirc_dir.glob("*.c"))
+    if not quirc_sources:
+        raise BuildError(f"quirc-Quellen fehlen: {quirc_dir}")
+    for source in quirc_sources:
+        obj = obj_dir / f"quirc_{source.stem}.o"
+        run([
+            zig, "cc", "--target=x86_64-freebsd", "-fPIC", "-funwind-tables",
+            "-nostdinc", *common_includes,
+            "-O2", "-std=gnu11", "-c", "-o", str(obj), str(source),
         ])
         objects.append(str(obj))
 

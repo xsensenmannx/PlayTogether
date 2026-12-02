@@ -49,11 +49,16 @@ constexpr int32_t kMemWbGarlic = 10;  /* ORBIS_KERNEL_WB_GARLIC */
 constexpr int32_t kProtRw = 0x33;
 
 constexpr uint32_t kCodecAvc = 1;
+constexpr uint32_t kCodecHevc = 974921; /* SCE_VIDEODEC2_CODEC_TYPE_HEVC */
 constexpr uint32_t kResourceEmbedded = 1;
 constexpr uint32_t kProfileHigh = 100;
+constexpr uint32_t kHevcProfileMain = 1;
 constexpr uint32_t kLevel51 = 51;
+constexpr uint32_t kHevcLevel41 = 123;
 constexpr uint64_t kAffinityAll = 0x3Full;
 constexpr int32_t kThreadPrio = 700;
+constexpr int kHevcDpbFrames = 6;
+constexpr int kHevcGpuLoadLevel = 3;
 
 /* ------------------------------------------------------------------ */
 /* libSceVideodec2 ABI (reversed, auf PS4 validiert)                   */
@@ -110,6 +115,21 @@ typedef struct
     uint32_t frameBufferAlignment;
     uint32_t reserved0;
 } Videodec2DecoderMemoryInfo;
+
+/* Nur fuer HEVC. Die Bibliothek liest Tier, Bit-Tiefe und GPU-Last hier
+ * heraus; ein NULL-Zeiger laesst Defaults stehen, die nicht zum Stream
+ * passen und den Decoder-Core stoeren. */
+typedef struct
+{
+    uint64_t thisSize;
+    int32_t tierType;
+    int8_t maxBitDepthLuma;
+    int8_t maxBitDepthChroma;
+    uint16_t reserved0;
+    int32_t maxTemporalIdToDecode;
+    uint32_t hdrFrameFormat;
+    uint32_t gpuLoadLevel;
+} Videodec2HevcExtraConfigInfo;
 
 typedef struct
 {
@@ -391,11 +411,41 @@ void release_api()
 }
 
 void fill_decoder_config(Videodec2DecoderConfigInfo *config,
-                         Videodec2ComputeQueue queue, int width, int height)
+                         Videodec2ComputeQueue queue, int width, int height,
+                         bool hevc, Videodec2HevcExtraConfigInfo *extra)
 {
     memset(config, 0, sizeof(*config));
     config->thisSize = sizeof(*config);
     config->resourceType = kResourceEmbedded;
+    if (hevc)
+    {
+        config->codecType = kCodecHevc;
+        config->profile = kHevcProfileMain;
+        config->maxLevel = kHevcLevel41;
+        config->maxFrameWidth = (width + 63) & ~63;
+        config->maxFrameHeight = (height + 63) & ~63;
+        config->maxDpbFrameCount = kHevcDpbFrames;
+        config->decodePipelineDepth = kPipelineDepth;
+        config->computeQueue = queue;
+        config->cpuAffinityMask = kAffinityAll;
+        config->cpuThreadPriority = kThreadPrio;
+        config->optimizeProgressiveVideo = true;
+        config->checkMemoryType = false;
+        if (extra)
+        {
+            memset(extra, 0, sizeof(*extra));
+            extra->thisSize = sizeof(*extra);
+            extra->tierType = 1; /* High tier; deckt Main-Streams mit ab. */
+            extra->maxBitDepthLuma = 8;
+            extra->maxBitDepthChroma = 8;
+            extra->maxTemporalIdToDecode = -1;
+            extra->hdrFrameFormat = 0;
+            extra->gpuLoadLevel = kHevcGpuLoadLevel;
+            config->extraConfigInfo = extra;
+        }
+        return;
+    }
+
     config->codecType = kCodecAvc;
     config->profile = kProfileHigh;
     config->maxLevel = kLevel51;
@@ -408,6 +458,7 @@ void fill_decoder_config(Videodec2DecoderConfigInfo *config,
     config->cpuThreadPriority = kThreadPrio;
     config->optimizeProgressiveVideo = true;
     config->checkMemoryType = false;
+    config->extraConfigInfo = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -680,7 +731,7 @@ struct RpHwH264Decoder::Impl
     ~Impl();
 
     void reset_state();
-    bool create(char *error, size_t error_size);
+    bool create(bool hevc, char *error, size_t error_size);
     void destroy();
     int decode(const uint8_t *data, size_t size, uint8_t *destination);
 
@@ -695,6 +746,8 @@ struct RpHwH264Decoder::Impl
 
     Videodec2Decoder decoder;
     Videodec2DecoderConfigInfo config;
+    Videodec2HevcExtraConfigInfo hevc_extra;
+    bool hevc;
     bool api_acquired;
 
     void *cpu_mem;
@@ -743,7 +796,7 @@ struct RpHwH264Decoder::Impl
 };
 
 RpHwH264Decoder::Impl::Impl()
-    : decoder(nullptr), api_acquired(false),
+    : decoder(nullptr), hevc(false), api_acquired(false),
       cpu_mem(nullptr), cpu_off(0), cpu_size(0),
       gpu_mem(nullptr), gpu_off(0), gpu_size(0),
       cpugpu_mem(nullptr), cpugpu_off(0), cpugpu_size(0),
@@ -754,6 +807,7 @@ RpHwH264Decoder::Impl::Impl()
       x_lut(nullptr), x_lut_src_w(0), wc_scratch(nullptr), wc_scratch_size(0)
 {
     memset(&config, 0, sizeof(config));
+    memset(&hevc_extra, 0, sizeof(hevc_extra));
     memset(au_mem, 0, sizeof(au_mem));
     memset(au_off, 0, sizeof(au_off));
     memset(au_cap, 0, sizeof(au_cap));
@@ -774,6 +828,7 @@ void RpHwH264Decoder::Impl::reset_state()
 {
     decoder = nullptr;
     memset(&config, 0, sizeof(config));
+    memset(&hevc_extra, 0, sizeof(hevc_extra));
     cpu_mem = nullptr; cpu_off = 0; cpu_size = 0;
     gpu_mem = nullptr; gpu_off = 0; gpu_size = 0;
     cpugpu_mem = nullptr; cpugpu_off = 0; cpugpu_size = 0;
@@ -791,10 +846,11 @@ void RpHwH264Decoder::Impl::reset_state()
     x_lut_src_w = 0;
 }
 
-bool RpHwH264Decoder::Impl::create(char *error, size_t error_size)
+bool RpHwH264Decoder::Impl::create(bool hevc, char *error, size_t error_size)
 {
     destroy();
     reset_state();
+    this->hevc = hevc;
 
     if (!acquire_api())
     {
@@ -803,7 +859,8 @@ bool RpHwH264Decoder::Impl::create(char *error, size_t error_size)
     }
     api_acquired = true;
 
-    fill_decoder_config(&config, g_api.queue, kMaxFrameWidth, kMaxFrameHeight);
+    fill_decoder_config(&config, g_api.queue, kMaxFrameWidth, kMaxFrameHeight,
+                        hevc, &hevc_extra);
 
     Videodec2DecoderMemoryInfo memory;
     memset(&memory, 0, sizeof(memory));
@@ -952,10 +1009,11 @@ bool RpHwH264Decoder::Impl::create(char *error, size_t error_size)
     }
 
     rp_log_write("video",
-                 "videodec2: H.264 bereit %dx%d (coded %dx%d) dpb=%d depth=%d "
+                 "videodec2: %s bereit %dx%d (coded %dx%d) dpb=%d depth=%d "
                  "fb=%zu x%d %s workers=%d",
+                 hevc ? "HEVC" : "H.264",
                  kMaxFrameWidth, kMaxFrameHeight, config.maxFrameWidth,
-                 config.maxFrameHeight, kDpbFrames, kPipelineDepth,
+                 config.maxFrameHeight, config.maxDpbFrameCount, kPipelineDepth,
                  fb_stride, fb_count, fb_alias ? "cacheable" : "WC_GARLIC",
                  worker_count);
     return true;
@@ -1306,9 +1364,14 @@ RpHwH264Decoder::~RpHwH264Decoder()
 
 bool RpHwH264Decoder::start(char *error, size_t error_size)
 {
+    return start(false, error, error_size);
+}
+
+bool RpHwH264Decoder::start(bool hevc, char *error, size_t error_size)
+{
     if (!impl)
         impl = new Impl();
-    return impl->create(error, error_size);
+    return impl->create(hevc, error, error_size);
 }
 
 void RpHwH264Decoder::stop()
@@ -1328,4 +1391,92 @@ int RpHwH264Decoder::decode(const uint8_t *data, size_t size,
     if (!impl)
         return -1;
     return impl->decode(data, size, destination);
+}
+
+/* ------------------------------------------------------------------ */
+/* HEVC-Verfuegbarkeit                                                 */
+/* ------------------------------------------------------------------ */
+
+namespace
+{
+
+bool probe_hevc_decoder()
+{
+    if (!acquire_api())
+        return false;
+
+    Videodec2DecoderConfigInfo config;
+    Videodec2HevcExtraConfigInfo extra;
+    fill_decoder_config(&config, g_api.queue, kMaxFrameWidth, kMaxFrameHeight,
+                        true, &extra);
+
+    Videodec2DecoderMemoryInfo memory;
+    memset(&memory, 0, sizeof(memory));
+    memory.thisSize = sizeof(memory);
+    int rc = g_api.QueryDecoderMemoryInfo(&config, &memory);
+    if (rc < 0)
+    {
+        rp_log_write("video", "videodec2: HEVC QueryDecoderMemoryInfo -> 0x%08x",
+                     (unsigned)rc);
+        release_api();
+        return false;
+    }
+
+    void *cpu_mem = nullptr, *gpu_mem = nullptr, *cpugpu_mem = nullptr;
+    off_t cpu_off = 0, gpu_off = 0, cpugpu_off = 0;
+    size_t cpu_size = 0, gpu_size = 0, cpugpu_size = 0;
+    bool allocated = true;
+    if (memory.cpuMemorySize)
+        allocated = allocated && alloc_dmem((size_t)memory.cpuMemorySize, kMemOnion,
+                                            &cpu_mem, &cpu_off, &cpu_size);
+    if (allocated && memory.gpuMemorySize)
+        allocated = alloc_dmem((size_t)memory.gpuMemorySize, kMemGarlic,
+                               &gpu_mem, &gpu_off, &gpu_size);
+    if (allocated && memory.cpuGpuMemorySize)
+        allocated = alloc_dmem((size_t)memory.cpuGpuMemorySize, kMemOnion,
+                               &cpugpu_mem, &cpugpu_off, &cpugpu_size);
+
+    bool supported = false;
+    if (allocated)
+    {
+        memory.cpuMemory = cpu_mem;
+        memory.gpuMemory = gpu_mem;
+        memory.cpuGpuMemory = cpugpu_mem;
+        Videodec2Decoder decoder = nullptr;
+        rc = g_api.CreateDecoder(&config, &memory, &decoder);
+        if (rc >= 0 && decoder)
+        {
+            supported = true;
+            g_api.DeleteDecoder(decoder);
+        }
+        else
+        {
+            rp_log_write("video", "videodec2: HEVC CreateDecoder -> 0x%08x",
+                         (unsigned)rc);
+        }
+    }
+    else
+    {
+        rp_log_write("video", "videodec2: HEVC-Probe ohne Speicher");
+    }
+
+    free_dmem(&cpu_mem, &cpu_off, &cpu_size);
+    free_dmem(&gpu_mem, &gpu_off, &gpu_size);
+    free_dmem(&cpugpu_mem, &cpugpu_off, &cpugpu_size);
+    release_api();
+    return supported;
+}
+
+} // namespace
+
+bool rp_hw_hevc_supported()
+{
+    static std::atomic<int> cached(0);
+    int value = cached.load();
+    if (value != 0)
+        return value > 0;
+
+    bool supported = probe_hevc_decoder();
+    cached.store(supported ? 1 : -1);
+    return supported;
 }

@@ -14,7 +14,7 @@
   <a href="https://github.com/xsensenmannx/PlayTogether/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/xsensenmannx/PlayTogether?display_name=tag&sort=semver&color=4f8cff" /></a>
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-GPL--3.0_--_AGPL--3.0-green" /></a>
   <img alt="platforms" src="https://img.shields.io/badge/platforms-PS4_·_PS4_Pro_·_PC_·_Android_·_iPhone-lightgrey" />
-  <img alt="version" src="https://img.shields.io/badge/console-0.4.4_·_01.07-4f8cff" />
+  <img alt="version" src="https://img.shields.io/badge/console-0.5.0_·_01.08-4f8cff" />
 </p>
 
 <p align="center">
@@ -40,8 +40,10 @@ installer and is only for development.
 ## What it does
 
 - **Play Together.** Join a round hosted on a PC or phone as guest 2–4, over
-  the LAN or a reachable internet address. Video, Opus audio, DS4 input,
-  touch, motion, rumble and the light bar run on the PS4.
+  the LAN or through the host's public HTTPS endpoint. Video, Opus audio, DS4
+  input, touch, motion, rumble and the light bar run on the PS4. The join
+  screen accepts an address, a full link or a QR code; H.264 and HEVC use the
+  PS4 hardware decoder when available.
 - **Remote Play.** Stream directly from a PS5 over LAN or PSN, with 720p or
   1080p at 30 or 60 FPS, hardware H.264 and a visible LAN fallback.
 - **Games.** Open the library of a LAN PS5, start a game, close it, and see
@@ -60,7 +62,13 @@ conversion and invite creation stay on the PC or phone.
 3. Note the host address, for example `192.168.1.42:19113`.
 4. On the PS4, open **PLAY TOGETHER**, enter the address and a guest name, and
    choose **BEITRETEN**.
-5. Confirm the guest on the host. The stream starts automatically.
+5. Or choose **QR-IMPORT** and hold the PS4 camera to the host QR code. Without
+   a camera, put `playtogether-join.png` on a USB stick and press **X**.
+6. Confirm the guest on the host. The stream starts automatically.
+
+For internet rounds the host needs a public HTTPS/WSS endpoint; enter its
+`https://…` or `wss://…` address, or scan the host's join QR code. The PS4
+verifies the certificate against the bundled CA store.
 
 For Remote Play, pair the PS5 once with its LAN IP and the eight-digit PIN from
 **Settings → System → Remote Play → Link Device**. For the games library,
@@ -74,7 +82,7 @@ Leave a stream with **L1 + R1 + Options**. The full German walkthrough is in
 
 | Screen | What you do |
 |---|---|
-| **PLAY TOGETHER** | Enter host address, guest name and optional code; join. |
+| **PLAY TOGETHER** | Enter host address, guest name and optional code; scan a QR code; join. |
 | **REMOTE PLAY** | Pair and start a LAN or PSN PS5. |
 | **SPIELE** | Browse, start and close games on a LAN PS5. |
 | **EINSTELLUNGEN** | Resolution, frame rate, bitrate, volume and PSN account. |
@@ -115,11 +123,13 @@ The full dependency list, build variables and layout are in
 
 ## Status
 
-The PKG structure, artwork, ELF link, hardware H.264 path and games client
-compile, and the host checks pass. **Nothing in this release has been run on
-real PS4 hardware yet.** If something fails, send the PS4 model, firmware,
-GoldHEN version, the exact screen text and `/data/ps4remoteplay/rp.log`.
-Tokens are redacted before the log is written.
+The PKG structure, artwork, ELF link, hardware H.264/HEVC path and games client
+compile, and the host checks pass. The WSS and QR paths are covered by build and
+offline decoder checks. **Nothing in this release has been run on real PS4
+hardware yet**, so HEVC probe timing, camera capture and TLS handshakes still
+need a console test. If something fails, send the PS4 model, firmware, GoldHEN
+version, the exact screen text and `/data/ps4remoteplay/rp.log`. Tokens are
+redacted before the log is written.
 
 The tester checklist is in
 [ps4/TESTER-CHECKLISTE.md](ps4/TESTER-CHECKLISTE.md). Release notes are in
@@ -127,10 +137,11 @@ The tester checklist is in
 
 ## Known limits
 
-- Plain `ws://`; no TLS/WSS, WebRTC or QR import on the PS4. Use a trusted
-  network, a firewall allow-list or a VPN for internet joins.
-- HEVC is software-only; H.264 is the hardware path and the recommended
-  setting for 1080p60.
+- The native internet path is TLS/WSS to a host that publishes a public HTTPS
+  endpoint. Peer-to-peer WebRTC (ICE/DTLS/SCTP) is not part of this client yet;
+  a host without a public endpoint still needs a VPN or a tunnel.
+- QR import needs the PS4 camera or a USB image. Camera capture and HEVC
+  hardware decoding are compiled but not yet verified on console hardware.
 - No game icons, uploads, file browser, conversion or invite creation inside
   the PS4 app.
 - The games library works over LAN only, not over PSN.

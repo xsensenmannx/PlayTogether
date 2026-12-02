@@ -3,6 +3,22 @@
 The native PS4/PS4 Pro client. Host and desktop/phone app versions are in the
 top-level [CHANGELOG.md](../CHANGELOG.md).
 
+## 0.5.0
+
+- **WSS/TLS:** `https://` and `wss://` join addresses now work. TLS 1.2+ with
+  CA verification, SNI and port 443; URL paths, reverse-proxy prefixes and
+  `/join` links are mapped to the host's `/api/join/ws` endpoint. Plain
+  `ws://` stays available for the LAN.
+- **HEVC hardware:** the libSceVideodec2 decoder now supports HEVC Main
+  (codec type 974921, level 4.1, DPB 6, 64-pixel alignment, required extra
+  config). `caps.hevc` is sent only after the decoder probe succeeded; if the
+  core or memory setup fails, FFmpeg software decoding remains active.
+- **QR import:** new QR row in the join setup. The PS4 camera scans the host
+  QR code with a live preview; if no camera is connected, the app reads
+  `playtogether-join.png` (or `.jpg`/`.bmp`) from a USB stick.
+- Join setup now has five rows with clearer internet and QR hints.
+- Version 0.5.0, package version 01.08.
+
 ## 0.4.4
 
 - Clearer host wording in the join screen, the games-library checks and the

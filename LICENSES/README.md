@@ -14,6 +14,8 @@ component and how it is used.
 | `Noto-OFL-1.1.txt` | The Noto Sans font subsets in `client/src/assets/fonts/` |
 | `FidelityFX-FSR-MIT.txt` | The Remote Play upscaling shaders (EASU, RCAS) ported from AMD FidelityFX Super Resolution 1 in `client/src/lib/rpPicture.ts` |
 | `Opus-BSD-3-Clause.txt` | libopus 1.5.2, fetched at build time and linked into the PS5 play app (its text also travels in the app's `NOTICE.md`) |
+| `quirc-ISC.txt` | quirc 1.2, vendored under `ps4/third_party/quirc/` and linked into the PS4 client for QR import |
+| `stb_image` | Public domain / MIT (stb_image.h from the OpenOrbis toolchain, used by the PS4 QR import); the header carries its own license text |
 
 License texts kept next to the code:
 

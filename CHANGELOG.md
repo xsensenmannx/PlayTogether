@@ -11,6 +11,22 @@ Play Together for PS4 and PS4 Pro. The detailed console changelog is in
 - The legal notice, licence overview and source links use the Play Together
   name and the current repository.
 
+## 0.5.0
+
+- Internet join over TLS: `https://` and `wss://` addresses, port 443,
+  certificate verification against the bundled CA store, SNI and prefixed
+  reverse-proxy paths are supported. The client derives `/api/join/ws` from a
+  host or join link automatically.
+- Hardware HEVC: libSceVideodec2 is initialised for HEVC Main with the required
+  extra configuration, 64-pixel alignment and a six-frame DPB. The hello
+  advertises `caps.hevc` only after a real decoder probe succeeds; FFmpeg
+  software decoding remains the fallback.
+- QR import on the console: the join screen scans a host QR code with the PS4
+  camera and shows a live preview. Without a camera, `playtogether-join.png`
+  (or `.jpg`/`.bmp`) on a USB stick is decoded instead.
+- New join setup with five rows, QR status and clearer internet guidance.
+- Version 0.5.0, package version 01.08.
+
 ## 0.4.4
 
 - Clearer host wording in the join screen and games-library errors.

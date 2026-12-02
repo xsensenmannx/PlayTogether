@@ -6,7 +6,7 @@ von einer PS5 oder startest und schließt Spiele auf einer LAN-PS5. Auf PC und
 Handy läuft der Play Together Host, der die Runde bereitstellt. Die PS4-App
 hostet selbst nichts.
 
-**Stand:** Version 0.4.4, App-Version 01.07.
+**Stand:** Version 0.5.0, App-Version 01.08.
 
 > Die Bilder in dieser Anleitung sind Vorschauen aus dem echten UI-Layout, am
 > PC gerendert. Ein Screenshot von echter PS4-Hardware folgt nach dem
@@ -74,7 +74,7 @@ ELF-Loader oder zum Debuggen gedacht.
 
 1. Wähle auf der Startseite **1 · PLAY TOGETHER** und drücke **X**.
 2. Wähle **HOST-ADRESSE** und drücke **X**. Gib die IP-Adresse, den DNS-Namen
-   oder den kompletten Join-Link ein.
+   oder den kompletten Join-Link ein. Alternativ: **QR-IMPORT** (Schritt 6).
 3. Wähle **GASTNAME** und trage den Namen ein, den der Host sehen soll.
 4. Wähle **CODE** nur, wenn die Runde einen Code oder Invite-Key hat. Das Feld
    kann leer bleiben.
@@ -104,18 +104,42 @@ ELF-Loader oder zum Debuggen gedacht.
 ### Aus dem Internet beitreten
 
 Die App akzeptiert eine IPv4-Adresse, einen DNS-Namen und einen optionalen
-Port. Für einen Beitritt außerhalb des LANs gibt es zwei Wege:
+Port. Für einen Beitritt außerhalb des LANs gibt es drei Wege:
 
-1. **Portfreigabe:** Leite `19113/TCP` im Router auf den PC oder das Handy
+1. **HTTPS/WSS-Adresse (empfohlen):** Veröffentlicht der Host einen
+   TLS-Endpunkt, trage ihn mit `https://` oder `wss://` auf der PS4 ein, zum
+   Beispiel `https://host.example.com`. Port 443 gilt automatisch. Die PS4
+   prüft das Zertifikat gegen den mitgelieferten CA-Speicher und bildet den
+   Host-Pfad auf `/api/join/ws` ab. Ein kompletter Join-Link funktioniert
+   ebenfalls.
+2. **Portfreigabe:** Leite `19113/TCP` im Router auf den PC oder das Handy
    weiter, auf dem der Play Together Host läuft. Trage dann die öffentliche
-   IPv4-Adresse oder den DNS-Namen auf der PS4 ein.
-2. **VPN:** Bringe PS4 und Host in dasselbe VPN-Netz. Das ist sicherer und
+   IPv4-Adresse oder den DNS-Namen auf der PS4 ein. Ohne TLS ist diese
+   Verbindung unverschlüsselt; nutze sie nur in einem vertrauenswürdigen Netz.
+3. **VPN:** Bringe PS4 und Host in dasselbe VPN-Netz. Das ist sicher und
    braucht keine Portfreigabe.
 
-> **Wichtig:** Diese Version spricht normales `ws://`, nicht `wss://`. Code und
-> Stream sind damit nicht verschlüsselt. Öffne den Port nicht ungeschützt ins
-> Internet. Nutze ein vertrauenswürdiges Netz, eine Firewall-Freigabe oder ein
-> VPN. WebRTC und QR-Import sind auf der PS4 nicht implementiert.
+> **Hinweis:** Der native Internet-Weg ist TLS/WSS zu einem Host mit
+> öffentlichem HTTPS-Endpunkt. Echtes Peer-to-Peer-WebRTC (ICE/DTLS/SCTP) ist
+> im PS4-Client noch nicht enthalten; ein Host ohne öffentlichen Endpunkt
+> braucht weiterhin VPN oder Tunnel.
+
+### QR-Import: Adresse scannen statt tippen
+
+1. Öffne **PLAY TOGETHER** und wähle die Zeile **QR-IMPORT**.
+2. Die PS4-Kamera startet und zeigt eine Vorschau. Halte den QR-Code des Hosts
+   in den Rahmen. Sobald der Code erkannt ist, wird die Adresse übernommen und
+   der Beitrittsbildschirm geöffnet.
+3. Ohne Kamera: Speichere das QR-Bild als `playtogether-join.png` (auch
+   `.jpg`, `.jpeg` oder `.bmp`) im Wurzelverzeichnis eines USB-Sticks, stecke
+   den Stick an und drücke **X**.
+4. Das Bild darf auch unter `PlayTogether/` oder `PS4/` auf dem Stick liegen.
+   Erkannt werden normale Host-Adressen und komplette Join-Links.
+5. **O** bricht den Scan ab. Die zuletzt gespeicherte Adresse bleibt erhalten.
+
+> Der QR-Import braucht die PS4-Kamera (CUH-ZEY1/ZEY2) oder das USB-Bild.
+> Kameraaufnahme und QR-Erkennung sind kompiliert, aber noch nicht auf echter
+> Konsole getestet.
 
 ### Wenn der Beitritt nicht klappt
 
@@ -140,9 +164,9 @@ Port. Für einen Beitritt außerhalb des LANs gibt es zwei Wege:
 4. Trage die LAN-IP der PS5 und die achtstellige PIN ein. Speichere den Host.
 5. Wähle den Host und drücke **X**. Der Stream startet.
 
-Die App kann 720p und 1080p mit 30 oder 60 FPS, H.264 in Hardware und
-Opus-Audio. Rumble, Lichtleiste, Touch und Bewegungssensoren des DS4 werden
-weitergegeben.
+Die App kann 720p und 1080p mit 30 oder 60 FPS, H.264 und HEVC in Hardware
+sowie Opus-Audio. Rumble, Lichtleiste, Touch und Bewegungssensoren des DS4
+werden weitergegeben.
 
 ### PS5 über PSN / Internet
 
