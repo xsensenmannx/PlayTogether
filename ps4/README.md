@@ -36,13 +36,16 @@ needed for the games library.
    `192.168.x.x:19113`.
 2. On the PS4, install the PKG, start **Play Together** and choose
    **PLAY TOGETHER**.
-3. Enter the host address, a guest name and, if the round uses one, the
-   invite code. The address may also be the complete join link
+3. Choose **IN DER NÄHE**: the PS4 asks UDP 19261 for hosts on the same
+   network and lists name, address, version and open rounds. Press **X** on a
+   host to join; **Square** searches again.
+4. Without discovery, enter the host address, a guest name and, if the round
+   uses one, the invite code. The address may also be the complete join link
    (`http://<host>:19113/join#i=<key>`); the app then sends the key as the
    invite. Select **BEITRETEN**.
-4. The host confirms the guest on the Play Together screen. The PS4 then
+5. The host confirms the guest on the Play Together screen. The PS4 then
    receives video and audio and its DS4 controls the guest's player slot.
-5. Leave the round with `L1 + R1 + Options`. `X` returns to the join screen,
+6. Leave the round with `L1 + R1 + Options`. `X` returns to the join screen,
    `O` to the start screen.
 The join screen stores the address, name and code, so a rejoin needs one
 button press. A lost connection is resumed automatically for 60 seconds with
@@ -81,6 +84,18 @@ The hardware path uses four NV12 framebuffers, a cacheable ONION (or
 WB_GARLIC) alias, `sceGnmFlushGarlic` and an SSE2 BT.601 converter. A 720p
 host picture is scaled to the fixed 1920x1080 UI; 1080p is converted 1:1 and
 the decoder's 1088-row macroblock padding is cropped to 1080.
+
+### Nearby hosts (LAN discovery)
+
+**IN DER NÄHE** sends the engine's own discovery probe
+(`PS5UPLOAD_PLAY_DISCOVER v1`, padded to 512 bytes) to UDP 19261 on the
+limited broadcast address and on every interface's broadcast address. The
+answer carries the host name, HTTP port, engine version, a short id and the
+number of open rounds. The PS4 accepts only datagrams from the discovery port,
+validates the port, deduplicates by id and lists up to 16 hosts. A host with
+zero open rounds is shown but not joined; the host must open a round first.
+Hosts without discovery, hosts in another network and older engines still
+work through **HOST-ADRESSE** or **QR-IMPORT**.
 
 ### From anywhere
 

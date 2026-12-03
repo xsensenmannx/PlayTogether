@@ -6,7 +6,7 @@ von einer PS5 oder startest und schließt Spiele auf einer LAN-PS5. Auf PC und
 Handy läuft der Play Together Host, der die Runde bereitstellt. Die PS4-App
 hostet selbst nichts.
 
-**Stand:** Version 0.5.0, App-Version 01.08.
+**Stand:** Version 0.6.0, App-Version 01.09.
 
 > Die Bilder in dieser Anleitung sind Vorschauen aus dem echten UI-Layout, am
 > PC gerendert. Ein Screenshot von echter PS4-Hardware folgt nach dem
@@ -55,9 +55,10 @@ ELF-Loader oder zum Debuggen gedacht.
 
 1. Starte **Play Together** auf dem PC oder Handy und öffne dort eine Runde.
 2. Starte das Spiel auf der PS5.
-3. Notiere die Host-Adresse, zum Beispiel `192.168.1.42:19113`.
-4. Öffne auf der PS4 **1 · PLAY TOGETHER**, trage die Adresse und deinen
-   Gastnamen ein und wähle **BEITRETEN**.
+3. Öffne auf der PS4 **1 · PLAY TOGETHER**, wähle **IN DER NÄHE** und drücke
+   **X** auf dem Host. **Quadrat** sucht erneut.
+4. Ohne Netzwerksuche: Trage unter **HOST-ADRESSE** die angezeigte Adresse und
+   deinen Gastnamen ein und wähle **BEITRETEN**.
 5. Bestätige den Gast auf dem Host. Bild und Ton starten automatisch.
 
 ## 4. Play Together: als Gast beitreten
@@ -73,15 +74,18 @@ ELF-Loader oder zum Debuggen gedacht.
 ### Auf der PS4 beitreten
 
 1. Wähle auf der Startseite **1 · PLAY TOGETHER** und drücke **X**.
-2. Wähle **HOST-ADRESSE** und drücke **X**. Gib die IP-Adresse, den DNS-Namen
-   oder den kompletten Join-Link ein. Alternativ: **QR-IMPORT** (Schritt 6).
-3. Wähle **GASTNAME** und trage den Namen ein, den der Host sehen soll.
-4. Wähle **CODE** nur, wenn die Runde einen Code oder Invite-Key hat. Das Feld
+2. Wähle **IN DER NÄHE** und drücke **X**. Die PS4 sucht Hosts im eigenen Netz
+   und listet Name, Adresse, Version und offene Runden. Details stehen unten
+   unter „Hosts in der Nähe“.
+3. Ohne Treffer: Wähle **HOST-ADRESSE** und drücke **X**. Gib die IP-Adresse,
+   den DNS-Namen oder den kompletten Join-Link ein. Alternativ: **QR-IMPORT**.
+4. Wähle **GASTNAME** und trage den Namen ein, den der Host sehen soll.
+5. Wähle **CODE** nur, wenn die Runde einen Code oder Invite-Key hat. Das Feld
    kann leer bleiben.
-5. Wähle **BEITRETEN** und drücke **X**.
-6. Der Host bestätigt den Gast im Play Together-Fenster. Erst danach startet
+6. Wähle **BEITRETEN** und drücke **X**.
+7. Der Host bestätigt den Gast im Play Together-Fenster. Erst danach startet
    der Stream.
-7. Sobald Bild und Ton da sind, steuert dein DS4 den Gastspieler auf der PS5.
+8. Sobald Bild und Ton da sind, steuert dein DS4 den Gastspieler auf der PS5.
 
 ### Während des Spiels
 
@@ -124,6 +128,23 @@ optionalen Port. IPv6 wird in eckigen Klammern geschrieben, zum Beispiel
 > öffentlichem HTTPS-Endpunkt. Echtes Peer-to-Peer-WebRTC (ICE/DTLS/SCTP) ist
 > im PS4-Client noch nicht enthalten; ein Host ohne öffentlichen Endpunkt
 > braucht weiterhin VPN oder Tunnel.
+
+### Hosts in der Nähe: ohne Adresse beitreten
+
+1. Öffne **PLAY TOGETHER** und wähle die Zeile **IN DER NÄHE**.
+2. Die PS4 fragt per UDP 19261 im eigenen Netz nach Play-Together-Hosts. Das
+   ist derselbe Weg, den die Play-App auf PS5, PC und Handy nutzt.
+3. Nach wenigen Sekunden erscheinen Hostname, Adresse, Version und die Zahl
+   der offenen Runden. **X** tritt dem ausgewählten Host bei, **Quadrat**
+   sucht erneut, **O** geht zurück.
+4. Ist keine Runde offen, zeigt die PS4 das an. Öffne dann am Host eine Runde
+   und suche erneut.
+5. Ältere Hosts ohne Netzwerksuche und Hosts in einem anderen Netz erreichst
+   du weiterhin über **HOST-ADRESSE** oder **QR-IMPORT**.
+
+> Die Netzwerksuche ist am Host standardmäßig an. In den Play-Together-
+> Einstellungen lässt sie sich abschalten; dann bleibt nur die Adresse oder
+> der QR-Code.
 
 ### QR-Import: Adresse scannen statt tippen
 

@@ -3,6 +3,29 @@
 The native PS4/PS4 Pro client. Host and desktop/phone app versions are in the
 top-level [CHANGELOG.md](../CHANGELOG.md).
 
+## 0.6.0
+
+- **Hosts in der Nähe:** the join setup now finds Play Together hosts on the
+  same network. The PS4 sends the engine's own discovery probe to UDP 19261
+  (limited broadcast plus every interface broadcast), reads the JSON answer
+  and lists host name, address, engine version, open rounds and whether the
+  host already knows this PS4. **X** joins the selected host, **Square**
+  searches again, **O** goes back. No address has to be typed.
+- Discovery is deliberately conservative: the 512-byte probe is padded, only
+  datagrams from UDP 19261 are parsed, the answer port must be valid, and the
+  list is capped. Hosts without discovery, hosts in another network and older
+  engines remain reachable by address or QR code.
+- The join setup now has six rows: address, nearby hosts, guest name, code, QR
+  import and join. Long addresses are clipped to the card instead of running
+  into the edge. With no saved address the screen focuses **IN DER NÄHE**, and
+  the home screen points to it.
+- Host names from the engine are transliterated to the PS4 font (UTF-8 umlauts
+  and common Latin letters), and a console the host knows is shown by its name
+  there.
+- The `key` refusal now explains that the host needs a valid invite link or
+  code, which is the usual answer when several rounds are open on one host.
+- Version 0.6.0, package version 01.09.
+
 ## 0.5.0
 
 - **WSS/TLS:** `https://` and `wss://` join addresses now work. TLS 1.2+ with

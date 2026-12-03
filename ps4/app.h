@@ -29,7 +29,7 @@
 #include <orbis/Sysmodule.h>
 #include <orbis/Net.h>
 
-#define RP_VERSION "0.5.0"
+#define RP_VERSION "0.6.0"
 #define RP_TITLE_ID "BREW00091"
 #define RP_DATA_DIR "/data/ps4remoteplay"
 #define RP_HOSTS_FILE RP_DATA_DIR "/hosts.txt"

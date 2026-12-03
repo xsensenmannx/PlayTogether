@@ -190,7 +190,36 @@ PS4-Modell + Firmware + GoldHEN-Version; PS5-Modell + Firmware; Netzaufbau (LAN/
 - Kamera-Modell oder USB-Bild, erkannter Inhalt (Adresse/Join-Link), Dauer bis
   zur Erkennung, ob der Beitritt danach klappte.
 
-## 2 — LAN: Pairing + 10 Minuten streamen
+### 1e - Hosts in der Naehe (optional)
+
+Vorbereitung:
+- Host und PS4 im selben LAN/WLAN, keine Client-Isolation, UDP 19261 nicht
+  blockiert.
+- Im Host ist die Netzwerksuche an (Standard).
+- Am Host ist eine Runde geoeffnet.
+
+Schritte:
+1. Auf der PS4 `PLAY TOGETHER` -> `IN DER NAEHE` waehlen.
+2. Nach 1-3 s muss der Host mit Name, Adresse, Version und `RUNDE OFFEN`
+   erscheinen.
+3. `X` beitreten; Host bestaetigt. `Quadrat` sucht erneut, `O` zurueck.
+4. Host-Runde schliessen und erneut suchen: Zeile zeigt `KEINE RUNDE`; `X`
+   zeigt den Hinweis.
+5. Host-Netzwerksuche im Host abschalten und erneut suchen: kein Treffer,
+   aber Adresse/QR funktionieren weiter.
+
+Erwartet:
+- Kein Tippen noetig; die Auswahl bleibt bei neuen Antworten bedienbar.
+- Mehrere Hosts werden getrennt aufgelistet; gleiche Antworten erscheinen
+  nicht doppelt.
+- Nach `O` ist die Suche beendet (kein UDP-Verkehr mehr).
+
+Melden:
+- Host-Modell/OS, Netzaufbau, Anzahl gefundener Hosts, Dauer bis zur Anzeige,
+  exakter Bildschirmtext, ob der Beitritt klappte, `rp.log`-Zeilen
+  `discovery:`.
+
+## 2 - LAN: Pairing + 10 Minuten streamen
 
 **Aktion**
 

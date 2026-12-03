@@ -3,6 +3,22 @@
 Play Together for PS4 and PS4 Pro. The detailed console changelog is in
 [ps4/CHANGELOG.md](ps4/CHANGELOG.md).
 
+## 0.6.0
+
+- **Nearby hosts on the console:** the PS4 join screen now discovers Play
+  Together hosts on the local network over UDP 19261, using the engine's own
+  probe and answer format. It lists the host name, address, version, open
+  rounds and whether the host knows this PS4; one press joins the selected
+  host. This is the same discovery path the Play app uses on PS5, PC and
+  phone.
+- The join setup grows to six rows (address, nearby, guest name, code, QR,
+  join) and clips long addresses cleanly. Host names are transliterated to the
+  PS4 font, and the home screen points to the nearby search.
+- The `key` refusal now tells the guest that the host needs a valid invite
+  link or code.
+- Version 0.6.0, package version 01.09. Host components remain at upstream
+  version 13.0.21.
+
 ## 0.5.0
 
 - Host components synchronised with upstream v13.0.22 (engine 13.0.21): the

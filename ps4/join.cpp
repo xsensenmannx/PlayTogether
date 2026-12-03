@@ -209,7 +209,7 @@ static bool join_keyframe(const uint8_t *data, size_t size, bool hevc)
 static const char *join_why_text(const char *why)
 {
     if (!why) return "Beitritt abgelehnt.";
-    if (strcmp(why, "key") == 0) return "Einladung oder Code ist ungueltig.";
+    if (strcmp(why, "key") == 0) return "Der Host braucht einen gueltigen Einladungslink oder Code.";
     if (strcmp(why, "expired") == 0) return "Der reservierte Platz ist abgelaufen.";
     if (strcmp(why, "full") == 0) return "Die Runde ist voll (hoechstens 3 Gaeste).";
     if (strcmp(why, "denied") == 0) return "Der Host hat den Beitritt abgelehnt.";

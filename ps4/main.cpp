@@ -22,6 +22,7 @@
 #include "minion.h"
 #include "camera.h"
 #include "qr.h"
+#include "discovery.h"
 
 #include <pthread.h>
 #include <unistd.h>
@@ -37,6 +38,7 @@ static RpPairing g_pairing;
 static RpPsnBrowser g_psn_browser;
 static RpJoinClient g_join;
 static RpMinion g_minion;
+static RpDiscovery g_discovery;
 
 static int g_pad = -1;
 static int g_user = -1;
@@ -57,6 +59,7 @@ enum Screen
     SCREEN_MESSAGE,
     SCREEN_WAKE,
     SCREEN_JOIN_SETUP,
+    SCREEN_JOIN_NEARBY,
     SCREEN_JOIN_QR,
     SCREEN_JOIN,
     SCREEN_GAMES
@@ -114,6 +117,8 @@ static bool g_running = true;
 static int g_home_selected = 0;
 static int g_host_selected = 0;
 static int g_join_selected = 0;
+static int g_nearby_selected = 0;
+static int g_nearby_scroll = 0;
 static int g_psn_selected = 0;
 static int g_psn_check_host = -1;
 static RpPsnPreflight g_psn_check;
@@ -504,7 +509,7 @@ static void draw_home(RpCanvas &canvas)
         RpColor accent;
     };
     Card cards[] = {
-        { "PLAY TOGETHER", "ALS SPIELER 2-4 BEITRETEN", "HOST-IP, NAME, CODE", { 88, 196, 255 } },
+        { "PLAY TOGETHER", "ALS SPIELER 2-4 BEITRETEN", "IN DER NAEHE, IP, QR", { 88, 196, 255 } },
         { "REMOTE PLAY", "PS5 DIREKT STEUERN", "PAIRING - LAN - PSN", RP_GREEN },
         { "SPIELE", "PS5-BIBLIOTHEK", "STARTEN - SCHLIESSEN", { 170, 130, 255 } },
         { "EINSTELLUNGEN", "BILD, TON UND KONTO", "AUFLOESUNG - BITRATE - PSN", RP_YELLOW },
@@ -539,7 +544,7 @@ static void draw_home(RpCanvas &canvas)
     rp_text(canvas, 122, 848, 1.9f, RP_MUTED,
             "AUF DEM HOST: PLAY TOGETHER STARTEN UND EINE RUNDE OEFFNEN.");
     rp_text(canvas, 122, 884, 1.9f, RP_MUTED,
-            "DIE HOST-ADRESSE STEHT DANACH IM FENSTER AUF DEM PC ODER HANDY.");
+            "IN DER NAEHE FINDET DEN HOST AUTOMATISCH - ODER DIE ADRESSE EINGEBEN.");
 
     rp_draw_footer(canvas, "X OEFFNEN   LINKS/RECHTS AUSWAHL   OPTIONEN EINSTELLUNGEN   O BEENDEN");
 }
@@ -572,7 +577,7 @@ static void home_input()
 
     if (g_home_selected == 0)
     {
-        g_join_selected = g_storage.settings.join_address[0] ? 4 : 0;
+        g_join_selected = g_storage.settings.join_address[0] ? 5 : 1;
         g_screen = SCREEN_JOIN_SETUP;
     }
     else if (g_home_selected == 1)
@@ -711,7 +716,7 @@ static void qr_close()
     rp_camera_close();
     g_qr_camera_ready = false;
     g_qr_preview_valid = false;
-    g_join_selected = 3;
+    g_join_selected = 4;
     g_screen = SCREEN_JOIN_SETUP;
 }
 
@@ -835,6 +840,238 @@ static void join_qr_input()
         qr_scan_usb();
 }
 
+/* ------------------------------------------------------------------------- */
+/* Hosts in der Naehe                                                        */
+/* ------------------------------------------------------------------------- */
+
+#define NEARBY_ROWS 6
+#define NEARBY_ROW_HEIGHT 96
+
+static void nearby_open()
+{
+    g_nearby_selected = 0;
+    g_nearby_scroll = 0;
+    g_discovery.set_hint(g_storage.settings.join_address);
+    if (!g_discovery.start())
+        rp_log_write("join E", "discovery: %s", g_discovery.error());
+    g_screen = SCREEN_JOIN_NEARBY;
+}
+
+static void nearby_close()
+{
+    g_discovery.stop();
+    g_join_selected = 1;
+    g_screen = SCREEN_JOIN_SETUP;
+}
+
+static void nearby_join()
+{
+    int count = g_discovery.count();
+    if (count <= 0)
+        return;
+    if (g_nearby_selected >= count)
+        g_nearby_selected = count - 1;
+    if (g_nearby_selected < 0)
+        g_nearby_selected = 0;
+
+    const RpDiscoveryHost *host = g_discovery.host(g_nearby_selected);
+    if (!host)
+        return;
+
+    if (host->together <= 0)
+    {
+        char line[160];
+        snprintf(line, sizeof(line), "%s hat gerade keine Runde offen.", host->name);
+        message_show("KEINE RUNDE OFFEN", line,
+                     "Am Host Play Together starten und eine Runde oeffnen. Danach hier QUADRAT zum erneuten Suchen.",
+                     "O ZURUECK", false, MESSAGE_INFO);
+        return;
+    }
+
+    rp_copy(g_storage.settings.join_address,
+            sizeof(g_storage.settings.join_address), host->address);
+    g_storage.settings.join_code[0] = 0;
+    g_storage.save_settings();
+    g_join_selected = 5;
+    start_join();
+    if (g_screen == SCREEN_JOIN)
+    {
+        g_discovery.stop();
+        rp_log_write("join", "discovery: Beitritt zu %s", host->address);
+    }
+}
+
+static void nearby_input()
+{
+    if (pad_pressed(ORBIS_PAD_BUTTON_CIRCLE))
+    {
+        nearby_close();
+        return;
+    }
+    if (pad_pressed(ORBIS_PAD_BUTTON_SQUARE))
+    {
+        g_discovery.refresh();
+        g_nearby_selected = 0;
+        g_nearby_scroll = 0;
+        return;
+    }
+
+    int count = g_discovery.count();
+    if (count <= 0)
+    {
+        g_nearby_selected = 0;
+        g_nearby_scroll = 0;
+        if (pad_pressed(ORBIS_PAD_BUTTON_CROSS))
+        {
+            g_discovery.stop();
+            g_join_selected = 0;
+            g_screen = SCREEN_JOIN_SETUP;
+            keypad_open(KEYPAD_JOIN_ADDRESS, "HOST-ADRESSE", JOIN_ADDRESS_KEYS, 7, 191,
+                        g_storage.settings.join_address);
+        }
+        return;
+    }
+
+    if (g_nearby_selected >= count)
+        g_nearby_selected = count - 1;
+    if (pad_pressed(ORBIS_PAD_BUTTON_UP) && g_nearby_selected > 0)
+        g_nearby_selected--;
+    if (pad_pressed(ORBIS_PAD_BUTTON_DOWN) && g_nearby_selected + 1 < count)
+        g_nearby_selected++;
+
+    if (g_nearby_selected < g_nearby_scroll)
+        g_nearby_scroll = g_nearby_selected;
+    if (g_nearby_selected >= g_nearby_scroll + NEARBY_ROWS)
+        g_nearby_scroll = g_nearby_selected - NEARBY_ROWS + 1;
+
+    if (pad_pressed(ORBIS_PAD_BUTTON_CROSS))
+        nearby_join();
+}
+
+static void draw_join_nearby(RpCanvas &canvas)
+{
+    rp_draw_background(canvas);
+    rp_draw_header(canvas, "PLAY TOGETHER", "HOSTS IN DEINEM NETZWERK");
+
+    rp_text(canvas, 120, 200, 2.8f, RP_WHITE, "HOSTS IN DER NAEHE");
+    if (g_discovery.scanning())
+        rp_text(canvas, 120, 248, 2.0f, RP_GREEN,
+                "SUCHE LAEUFT - DER HOST ANTWORTET AUTOMATISCH.");
+    else
+        rp_text(canvas, 120, 248, 2.0f, RP_MUTED,
+                "QUADRAT SUCHT ERNEUT. HOST UND PS4 MUESSEN IM GLEICHEN NETZ SEIN.");
+
+    int count = g_discovery.count();
+    if (count <= 0)
+    {
+        if (g_discovery.error()[0])
+        {
+            rp_text(canvas, 120, 380, 2.6f, RP_RED, "SUCHE NICHT MOEGLICH");
+            rp_text(canvas, 120, 440, 2.1f, RP_WHITE, g_discovery.error());
+            rp_text(canvas, 120, 510, 1.9f, RP_MUTED,
+                    "WLAN/LAN VERBINDUNG PRUEFEN ODER DIE HOST-ADRESSE DIREKT EINTRAGEN.");
+        }
+        else if (g_discovery.scanning())
+        {
+            draw_spinner(canvas, RP_UI_WIDTH / 2, 500, 46, rp_now_ms());
+            rp_text_centered(canvas, RP_UI_WIDTH / 2, 620, 3.0f, RP_WHITE,
+                             "SUCHE PLAY TOGETHER HOSTS...");
+            rp_text_centered(canvas, RP_UI_WIDTH / 2, 700, 2.0f, RP_MUTED,
+                             "Der Host muss laufen und eine Runde geoeffnet haben.");
+            rp_text_centered(canvas, RP_UI_WIDTH / 2, 742, 2.0f, RP_MUTED,
+                             "Die Suche dauert nur wenige Sekunden.");
+        }
+        else
+        {
+            rp_text(canvas, 120, 380, 2.6f, RP_YELLOW, "KEIN HOST GEFUNDEN");
+            rp_text(canvas, 120, 440, 2.1f, RP_WHITE,
+                    "Play Together Host auf PC oder Handy starten und im gleichen WLAN lassen.");
+            rp_text(canvas, 120, 500, 1.9f, RP_MUTED,
+                    "Die Host-App muss die Netzwerksuche erlauben (Standard: an).");
+            rp_text(canvas, 120, 548, 1.9f, RP_MUTED,
+                    "Aeltere Hosts ohne Suche: mit O zurueck und die Adresse eintippen.");
+            rp_text(canvas, 120, 620, 2.0f, RP_GREEN,
+                    "QUADRAT SUCHT ERNEUT.");
+        }
+    }
+    else
+    {
+        int y = 300;
+        for (int row = 0; row < NEARBY_ROWS; row++)
+        {
+            int index = g_nearby_scroll + row;
+            if (index >= count)
+                break;
+            const RpDiscoveryHost *host = g_discovery.host(index);
+            if (!host)
+                break;
+
+            bool selected = index == g_nearby_selected;
+            canvas.rect(120, y, 1680, NEARBY_ROW_HEIGHT - 8,
+                        selected ? RP_CARD_SOFT : RP_CARD);
+            if (selected)
+                canvas.rect(120, y, 7, NEARBY_ROW_HEIGHT - 8,
+                            host->together > 0 ? RP_GREEN : RP_YELLOW);
+
+            rp_text_clip(canvas, 160, y + 14, 1020, 2.4f, RP_WHITE, host->name);
+
+            char detail[160];
+            if (host->version[0])
+                snprintf(detail, sizeof(detail), "%s  -  HOST %s",
+                         host->address, host->version);
+            else
+                rp_copy(detail, sizeof(detail), host->address);
+            rp_text(canvas, 160, y + 52, 1.8f, RP_MUTED, detail);
+
+            char status[48];
+            if (host->together > 1)
+                snprintf(status, sizeof(status), "%d RUNDEN OFFEN", host->together);
+            else if (host->together == 1)
+                rp_copy(status, sizeof(status), "RUNDE OFFEN");
+            else
+                rp_copy(status, sizeof(status), "KEINE RUNDE");
+            rp_text_right(canvas, 1770, y + 16, 2.1f,
+                          host->together > 0 ? RP_GREEN : RP_YELLOW, status);
+
+            if (host->you_streaming)
+                rp_text_right(canvas, 1770, y + 52, 1.7f, RP_ACCENT,
+                              "STREAMT DIESE PS4");
+            else if (host->you_known)
+            {
+                char known[96];
+                if (host->you_name[0])
+                {
+                    char short_name[41];
+                    rp_copy(short_name, sizeof(short_name), host->you_name);
+                    snprintf(known, sizeof(known), "BEKANNT ALS %s", short_name);
+                }
+                else
+                    rp_copy(known, sizeof(known), "AUF DIESEM HOST BEKANNT");
+                rp_text_right(canvas, 1770, y + 52, 1.7f, RP_MUTED, known);
+            }
+
+            y += NEARBY_ROW_HEIGHT;
+        }
+
+        if (count > NEARBY_ROWS)
+        {
+            char more[64];
+            snprintf(more, sizeof(more), "%d WEITERE HOSTS - HOCH/RUNTER",
+                     count - NEARBY_ROWS);
+            rp_text(canvas, 120, 910, 1.7f, RP_MUTED, more);
+        }
+        else if (g_discovery.scanning())
+        {
+            rp_text(canvas, 120, 910, 1.7f, RP_MUTED,
+                    "WEITERE ANTWORTEN ERSCHEINEN AUTOMATISCH.");
+        }
+    }
+
+    rp_draw_footer(canvas, count > 0
+                               ? "X BEITRETEN   QUADRAT NEU SUCHEN   O ZURUECK"
+                               : "X ADRESSE EINGEBEN   QUADRAT NEU SUCHEN   O ZURUECK");
+}
+
 static void draw_join_setup(RpCanvas &canvas)
 {
     rp_draw_background(canvas);
@@ -842,9 +1079,9 @@ static void draw_join_setup(RpCanvas &canvas)
 
     rp_text(canvas, 120, 200, 2.8f, RP_WHITE, "MIT FREUNDEN SPIELEN");
     rp_text(canvas, 120, 248, 2.0f, RP_MUTED,
-            "Play Together Host auf PC oder Handy starten, eine Runde oeffnen und die angezeigte Adresse eintragen.");
+            "Host auf PC oder Handy starten und eine Runde oeffnen. IN DER NAEHE findet ihn automatisch.");
     rp_text(canvas, 120, 286, 2.0f, RP_MUTED,
-            "Der Host gibt den Beitritt frei. Danach steuerst du deinen eigenen Controller auf der PS5.");
+            "Ohne Suche die angezeigte Adresse eintragen. Der Host gibt den Beitritt frei.");
 
     struct Row
     {
@@ -867,6 +1104,7 @@ static void draw_join_setup(RpCanvas &canvas)
 
     Row rows[] = {
         { "HOST-ADRESSE", address, "IP, DNS-NAME ODER KOMPLETTER JOIN-LINK" },
+        { "IN DER NAEHE", "HOSTS AUTOMATISCH FINDEN", "GLEICHES WLAN/LAN - OHNE ADRESSE" },
         { "GASTNAME", name, "SO ERSCHEINST DU BEIM HOST" },
         { "CODE", code, "6-ZEICHEN-CODE ODER 32-HEX-INVITE-KEY" },
         { "QR-IMPORT", "KAMERA ODER USB-BILD", "QR-CODE DES HOSTS SCANNEN" },
@@ -874,20 +1112,20 @@ static void draw_join_setup(RpCanvas &canvas)
     };
 
     int y = 330;
-    for (int index = 0; index < 5; index++)
+    for (int index = 0; index < 6; index++)
     {
         bool selected = index == g_join_selected;
-        int height = 98;
+        int height = 84;
         canvas.rect(120, y, 1680, height, selected ? RP_CARD_SOFT : RP_CARD);
         if (selected)
-            canvas.rect(120, y, 7, height, index == 4 ? RP_GREEN : RP_ACCENT);
-        rp_text(canvas, 160, y + 16, 2.4f, RP_WHITE, rows[index].label);
-        rp_text(canvas, 700, y + 16, 2.4f,
-                index == 0 && !g_storage.settings.join_address[0] ? RP_YELLOW
-                                                                  : (selected ? RP_GREEN : RP_MUTED),
-                rows[index].value);
-        rp_text(canvas, 160, y + 58, 1.8f, RP_MUTED, rows[index].hint);
-        y += height + 8;
+            canvas.rect(120, y, 7, height, index == 5 ? RP_GREEN : RP_ACCENT);
+        rp_text(canvas, 160, y + 12, 2.3f, RP_WHITE, rows[index].label);
+        rp_text_clip(canvas, 700, y + 12, 1050, 2.3f,
+                     index == 0 && !g_storage.settings.join_address[0] ? RP_YELLOW
+                                                                       : (selected ? RP_GREEN : RP_MUTED),
+                     rows[index].value);
+        rp_text(canvas, 160, y + 50, 1.7f, RP_MUTED, rows[index].hint);
+        y += height + 6;
     }
 
     if (g_qr_notice[0] && rp_now_ms() - g_qr_notice_time < 8000)
@@ -913,7 +1151,7 @@ static void join_setup_input()
     }
     if (pad_pressed(ORBIS_PAD_BUTTON_DOWN))
     {
-        if (g_join_selected < 4)
+        if (g_join_selected < 5)
             g_join_selected++;
     }
     if (!pad_pressed(ORBIS_PAD_BUTTON_CROSS))
@@ -923,12 +1161,14 @@ static void join_setup_input()
         keypad_open(KEYPAD_JOIN_ADDRESS, "HOST-ADRESSE", JOIN_ADDRESS_KEYS, 7, 191,
                     g_storage.settings.join_address);
     else if (g_join_selected == 1)
+        nearby_open();
+    else if (g_join_selected == 2)
         keypad_open(KEYPAD_JOIN_NAME, "GASTNAME", JOIN_NAME_KEYS, 7, 24,
                     g_storage.settings.join_name);
-    else if (g_join_selected == 2)
+    else if (g_join_selected == 3)
         keypad_open(KEYPAD_JOIN_CODE, "EINLADUNGSCODE", JOIN_CODE_KEYS, 7, 40,
                     g_storage.settings.join_code);
-    else if (g_join_selected == 3)
+    else if (g_join_selected == 4)
         qr_open();
     else
         start_join();
@@ -1104,7 +1344,7 @@ static void join_input()
         if (ended || rp_now_ms() - g_join_leave_time >= 1500)
         {
             finish_join();
-            g_join_selected = 4;
+            g_join_selected = 5;
             g_screen = SCREEN_JOIN_SETUP;
         }
         return;
@@ -1115,7 +1355,7 @@ static void join_input()
         if (pad_pressed(ORBIS_PAD_BUTTON_CROSS))
         {
             finish_join();
-            g_join_selected = 4;
+            g_join_selected = 5;
             g_screen = SCREEN_JOIN_SETUP;
         }
         else if (pad_pressed(ORBIS_PAD_BUTTON_CIRCLE))
@@ -2233,7 +2473,7 @@ static void message_input()
     if (target == SCREEN_HOSTS)
         g_host_selected = 0;
     else if (target == SCREEN_JOIN_SETUP)
-        g_join_selected = 4;
+        g_join_selected = 5;
     g_screen = (Screen)target;
 }
 
@@ -2660,6 +2900,8 @@ int main(void)
     {
         pad_poll();
         g_pairing.poll();
+        if (g_discovery.active())
+            g_discovery.poll();
 
         if (g_keypad.active)
         {
@@ -2680,6 +2922,7 @@ int main(void)
                 case SCREEN_MESSAGE: message_input(); break;
                 case SCREEN_WAKE: wake_input(); break;
                 case SCREEN_JOIN_SETUP: join_setup_input(); break;
+                case SCREEN_JOIN_NEARBY: nearby_input(); break;
                 case SCREEN_JOIN_QR: join_qr_input(); break;
                 case SCREEN_JOIN: join_input(); break;
                 case SCREEN_GAMES: games_input(); break;
@@ -2703,6 +2946,7 @@ int main(void)
             case SCREEN_MESSAGE: draw_message_screen(g_video); break;
             case SCREEN_WAKE: draw_wake(g_video); break;
             case SCREEN_JOIN_SETUP: draw_join_setup(g_video); break;
+            case SCREEN_JOIN_NEARBY: draw_join_nearby(g_video); break;
             case SCREEN_JOIN_QR: draw_join_qr(g_video); break;
             case SCREEN_JOIN: draw_join(g_video); break;
             case SCREEN_GAMES: draw_games(g_video); break;
@@ -2718,6 +2962,7 @@ int main(void)
         last_tick = rp_now_ms();
     }
 
+    g_discovery.stop();
     g_backend.stop();
     g_audio.stop();
     rp_camera_close();
