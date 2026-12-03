@@ -12,6 +12,51 @@ namespace play::invite
 {
 namespace
 {
+// A name from a link or a hand-off as it may be shown: no control bytes, and none of the
+// invisible direction marks (U+200E/F, U+202A-E, U+2066-9) that make one name read as another.
+void put_name(char *out, std::size_t cap, const char *in) noexcept
+{
+    std::size_t w = 0;
+    for (std::size_t i = 0; in[i] && w + 1 < cap; ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        if (c < 0x20 || c == 0x7F)
+            continue;
+        if (c == 0xE2 && static_cast<unsigned char>(in[i + 1]) == 0x80)
+        {
+            const unsigned char d = static_cast<unsigned char>(in[i + 2]);
+            if (d == 0x8E || d == 0x8F || (d >= 0xAA && d <= 0xAE))
+            {
+                i += 2;
+                continue;
+            }
+        }
+        if (c == 0xE2 && static_cast<unsigned char>(in[i + 1]) == 0x81)
+        {
+            const unsigned char d = static_cast<unsigned char>(in[i + 2]);
+            if (d >= 0xA6 && d <= 0xA9)
+            {
+                i += 2;
+                continue;
+            }
+        }
+        out[w++] = in[i];
+    }
+    // Not cut in the middle of a character: a lead byte whose continuation bytes didn't fit
+    // (or never came) goes too.
+    std::size_t b = w;
+    while (b > 0 && (static_cast<unsigned char>(out[b - 1]) & 0xC0) == 0x80)
+        --b;
+    if (b > 0)
+    {
+        const unsigned char lead = static_cast<unsigned char>(out[b - 1]);
+        const std::size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+        if (need > 1 && w - (b - 1) < need)
+            w = b - 1;
+    }
+    out[w] = 0;
+}
+
 bool key_ok(const char *k, std::size_t n) noexcept
 {
     if (n < 8 || n > 128)
@@ -310,11 +355,12 @@ bool add_link(const char *link, Invite &inv) noexcept
         if (frag_get(u.frag, "tag", t, sizeof t) && std::strlen(t) <= 4)
             std::snprintf(inv.tag, sizeof inv.tag, "%s", t);
         inv.pw = frag_get(u.frag, "pw", t, sizeof t) && !std::strcmp(t, "1");
+        inv.watch_ok = frag_get(u.frag, "watch", t, sizeof t) && (!std::strcmp(t, "1") || !std::strcmp(t, "2"));
         std::snprintf(inv.via, sizeof inv.via, "%s",
                       frag_get(u.frag, "via", t, sizeof t) && !std::strcmp(t, "friends") ? "friends" : "rooms");
         inv.internet = true;
         if (frag_get(u.frag, "n", v, sizeof v))
-            std::snprintf(inv.name, sizeof inv.name, "%s", v);
+            put_name(inv.name, sizeof inv.name, v);
         return true;
     }
     if (frag_get(u.frag, "room", v, sizeof v))
@@ -323,7 +369,7 @@ bool add_link(const char *link, Invite &inv) noexcept
         if (!frag_get(u.frag, "k", k, sizeof k) || !set_key(inv, k))
             return false;
         inv.internet = true;
-        // The room and the certificate, for the bridge through this home's PS5Upload.
+        // The room and the certificate, for the app's own internet way (and the bridge).
         char fp[sizeof inv.fp];
         if (!inv.room[0] && room_ok(v) && frag_get(u.frag, "fp", fp, sizeof fp) && fp_ok(fp))
         {
@@ -342,7 +388,7 @@ bool add_link(const char *link, Invite &inv) noexcept
         add_route(link, inv);
     }
     if (!inv.name[0] && frag_get(u.frag, "n", v, sizeof v))
-        std::snprintf(inv.name, sizeof inv.name, "%s", v);
+        put_name(inv.name, sizeof inv.name, v);
     return true;
 }
 
@@ -372,16 +418,14 @@ bool parse_handoff(const char *text, std::size_t len, Invite &inv) noexcept
     char name[64];
     if (d.str(d.get(o, "name"), name, sizeof name) && name[0])
     {
-        // printable only
-        std::size_t w = 0;
-        for (std::size_t i = 0; name[i] && w + 1 < sizeof inv.name; ++i)
-            if (static_cast<unsigned char>(name[i]) >= 0x20)
-                inv.name[w++] = name[i];
-        inv.name[w] = 0;
+        put_name(inv.name, sizeof inv.name, name);
     }
     char t[40];
     if (d.str(d.get(o, "t"), t, sizeof t) && key_ok(t, std::strlen(t)))
         std::snprintf(inv.nonce, sizeof inv.nonce, "%s", t);
+    // "Watch on my PS5": the phone asks this PS5 to watch. Anything else (or nothing) is a player.
+    char role[12];
+    inv.viewer = d.str(d.get(o, "role"), role, sizeof role) && !std::strcmp(role, "viewer");
     return true;
 }
 

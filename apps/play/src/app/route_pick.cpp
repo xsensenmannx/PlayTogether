@@ -11,10 +11,12 @@ namespace play
 {
 namespace
 {
-bool same_engine(const net::Answer &a, const char *name, const char *id) noexcept
+bool same_engine(const net::Answer &a, const char *name, const char *id, bool id_only) noexcept
 {
     if (id && id[0] && a.info.id[0])
         return !std::strcmp(a.info.id, id);
+    if (id_only)
+        return false; // a name is anyone's to say
     return name && name[0] && !std::strcmp(a.info.name, name);
 }
 
@@ -31,12 +33,13 @@ constexpr std::uint32_t kBridgeVersion = 13000000;
 } // namespace
 
 int route_candidates(const net::Answer *found, int n_found, const char *picked_name, const char *picked_id,
-                     const char *picked_addr, std::uint16_t picked_port, route::Candidate *out, int cap) noexcept
+                     const char *picked_addr, std::uint16_t picked_port, route::Candidate *out, int cap,
+                     bool id_only) noexcept
 {
     int n = 0;
     for (int i = 0; i < n_found && n < cap; ++i)
     {
-        if (!same_engine(found[i], picked_name, picked_id))
+        if (!same_engine(found[i], picked_name, picked_id, id_only))
             continue;
         route::Candidate c;
         net::ip_text(found[i].ip_be, c.addr);
@@ -66,6 +69,19 @@ int route_candidates(const net::Answer *found, int n_found, const char *picked_n
     return n;
 }
 
+bool route_rtc(const char *room, const char *fp, bool lobby, route::Candidate &out) noexcept
+{
+    if (!room || std::strlen(room) != 22 || (!lobby && (!fp || !fp[0])) || (fp && std::strlen(fp) >= sizeof out.fp))
+        return false;
+    out = route::Candidate{};
+    out.kind = route::Kind::internet;
+    out.way = route::Way::rtc;
+    out.lobby = lobby;
+    std::snprintf(out.room, sizeof out.room, "%s", room);
+    std::snprintf(out.fp, sizeof out.fp, "%s", fp ? fp : "");
+    return true;
+}
+
 bool route_bridge(const char *bridge_addr, std::uint16_t bridge_port, const char *room, const char *fp,
                   route::Candidate &out) noexcept
 {
@@ -82,7 +98,8 @@ bool route_bridge(const char *bridge_addr, std::uint16_t bridge_port, const char
     return true;
 }
 
-bool own_engine(const net::Answer *found, int n_found, char *addr, std::size_t cap, std::uint16_t *port) noexcept
+bool own_engine(const net::Answer *found, int n_found, char *addr, std::size_t cap, std::uint16_t *port, char *name,
+                std::size_t name_cap) noexcept
 {
     int best = -1;
     std::uint32_t best_v = 0;
@@ -106,6 +123,8 @@ bool own_engine(const net::Answer *found, int n_found, char *addr, std::size_t c
     net::ip_text(found[best].ip_be, ip);
     std::snprintf(addr, cap, "%s", ip);
     *port = found[best].info.port;
+    if (name && name_cap)
+        std::snprintf(name, name_cap, "%s", found[best].info.name[0] ? found[best].info.name : ip);
     return true;
 }
 
@@ -124,6 +143,8 @@ int handed_ways(const char *addr, std::uint16_t port, bool tailnet, const char *
         out[n++] = c;
     }
     route::Candidate b;
+    if (n < cap && room && room[0] && route_rtc(room, fp, false, b))
+        out[n++] = b;
     if (n < cap && room && room[0] && route_bridge(own_addr, own_port, room, fp, b))
         out[n++] = b;
     return n;

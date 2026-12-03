@@ -86,6 +86,8 @@ pub(crate) enum Refusal {
     Poor,
     /// No room is open on this console.
     NotOpen,
+    /// Voice: a viewer only listens, unless the host lets them talk.
+    Viewer,
 }
 
 impl Refusal {
@@ -103,6 +105,7 @@ impl Refusal {
             Refusal::MicOff => "mic_off",
             Refusal::Poor => "poor",
             Refusal::NotOpen => "not_open",
+            Refusal::Viewer => "viewer",
         }
     }
 }
@@ -148,7 +151,7 @@ impl Bucket {
 /// Is this a character nobody sees (or one that turns text around)? Zero-width spaces and marks,
 /// bidi overrides and isolates, word joiners, the BOM, the soft hyphen. The zero-width joiner
 /// (U+200D) is kept: emoji sequences need it.
-fn invisible(c: char) -> bool {
+pub(crate) fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'

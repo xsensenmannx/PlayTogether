@@ -23,9 +23,9 @@ import {
   AlertTriangle,
   Info,
 } from "lucide-react";
-import { saveBackupApi } from "../../api/saveBackup";
+import { saveBackupApi, type NowStep } from "../../api/saveBackup";
 import { SaveBackupsList } from "../GameHub/SaveBackupsList";
-import { backupAgo, backupKey } from "./backupStatus";
+import { backupAgo, backupKey, nowStepText } from "./backupStatus";
 import { useLangStore } from "../../state/lang";
 import {
   copySaveToUser,
@@ -65,12 +65,17 @@ import {
   defaultUserFilter,
   filterSaves,
   latestUsbBackup,
+  listUsbBackups,
+  newSavePath,
   saveOwners,
   usbUserDir,
   userHex,
   userName,
+  type UsbBackup,
+  type UsbRestoreTarget,
   type UserFilter,
 } from "./saveUsers";
+import UsbBackupsDialog from "./UsbBackupsDialog";
 import { beginTask, type TaskHandle } from "../../state/trackTask";
 import { localFs } from "../../api/localFs";
 import { useConnectionStore } from "../../state/connection";
@@ -109,7 +114,7 @@ import { useServerBackupStore } from "../../state/serverSaveBackup";
 import { exportDests, type ExportDest } from "./BackupLayoutChoice";
 import ExportDestDialog from "./ExportDestDialog";
 import { engineIsOnThisDevice } from "../../state/engine";
-import AutoBackupCard from "./AutoBackupCard";
+import AutoBackupCard, { consoleDriveLabel } from "./AutoBackupCard";
 import ServerBackupCard from "./ServerBackupCard";
 import SaveSyncCard from "./SaveSyncCard";
 import MoveFromPs4 from "./MoveFromPs4";
@@ -166,10 +171,13 @@ export default function SavesScreen() {
   const [backingUp, setBackingUp] = useState<Set<string>>(() => new Set());
   // When the list was read: "2 hours ago" is counted from it.
   const [latestAt, setLatestAt] = useState(() => Date.now());
+  // What each Back up now still open on the engine is doing, by game and user (#1039).
+  const [nowSteps, setNowSteps] = useState<Map<string, NowStep>>(() => new Map());
   const loadLatest = useCallback(async () => {
     try {
-      const list = await saveBackupApi.latest();
+      const { latest: list, busy } = await saveBackupApi.latest();
       setLatest(new Map(list.map((b) => [backupKey(b.title_id, b.user_id), b.stamp])));
+      setNowSteps(new Map(busy.map((s) => [backupKey(s.title_id, s.user_id), s])));
       setLatestAt(Date.now());
     } catch {
       // An older engine, or no backup folder: every save reads "Not backed up yet".
@@ -178,6 +186,14 @@ export default function SavesScreen() {
   useEffect(() => {
     void loadLatest();
   }, [loadLatest]);
+  // While a Back up now runs, its row follows it: the backup can be in the folder minutes before
+  // its copy on the PS5 drive is made and checked, and the button waits for both.
+  const backingUpAny = backingUp.size > 0;
+  useEffect(() => {
+    if (!backingUpAny) return;
+    const t = window.setInterval(() => void loadLatest(), 2000);
+    return () => window.clearInterval(t);
+  }, [backingUpAny, loadLatest]);
   const [howHidden, setHowHidden] = useState(() => {
     try {
       return window.localStorage.getItem(HOW_KEY) === "1";
@@ -451,6 +467,8 @@ export default function SavesScreen() {
   const [bulkBackupBusy, setBulkBackupBusy] = useState(false);
   // Same pattern for "Restore all from USB".
   const [bulkRestoreBusy, setBulkRestoreBusy] = useState(false);
+  // Restore from a USB backup: open (every game, or `titleId`'s only), or closed.
+  const [usbPicker, setUsbPicker] = useState<{ titleId?: string } | null>(null);
   const isBusy = useCallback((path: string) => busy.has(path), [busy]);
   const markBusy = useCallback((path: string, on: boolean) => {
     setBusy((prev) => {
@@ -671,6 +689,7 @@ export default function SavesScreen() {
       if (!ok) return;
 
       const localZip = await pickPath({
+        purpose: "saves",
         mode: "file",
         filters: [{ name: "ZIP archive", extensions: ["zip"] }],
         title: tr(
@@ -901,7 +920,12 @@ export default function SavesScreen() {
       // throwing so the bulk handler can skip quietly without incrementing
       // the failure count.
       const latestRel = await resolveLatestUsbBackup(addr, base, entry);
-      if (!latestRel) return "no-backup";
+      if (!latestRel) {
+        // None of this user's own: after a factory reset the backups are under the old user's
+        // folder. Show every backup of the game, whoever's, to pick from (not in a bulk run).
+        if (!opts?.skipConfirm) setUsbPicker({ titleId: entry.title_id });
+        return "no-backup";
+      }
       const latest = latestRel.split("/").pop() ?? latestRel;
       const zipName = `${entry.title_id}.zip`;
       const remoteZip = `${base}/${entry.title_id}/${latestRel}/${zipName}`;
@@ -960,6 +984,73 @@ export default function SavesScreen() {
       task?.done();
       if (tempDir) await saveArchiveCleanupTemp(tempDir).catch(() => {});
       markBusy(entry.path, false);
+    }
+  }
+
+  /** Every backup on the USB drive (or one game's), whoever's it is. */
+  const loadUsbBackups = useCallback(
+    async (titleId?: string): Promise<UsbBackup[]> => {
+      if (!host?.trim()) return [];
+      const addr = consoleAddr(host.trim());
+      const base = getSavePath();
+      return listUsbBackups(async (rel) => {
+        // No folder: no backup. Any other failure is not a fact about the backups.
+        const list = await fsListDir(addr, rel ? `${base}/${rel}` : base).catch((e) => {
+          if (isPathMissingError(e)) return [];
+          throw e;
+        });
+        return list.filter((e) => e.kind === "dir").map((e) => e.name);
+      }, titleId);
+    },
+    [host],
+  );
+
+  /**
+   * Restore from a USB backup: puts `b` into `t`'s save of the game, or makes it their save when
+   * they have none. The zip is copied to this computer and handed to the engine, which backs up
+   * the save there first and refuses while the game runs; the backup on the drive stays. A backup
+   * of another user (the folder names whose it is) is made `t`'s.
+   */
+  async function restoreUsbBackup(b: UsbBackup, t: UsbRestoreTarget): Promise<void> {
+    if (!host?.trim()) throw new Error(tr("saves_usb_restore_no_console", undefined, "No PS5 is selected."));
+    const restoreHost = host.trim();
+    const addr = consoleAddr(restoreHost);
+    const base = getSavePath();
+    const savePath = t.save?.path ?? newSavePath(t.uid, b.titleId);
+    const zipName = `${b.titleId}.zip`;
+    const remoteZip = `${base}/${b.titleId}/${b.rel}/${zipName}`;
+    markBusy(savePath, true);
+    let tempDir: string | null = null;
+    const task = beginTask({
+      kind: "save-restore",
+      origin: "saves",
+      label: tr("saves_task_restore_usb", { id: b.titleId }, "Save restore {id} from USB"),
+      consoleId: restoreHost,
+    });
+    try {
+      tempDir = await saveArchiveMakeTemp(b.titleId);
+      const jobId = await startTransferDownload(remoteZip, tempDir, addr, "file");
+      await waitForJob(jobId);
+      await saveBackupApi.restoreFile({
+        addr: hostOf(restoreHost),
+        title_id: b.titleId,
+        zip: `${tempDir}/${zipName}`,
+        save_path: savePath,
+        user_id: t.uid >>> 0,
+        ...(b.ownerHex ? { from_user: parseInt(b.ownerHex, 16) >>> 0 } : {}),
+      });
+      pushNotification(
+        "success",
+        withConsolePrefix(restoreHost, tr("saves_notif_restored_usb", { id: b.titleId }, "Restored {id} from USB")),
+        { body: tr("saves_notif_restored_usb_body", { from: remoteZip, to: savePath }, "Restored from {from} → {to}") },
+      );
+    } catch (e) {
+      task.fail(e);
+      throw e;
+    } finally {
+      task.done();
+      if (tempDir) await saveArchiveCleanupTemp(tempDir).catch(() => {});
+      markBusy(savePath, false);
     }
   }
 
@@ -1179,6 +1270,17 @@ export default function SavesScreen() {
                 >
                   {tr("saves_restore_usb_all", undefined, "Restore all from USB")}
                 </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  leftIcon={<History size={12} />}
+                  onClick={() => setUsbPicker({})}
+                  // Also with no saves at all: a factory-reset console has none yet.
+                  disabled={loading || !host?.trim() || payloadStatus !== "up"}
+                  data-testid="saves-usb-restore-pick"
+                >
+                  {tr("saves_usb_restore_open", undefined, "Restore from a USB backup…")}
+                </Button>
               </>
             )}
             <Button
@@ -1323,6 +1425,20 @@ export default function SavesScreen() {
               }}
             />
           )}
+          {usbPicker && host?.trim() && (
+            <UsbBackupsDialog
+              base={getSavePath()}
+              titleId={usbPicker.titleId}
+              users={users}
+              saves={allSaves ?? []}
+              gameName={(id) => saveGameName(id, names) ?? id}
+              load={loadUsbBackups}
+              restore={restoreUsbBackup}
+              onShowAll={() => setUsbPicker({})}
+              onClose={() => setUsbPicker(null)}
+              onDone={() => void refresh()}
+            />
+          )}
           {copyToConsole && host?.trim() && (
             <CopyToConsoleDialog
               entry={copyToConsole}
@@ -1438,6 +1554,9 @@ export default function SavesScreen() {
                           ` · ${tr("saves_changed", { when: formatDate(e.mtime * 1000, "date") }, "changed {when}")}`}
                       </div>
                       <BackupStatus stamp={latest.get(backupKey(e.title_id, e.user_id)) ?? null} now={latestAt} />
+                      {backingUp.has(e.path) && (
+                        <BackupWaiting step={nowSteps.get(backupKey(e.title_id, e.user_id))} />
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
                       <Button
@@ -1848,6 +1967,18 @@ function BackupStatus({ stamp, now }: { stamp: string | null; now: number }) {
     <div className="mt-0.5 flex items-center gap-1 text-xs text-[var(--color-good)]" data-testid="save-backup-status" data-backed-up="true">
       <CheckCircle2 size={11} aria-hidden />
       {tr("saves_backed_up_ago", { when: ago }, "Backed up {when}")}
+    </div>
+  );
+}
+
+/** Under a save whose Back up now is still open: what the button waits for (#1039). */
+function BackupWaiting({ step }: { step: NowStep | undefined }) {
+  const tr = useTr();
+  const text = nowStepText(step, tr, (p) => consoleDriveLabel(p, tr));
+  if (!text) return null;
+  return (
+    <div className="mt-0.5 text-xs text-[var(--color-muted)]" data-testid="save-backup-waiting" role="status">
+      {text}
     </div>
   );
 }

@@ -5,17 +5,20 @@ import { t } from "../strings";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { pollWhileVisible } from "../ui/visiblePoll";
 
-/** PS5Upload Play's title id (payload/include/config.h PLAY_APP_TITLE_ID). */
-export const PLAY_APP_TITLE_ID = "FAKE99261";
 /** The app's name: a product name, the same in every language. */
 const PLAY_APP_NAME = "PS5Upload Play";
 /** How often the card reads the state while nothing runs, and while an install runs. */
 const IDLE_POLL_MS = 15_000;
 const INSTALL_POLL_MS = 1_000;
+/** This many reads in a row without an answer: the helper is gone (restarted, or the console is
+ *  off), and "Installing… 40%" is no longer something the card knows. */
+export const LOST_AFTER_FAILS = 3;
 
 /** /api/play-app (payload/src/webui_api.c r_play_app). */
 export interface PlayAppState {
-  installed: { version: string; path: string; registered: boolean } | null;
+  /** `kind` "pkg": installed from its package (a helper from before it sends none: a folder).
+   *  A package install's version is "" when it could not be read. */
+  installed: { kind?: "folder" | "pkg"; version: string; path: string; registered: boolean } | null;
   staged: { version: string } | null;
   store_managed: boolean;
   store_busy: boolean;
@@ -51,7 +54,9 @@ export function playAppView(s: PlayAppState): {
 } {
   const busy = s.install.state === "closing" || s.install.state === "copying" || s.install.state === "registering";
   let action: PlayAction = null;
-  if (s.staged && !s.installed) action = "install";
+  // Installed from its package: never a folder copy over it (its update is the newer package).
+  if (s.installed?.kind === "pkg") action = null;
+  else if (s.staged && !s.installed) action = "install";
   else if (s.staged && s.installed && s.staged.version !== s.installed.version) action = "update";
   // The same version, but not on the home screen: installing again registers it.
   else if (s.staged && s.installed && !s.installed.registered) action = "install";
@@ -69,6 +74,7 @@ export function playAppErrorText(err: unknown): string | null {
     if (err.status === 401) return null;
     if (isOffline(err)) return t("cw_home_err_offline");
     if (err.code === "store_busy") return t("cw_play_store_busy");
+    if (err.code === "pkg_installed") return t("cw_play_pkg_update_note");
     if (err.code === "other_game_running") return t("cw_games_err_other_running");
     return t("cw_play_failed", { code: err.code });
   }
@@ -106,11 +112,16 @@ export function PlayAppCard() {
   const busy = state ? playAppView(state).busy : false;
   // Whether the last answer showed an install running (or one was just started here).
   const watching = useRef(false);
+  // Reads in a row that got no answer; `lost` once they are too many (until one answers again).
+  const fails = useRef(0);
+  const [lost, setLost] = useState(false);
 
   const load = useCallback(
     () =>
       call<unknown>("/api/play-app").then(
         (r) => {
+          fails.current = 0;
+          setLost(false);
           if (!isPlayState(r)) return;
           // An install that ended while the card watched says how it went.
           if (watching.current && r.install.state === "done")
@@ -124,7 +135,12 @@ export function PlayAppCard() {
           watching.current = playAppView(r).busy;
           setState(r);
         },
-        () => {},
+        () => {
+          // The helper restarted in the middle of an install (or the console went away): the last
+          // answer would say "installing" for ever. After a few reads without one, say so.
+          fails.current += 1;
+          if (fails.current >= LOST_AFTER_FAILS) setLost(true);
+        },
       ),
     [],
   );
@@ -171,6 +187,7 @@ export function PlayAppCard() {
   return (
     <PlayAppCardView
       state={state}
+      lost={lost}
       message={message}
       asking={asking}
       pending={pending}
@@ -190,6 +207,8 @@ export function PlayAppCard() {
 
 export interface PlayAppCardViewProps {
   state: PlayAppState;
+  /** The console stopped answering: what `state` says about a running install is not known now. */
+  lost?: boolean;
   message: { tone: "error" | "info"; text: string } | null;
   /** The "installed from another app" question is open. */
   asking: boolean;
@@ -209,6 +228,7 @@ export interface PlayAppCardViewProps {
 /** The card without state (tests render it directly). */
 export function PlayAppCardView({
   state,
+  lost,
   message,
   asking,
   pending,
@@ -224,9 +244,14 @@ export function PlayAppCardView({
   const view = playAppView(state);
   const pct = state.install.total > 0 ? Math.floor((state.install.done / state.install.total) * 100) : 0;
   let line: string;
-  if (view.busy) line = t("cw_play_installing", { pct });
+  if (view.busy && lost) line = t("cw_home_err_offline");
+  else if (view.busy) line = t("cw_play_installing", { pct });
   else if (state.installed && view.action === "update")
     line = t("cw_play_update_ready", { version: displayVersion(state.staged!.version), installed: displayVersion(state.installed.version) });
+  else if (state.installed?.kind === "pkg")
+    line = state.installed.version
+      ? t("cw_play_pkg_installed", { version: displayVersion(state.installed.version) })
+      : t("cw_play_pkg_installed_plain");
   else if (state.installed)
     line = state.installed.registered
       ? t("cw_play_installed", { version: displayVersion(state.installed.version) })
@@ -239,8 +264,16 @@ export function PlayAppCardView({
       <Play className="cw-game-icon" aria-hidden />
       <div className="cw-game-text">
         <div className="cw-game-title">{PLAY_APP_NAME}</div>
-        <div className="cw-dim">{line}</div>
+        <div className="cw-dim" data-play-lost={view.busy && lost ? "" : undefined}>
+          {line}
+        </div>
         {state.store_busy && view.action ? <div className="cw-dim">{t("cw_play_store_busy")}</div> : null}
+        {/* A newer version here, for an install made from its package: say how it is updated. */}
+        {state.installed?.kind === "pkg" && state.staged && state.staged.version !== state.installed.version && !view.busy ? (
+          <div className="cw-dim" data-play-pkg>
+            {t("cw_play_pkg_update_note")}
+          </div>
+        ) : null}
         {state.running && view.action && !view.busy ? <div className="cw-dim">{t("cw_play_closes_first")}</div> : null}
         {/* What it is, while it is not here yet: one press installs, opening it pairs by itself. */}
         {!state.installed && !view.busy ? <div className="cw-dim" data-play-guide>{t("cw_play_guide")}</div> : null}

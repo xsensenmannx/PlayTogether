@@ -12,7 +12,9 @@
 //! * **answers relayed previews** (`{"t":"preview","pid"}` → within 3 s, at most 2 KiB, nothing
 //!   shaped like an address: `ps5upload_hub::rooms::has_address`).
 //! * **runs knocks** before any SDP. A guest from Rooms, Friends or Play again signals
-//!   `{"knock": {"via", "name", "device"?, "proto"?, "caps"?, "client"?, "remember"?}}`; when the
+//!   `{"knock": {"via", "name", "device"?, "proto"?, "caps"?, "client"?, "remember"?, "role"?}}`
+//!   (`"role": "viewer"`, 13.0.8: asks to watch; the answer's `ok` then says `"role": "viewer"`
+//!   too, and a `no` for it carries `"role": "viewer"`); when the
 //!   way in needs a secret (the room password, or a friend pass for `via: "again"`) the engine
 //!   answers `{"knock": "challenge", "c", "pk"}` and the guest seals it (`{"knock": "sealed",
 //!   "blob"}`, room_seal.rs). The knock then runs the very guest session of `/api/join/ws`
@@ -169,8 +171,10 @@ fn wanted() -> Option<String> {
     if !s.internet_invites || crate::join::open_consoles().is_empty() {
         return None;
     }
-    let listed = s.room.visibility != Visibility::Private;
-    (listed || crate::join_friends::count() > 0).then_some(s.hub_url)
+    // Every room while internet invites are on: a Public room's card, a Friends room's card (and
+    // its locked summary), a Private room's locked summary (13.0.19; a hub from before them gets
+    // no card for it) and Play again for friends.
+    Some(s.hub_url)
 }
 
 /// Something about the room changed (opened, closed, settings, lock, people in): the lobby starts,
@@ -289,6 +293,13 @@ struct Card {
     /// `off`), or until this instant (`busy`, `limit`).
     held: Option<(Value, Option<Instant>)>,
     game: Option<(Option<jr::Game>, Instant)>,
+    /// The hub lists locked summaries (`sum` in its `hosted` caps): a Private room sends one.
+    sum_ok: bool,
+}
+
+/// A Private room's summary (`"sum": "only"`): the host's panel says Private either way.
+fn is_summary(ad: Option<&Value>) -> bool {
+    ad.is_some_and(|a| a["sum"] == "only")
 }
 
 /// One knock in progress.
@@ -378,6 +389,9 @@ async fn session(
                         }
                         hosted = true;
                         card.pow = pow_of(&v);
+                        card.sum_ok = v["caps"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(|x| x == "sum"));
                         crate::log_at!(Info, "together", "room: lobby open on the hub");
                         if publish(&mut ws, &mut card, true).await.is_err() {
                             return End::Again(None);
@@ -387,7 +401,11 @@ async fn session(
                         card.live = true;
                         card.creating = false;
                         let until = v.get("until").and_then(Value::as_u64).unwrap_or(0);
-                        crate::join::room_api::set_listed(Listed::Until(until));
+                        crate::join::room_api::set_listed(if is_summary(card.sent.as_ref()) {
+                            Listed::Off
+                        } else {
+                            Listed::Until(until)
+                        });
                     }
                     "ad_refused" => {
                         card.creating = false;
@@ -397,7 +415,7 @@ async fn session(
                             let until = matches!(why.as_str(), "busy" | "limit" | "pow")
                                 .then(|| Instant::now() + Duration::from_secs(60));
                             card.held = card.sent.clone().map(|c| (c, until));
-                            if !card.live {
+                            if !card.live && !is_summary(card.sent.as_ref()) {
                                 crate::join::room_api::set_listed(Listed::Not(why));
                             }
                         }
@@ -409,7 +427,9 @@ async fn session(
                         let why = s("why");
                         if matches!(why.as_str(), "off" | "blocked" | "old") {
                             card.held = card.sent.clone().map(|c| (c, None));
-                            crate::join::room_api::set_listed(Listed::Not(why));
+                            if !is_summary(card.sent.as_ref()) {
+                                crate::join::room_api::set_listed(Listed::Not(why));
+                            }
                         } else if why != "unad" && publish(&mut ws, &mut card, true).await.is_err() {
                             return End::Again(None);
                         }
@@ -480,20 +500,93 @@ fn pow_of(v: &Value) -> Option<(String, u32)> {
     (bits <= 28 && n.len() <= 64).then_some((n, bits))
 }
 
-/// The card now (None: none wanted, with why for the host's panel).
-fn card_now(card: &mut Card) -> Result<Value, Listed> {
+/// What is known of each title's cover code (room_art.rs), for every lobby session.
+static ART: Mutex<Option<crate::room_art::Memo>> = Mutex::new(None);
+/// A card waits this long for a cover's code the first time (a cover in the artwork cache takes
+/// a few milliseconds; one read from the console may take longer, and then joins a later update).
+const ART_WAIT: Duration = Duration::from_secs(2);
+
+/// Tests: the cover every title has (None: none).
+#[cfg(test)]
+pub(crate) static TEST_COVER: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+fn cover_bytes(console: &str, title_id: &str) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    {
+        let _ = (console, title_id);
+        TEST_COVER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    #[cfg(not(test))]
+    crate::app_cover_blocking(console, title_id)
+}
+
+/// The blur code of the cover of `title_id` on `console` (None: no cover, or not known yet).
+/// Worked out once per title on the blocking pool; never holds the room's task for long.
+async fn art_code(console: &str, title_id: &str) -> Option<String> {
+    use crate::room_art::Want;
+    let key = format!("{console}\0{title_id}");
+    let memo = |f: &mut dyn FnMut(&mut crate::room_art::Memo)| {
+        f(ART
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default))
+    };
+    let mut want = Want::Known(None);
+    memo(&mut |m| want = m.want(&key, Instant::now()));
+    match want {
+        Want::Known(code) => code,
+        Want::Fetch => {
+            let (c, t, k) = (console.to_string(), title_id.to_string(), key.clone());
+            let task = tokio::task::spawn_blocking(move || {
+                let code = cover_bytes(&c, &t).and_then(|b| crate::room_art::code_for_image(&b));
+                if let Some(m) = ART.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    m.done(&k, code.clone(), Instant::now());
+                }
+                code
+            });
+            match tokio::time::timeout(ART_WAIT, task).await {
+                Ok(Ok(code)) => code,
+                // It did not finish: nothing to wait for.
+                Ok(Err(_)) => {
+                    memo(&mut |m| m.done(&key, None, Instant::now()));
+                    None
+                }
+                // Still reading: this card goes without; the next look (a few seconds) has it.
+                Err(_) => None,
+            }
+        }
+    }
+}
+
+/// A card to send, the console and title whose cover it may carry, and how long the room has
+/// been open.
+type CardNow = (Value, Option<(String, String)>, u64);
+
+/// The card now (Err: none wanted, with why for the host's panel). A Private room's is its locked
+/// summary, when the hub lists them.
+fn card_now(card: &mut Card) -> Result<CardNow, Listed> {
     let s = crate::join::settings();
-    if s.room.visibility == Visibility::Private {
+    let private = s.room.visibility == Visibility::Private;
+    // A Private room sends its locked summary only to a hub that lists them.
+    if private && !card.sum_ok {
         return Err(Listed::Off);
     }
     let Some(r) = crate::join::room_api::card_input() else {
         return Err(Listed::Off);
     };
+    // A Private room's panel says Private whatever its summary does.
+    let not = |why: &str| {
+        if private {
+            Listed::Off
+        } else {
+            Listed::Not(why.into())
+        }
+    };
     if r.locked {
-        return Err(Listed::Not("locked".into()));
+        return Err(not("locked"));
     }
     if r.host_away {
-        return Err(Listed::Not("host_away".into()));
+        return Err(not("host_away"));
     }
     // The game: picked by the host, else the console's running title (asked once a minute).
     let game = match r.game {
@@ -507,6 +600,11 @@ fn card_now(card: &mut Card) -> Result<Value, Listed> {
             }
         },
     };
+    if private {
+        return jr::summary_ad(&s.room, game.as_ref(), r.guests_in, r.size)
+            .map(|ad| (ad, None, r.open_s))
+            .ok_or(Listed::Off);
+    }
     let host = ps5upload_hub::names::clean_name(&r.host, 1, 24, &[])
         .unwrap_or_else(|_| "Host".to_string());
     let mut cfg = s.room.clone();
@@ -520,6 +618,10 @@ fn card_now(card: &mut Card) -> Result<Value, Listed> {
         );
     }
     let pk = jr::with_secrets(|x| x.key.public()).unwrap_or_default();
+    let art = match &game {
+        Some(g) if jr::wants_art(&cfg) => Some((r.console.clone(), g.id.clone())),
+        _ => None,
+    };
     jr::ad(
         &cfg,
         &host,
@@ -530,7 +632,9 @@ fn card_now(card: &mut Card) -> Result<Value, Listed> {
         jr::has_password(),
         r.locked,
         &pk,
+        r.viewers_in,
     )
+    .map(|ad| (ad, art, r.open_s))
     .ok_or(Listed::Off)
 }
 
@@ -564,7 +668,15 @@ async fn publish(ws: &mut super::hub::Ws, card: &mut Card, force: bool) -> Resul
             crate::join::room_api::set_listed(listed);
             Ok(())
         }
-        Ok(ad) => {
+        Ok((mut ad, art, open_s)) => {
+            if let Some((console, title)) = art {
+                if let Some(code) = art_code(&console, &title).await {
+                    jr::with_art(&mut ad, &code);
+                }
+            }
+            // How reachable this host is, from the connection check (netcheck.rs): one letter,
+            // left out while it is not known. A guest behind a strict router filters on it.
+            super::netcheck::card_net(&mut ad, super::netcheck::tier_now());
             if let Some((held, until)) = &card.held {
                 let still = *held == ad && until.is_none_or(|t| t > now);
                 if still {
@@ -579,12 +691,18 @@ async fn publish(ws: &mut super::hub::Ws, card: &mut Card, force: bool) -> Resul
                 let Some((n, bits)) = card.pow.clone() else {
                     return Ok(()); // the next nonce comes with ad_gone / hosted
                 };
-                crate::join::room_api::set_listed(Listed::Listing);
+                if !is_summary(Some(&ad)) {
+                    crate::join::room_api::set_listed(Listed::Listing);
+                }
                 let answer =
                     tokio::task::spawn_blocking(move || ps5upload_hub::rooms::solve_pow(&n, bits))
                         .await
                         .map_err(|_| ())?;
-                ws.send(frame(json!({"t": "ad", "ad": ad, "pow": answer})))
+                // How long the room has been open goes with the create only: the hub keeps the
+                // start, so an update for a clock that moves every second is never needed.
+                let mut sent = ad.clone();
+                jr::with_open_time(&mut sent, open_s);
+                ws.send(frame(json!({"t": "ad", "ad": sent, "pow": answer})))
                     .await
                     .map_err(|_| ())?;
                 card.creating = true;
@@ -593,7 +711,13 @@ async fn publish(ws: &mut super::hub::Ws, card: &mut Card, force: bool) -> Resul
                 return Ok(());
             }
             let since = card.sent_at.map(|t| now.saturating_duration_since(t));
-            if card.sent.as_ref() != Some(&ad) && (force || since.is_none_or(|s| s >= UPDATE_GAP)) {
+            // Who may see the room changed (Private, Friends, Public): sent now, not with the
+            // next update (the host just chose it, and the list should follow at once).
+            let shown = |a: Option<&Value>| a.map(|a| (a["listed"].clone(), a["sum"].clone()));
+            let urgent = shown(card.sent.as_ref()) != shown(Some(&ad));
+            if card.sent.as_ref() != Some(&ad)
+                && (force || urgent || since.is_none_or(|s| s >= UPDATE_GAP))
+            {
                 ws.send(frame(json!({"t": "ad", "ad": ad})))
                     .await
                     .map_err(|_| ())?;
@@ -726,6 +850,15 @@ fn on_signal(
                 sdp: field("sdp"),
                 signal: sig.clone(),
             });
+            // The guest's own word for its network (netcheck's letter), when its offer has one.
+            let net = field("net");
+            if !net.is_empty() && net.len() <= 2 {
+                let _ = cmd.send(Cmd::PeerNet {
+                    room: room.to_string(),
+                    gid: gid.to_string(),
+                    net,
+                });
+            }
         }
         "candidate" => {
             let _ = cmd.send(Cmd::Remote {
@@ -761,6 +894,10 @@ fn start_knock(
         "remember": r.get("remember").and_then(Value::as_bool).unwrap_or(false),
         "knock": {"via": via},
     });
+    // Asks to watch (the one word taken; anything else is a player's knock).
+    if r.get("role").and_then(Value::as_str) == Some("viewer") {
+        hello["role"] = "viewer".into();
+    }
     // The one sealed secret: the friend pass for Play again, else the room password.
     if let Some(sl) = sealed.filter(|x| !x.secret.is_empty()) {
         if via == "again" {
@@ -818,14 +955,21 @@ impl KnockSocket {
                 o.insert("knock".into(), "no".into());
                 Some(a)
             }
-            "knocked" => Some(json!({
-                "knock": "ok",
-                "token": v.get("token"),
-                "friend": v.get("friend"),
-                "lobby": self.room,
-                // The engine's certificate, for a bridge to check the answer against (no link here).
-                "fp": super::fingerprint(),
-            })),
+            "knocked" => {
+                let mut a = json!({
+                    "knock": "ok",
+                    "token": v.get("token"),
+                    "friend": v.get("friend"),
+                    "lobby": self.room,
+                    // The engine's certificate, for a bridge to check the answer against (no link here).
+                    "fp": super::fingerprint(),
+                });
+                // Let in to watch.
+                if v.get("role").and_then(Value::as_str) == Some("viewer") {
+                    a["role"] = "viewer".into();
+                }
+                Some(a)
+            }
             _ => None,
         }
     }

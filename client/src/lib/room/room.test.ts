@@ -6,21 +6,23 @@ import { knockNoText } from "./knockText";
 import { cleanName, looksLikeCode, looksLikeLink, nameKey, playerNameProblem, roomNameProblem } from "./names";
 import { carriesStream, readPreview, streamParts } from "./preview";
 import { nearRegion, readRegion, regionEstMs, regionFromTimeZone } from "./regions";
-import { approvalFor, DEFAULT_ROOM, peopleIn, readRoom, readRoomAsk, readRoomPlayer, refusalOf, sizeChoices, visibilityDefaults } from "./room";
+import { approvalFor, askTrust, DEFAULT_ROOM, peopleIn, readRoom, readRoomAsk, readRoomPlayer, readSavedRoom, refusalOf, savedIsOwn, sizeChoices, visibilityDefaults } from "./room";
 import {
   cardAction,
   DEFAULT_QUERY,
   expectedFor,
-  filtered,
+  filterCount,
   hiddenBy,
   matchesFilters,
   olderVersion,
   queryString,
   readCard,
   readRoomList,
+  readViewers,
   refineOrder,
   ROOM_PROTO,
   versionForProto,
+  watchAction,
   type RoomCard,
 } from "./rooms";
 import {
@@ -220,12 +222,90 @@ describe("room state", () => {
       rttHint: 70,
       group: null,
       own: false,
+      friend: null,
+      likeFriend: null,
+      role: "player",
+      kind: null,
+      canWatch: false,
     });
     // From the host's own device: "It's me" (Player 1).
     expect(readRoomAsk({ came: "invite", own: true }).own).toBe(true);
     // Another controller of a PS5 already in: `players` counts that PS5's players, `group` is an id.
     expect(readRoomAsk({ came: "group", group: 17, players: ["Alex", "Sam"] })).toMatchObject({ source: "group", group: 2 });
     expect(readRoomAsk({ came: "invite", group: 17 }).group).toBeNull();
+  });
+  it("an ask is a friend's only with the engine's proof; a name alone is pointed out", () => {
+    // "friends" and "again" are only words: without `friend` from the engine nothing is proven.
+    expect(askTrust(readRoomAsk({ came: "friends", name: "Sam" }))).toEqual({ kind: "new" });
+    expect(askTrust(readRoomAsk({ came: "rooms" }))).toEqual({ kind: "new" });
+    expect(askTrust(readRoomAsk({ came: "nearby" }))).toEqual({ kind: "new" });
+    // The engine checked their friend pass: when and what they last played.
+    const proven = readRoomAsk({ came: "again", friend: { since_unix: 100, last_unix: 200, game: "ASTRO BOT" } });
+    expect(askTrust(proven)).toEqual({ kind: "friend", proof: { sinceUnix: 100, lastUnix: 200, game: "ASTRO BOT" } });
+    expect(askTrust(readRoomAsk({ came: "invite", friend: {} }))?.kind).toBe("friend");
+    // `friend: true` or a string is not the engine's proof.
+    expect(askTrust(readRoomAsk({ came: "friends", friend: true }))).toEqual({ kind: "new" });
+    expect(askTrust(readRoomAsk({ came: "friends", friend: "yes" }))).toEqual({ kind: "new" });
+    // A friend's name without the pass.
+    expect(askTrust(readRoomAsk({ came: "friends", like_friend: "Sam" }))).toEqual({ kind: "impostor", name: "Sam" });
+    // An invite the host handed out, their own device, another controller of a PS5 already in.
+    expect(askTrust(readRoomAsk({ came: "invite" }))).toBeNull();
+    expect(askTrust(readRoomAsk({ came: "nearby", own: true }))).toBeNull();
+    expect(askTrust(readRoomAsk({ came: "group", players: ["A", "B"] }))).toBeNull();
+    expect(askTrust(null)).toBeNull();
+    expect(readRoomPlayer({ came: "again", friend: { last_unix: 5 } }).friend).toEqual({ sinceUnix: null, lastUnix: 5, game: null });
+    expect(readRoomPlayer({ came: "friends" }).friend).toBeNull();
+  });
+  it("the last room's settings, as the engine keeps them", () => {
+    expect(readSavedRoom(undefined)).toBeNull();
+    const s = readSavedRoom({
+      name: "Couch chaos",
+      name_default: "Sam's room",
+      player: null,
+      player_default: "Sunny Otter",
+      visibility: "friends",
+      size: 3,
+      password: true,
+      approval: { friends: false, password: true, household: false },
+      chat: "quick",
+      voice: null,
+      start_muted: null,
+      viewers_max: 0,
+      lang: "de",
+      region: "hidden",
+      nearby: false,
+      public_ok: true,
+    })!;
+    expect(s).toMatchObject({
+      name: "Couch chaos",
+      nameDefault: "Sam's room",
+      player: null,
+      playerDefault: "Sunny Otter",
+      visibility: "friends",
+      size: 3,
+      password: true,
+      approval: { friends: false, password: true },
+      chat: "quick",
+      voice: null,
+      startMuted: null,
+      viewersMax: 0,
+      lang: "de",
+      region: null,
+      nearby: false,
+      publicOk: true,
+    });
+    expect(savedIsOwn(s)).toBe(true);
+    // Nothing set yet: the defaults, a region the engine picks.
+    const fresh = readSavedRoom({ player_default: "Sunny Otter" })!;
+    expect(fresh).toMatchObject({ visibility: "private", size: 4, password: false, region: undefined, nearby: true });
+    // The blurred cover is on unless the host turned it off (an engine before it says nothing).
+    expect(fresh.coverArt).toBe(true);
+    expect(s.coverArt).toBe(true);
+    expect(readSavedRoom({ cover_art: false })!.coverArt).toBe(false);
+    expect(readRoom({ cover_art: false }).coverArt).toBe(false);
+    expect(readRoom({}).coverArt).toBe(true);
+    expect(savedIsOwn(fresh)).toBe(false);
+    expect(savedIsOwn(null)).toBe(false);
   });
   it("defaults by visibility, size choices, approval needs a password", () => {
     expect(visibilityDefaults("public")).toEqual({ chat: "quick", voice: "ptt", startMuted: true });
@@ -287,8 +367,8 @@ describe("rooms list", () => {
     expect(queryString({ ...DEFAULT_QUERY, sort: "game", game: " astro ", free: false, compatible: false, lang: "de", near: true, me: "eu-west", page: 2 })).toBe(
       "sort=game&game=astro&lang=de&near=1&me=eu-west&page=2",
     );
-    expect(filtered(DEFAULT_QUERY)).toBe(false);
-    expect(filtered({ ...DEFAULT_QUERY, nopw: true })).toBe(true);
+    expect(0 < filterCount(DEFAULT_QUERY)).toBe(false);
+    expect(0 < filterCount({ ...DEFAULT_QUERY, nopw: true })).toBe(true);
   });
   it("expected latency: measured > last time > hub > region > unknown", () => {
     const c = card({ room: "A".repeat(22), estMs: 70, region: "eu-east" });
@@ -329,6 +409,29 @@ describe("rooms list", () => {
     expect(matchesFilters(c, { ...DEFAULT_QUERY, near: true }, "asia-east")).toBe(false);
     expect(matchesFilters({ ...c, inRoom: 4 }, DEFAULT_QUERY, null)).toBe(false);
     expect(hiddenBy(c, new Set(["tag:4F2A"]))).toBe(true);
+  });
+  it("viewers: counted only from an engine that lists them, offered while a place is free", () => {
+    const base = { room: "A".repeat(22), name: "Couch", host: "Sam", slots: [4, 4], proto: 2 };
+    // 13.0 engines list "watch" and admit nobody: no count, nothing offered.
+    expect(readCard({ ...base, caps: ["watch"], viewers: [0, 2] })).toMatchObject({ viewersIn: 0, viewersMax: 0 });
+    const c = readCard({ ...base, caps: ["rooms", "viewers"], viewers: [1, 2] })!;
+    expect(c).toMatchObject({ inRoom: 4, size: 4, viewersIn: 1, viewersMax: 2 });
+    expect(readViewers([9, 2], ["viewers"])).toEqual([2, 2]);
+    expect(readViewers("x", ["viewers"])).toEqual([0, 0]);
+    // Players full, one viewer's place free: watching is what the card offers.
+    expect(watchAction(c, "full")).toBe("watch");
+    expect(watchAction({ ...c, viewersIn: 2 }, "ask")).toBe("watch_full");
+    expect(watchAction({ ...c, viewersMax: 0 }, "ask")).toBeNull();
+    expect(watchAction(c, "update")).toBeNull();
+    expect(watchAction(c, "host_old")).toBeNull();
+    // "Can watch": rooms with a free viewer's place, a full room of players included.
+    const q = { ...DEFAULT_QUERY, watch: true };
+    expect(matchesFilters(c, q, null)).toBe(true);
+    expect(matchesFilters({ ...c, viewersIn: 2 }, q, null)).toBe(false);
+    expect(matchesFilters({ ...c, viewersMax: 0, inRoom: 1 }, q, null)).toBe(false);
+    expect(matchesFilters({ ...c, pw: true }, { ...q, nopw: true }, null)).toBe(false);
+    expect(queryString(q)).toBe("proto=2");
+    expect(0 < filterCount(q)).toBe(true);
   });
   it("versions", () => {
     expect(versionForProto(2)).toBe("13.0.0");

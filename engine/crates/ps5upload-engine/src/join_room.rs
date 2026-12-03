@@ -4,8 +4,8 @@
 //!
 //! * **Settings** ([`RoomCfg`], one set for every console like the rest of Play Together's): name,
 //!   visibility (Private / Friends / Public), approvals, chat and voice modes (handed to
-//!   join_comms.rs), watchers, language, region, Nearby, what the
-//!   preview shows. Saved as the optional `room` object of `play_together.json`, only the fields
+//!   join_comms.rs), viewers (how many may watch, 0-4; saved as `watchers`, the key 13.0 engines
+//!   wrote), language, region, Nearby, what the preview shows. Saved as the optional `room` object of `play_together.json`, only the fields
 //!   that differ from the defaults, read field by field (a 12.6 engine skips the key).
 //! * **Secrets** ([`Secrets`], `play_room_secret.json`, mode 0600, never in a bug report): the
 //!   password's hash, the lobby secret (the hub room for knocks) and the room key (P-256, sealed
@@ -54,6 +54,10 @@ pub(crate) const CAPS: &[&str] = &[
     "voice",
     "ready",
     "group",
+    // 13.0.8: this engine admits viewers (`"role": "viewer"` in the hello or the knock). "watch"
+    // above was listed by 13.0 engines that admitted none, so it promises nothing: a client
+    // offers "Watch" only to a room that lists "viewers".
+    "viewers",
 ];
 
 /// The capabilities this engine says it has.
@@ -82,8 +86,10 @@ pub(crate) const PW_LOCKOUT: Duration = Duration::from_secs(10 * 60);
 pub(crate) const PW_ROOM_TRIES: usize = 20;
 /// Blocks kept "on this computer".
 pub(crate) const MAX_BLOCKS: usize = 256;
-/// Watchers (spectators) at most.
-pub(crate) const WATCHERS_MAX: u8 = 2;
+/// Viewers (people who watch and hear, with no player's seat) at most.
+pub(crate) const VIEWERS_MAX: u8 = 4;
+/// …and how many a room takes unless the host says otherwise.
+pub(crate) const VIEWERS_DEFAULT: u8 = 2;
 /// The 21 app languages a room may name.
 pub(crate) const LANGS: [&str; 21] = [
     "ar", "bn", "de", "en", "es", "fa", "fr", "hi", "hu", "id", "it", "ja", "ko", "pl", "pt-BR",
@@ -138,7 +144,8 @@ pub(crate) use crate::join_comms::VoiceMode;
 /// Who gets in without the host answering. The host always decides otherwise ("Ask me").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Approval {
-    /// People you've played with (a friend pass) get in without asking. On (scenario audit).
+    /// People you've played with get in without asking. On (scenario audit). Only a friend pass
+    /// the engine verified counts (join.rs `Entry::Again`), and only for a room already open.
     #[serde(default = "yes")]
     pub friends: bool,
     /// The password lets people in without asking (only with a password).
@@ -198,6 +205,11 @@ pub(crate) struct RoomCfg {
     /// None: "<host>'s room" (made from the host's name when shown).
     #[serde(default)]
     pub name: Option<String>,
+    /// The host's own name in rooms ("Your name"), as guests and the card show it. None: the
+    /// owner's name when the computer's name has one ("Sam's MacBook" is Sam), else this
+    /// install's friendly name ([`host_player`]); never a raw machine name.
+    #[serde(default)]
+    pub player: Option<String>,
     #[serde(default)]
     pub visibility: Visibility,
     #[serde(default)]
@@ -211,8 +223,11 @@ pub(crate) struct RoomCfg {
     /// None: by visibility (Public: on).
     #[serde(default)]
     pub start_muted: Option<bool>,
-    #[serde(default = "two")]
-    pub watchers: u8,
+    /// Viewers at most (0-[`VIEWERS_MAX`]; 0: nobody may watch). Kept under the key 13.0 engines
+    /// wrote (`watchers`, 0-2 then, and nothing admitted them), so an older saved file reads as
+    /// it is and an older engine reading a newer one falls back to its default for 3 or 4.
+    #[serde(default = "two", rename = "watchers")]
+    pub viewers: u8,
     /// One of [`LANGS`]; None: any.
     #[serde(default)]
     pub lang: Option<String>,
@@ -224,29 +239,34 @@ pub(crate) struct RoomCfg {
     pub nearby: bool,
     #[serde(default)]
     pub preview: PreviewShows,
+    /// Show the game's cover, blurred, on the card in the Rooms list (room_art.rs).
+    #[serde(default = "yes")]
+    pub cover_art: bool,
     /// The first time Public was confirmed (design 5.1): the UI asks only once.
     #[serde(default)]
     pub public_ok: bool,
 }
 
 fn two() -> u8 {
-    WATCHERS_MAX
+    VIEWERS_DEFAULT
 }
 
 impl Default for RoomCfg {
     fn default() -> Self {
         RoomCfg {
             name: None,
+            player: None,
             visibility: Visibility::Private,
             approval: Approval::default(),
             chat: None,
             voice: None,
             start_muted: None,
-            watchers: WATCHERS_MAX,
+            viewers: VIEWERS_DEFAULT,
             lang: None,
             region: None,
             nearby: true,
             preview: PreviewShows::default(),
+            cover_art: true,
             public_ok: false,
         }
     }
@@ -311,6 +331,7 @@ impl RoomCfg {
         if let Some(n) = f::<String>(o, "name").and_then(|n| room_name(&n).ok()) {
             c.name = Some(n);
         }
+        c.player = f::<String>(o, "player").and_then(|n| player_name(&n).ok());
         if let Some(v) = f(o, "visibility") {
             c.visibility = v;
         }
@@ -320,8 +341,8 @@ impl RoomCfg {
         c.chat = f(o, "chat");
         c.voice = f(o, "voice");
         c.start_muted = f(o, "start_muted");
-        if let Some(w) = f::<u8>(o, "watchers").filter(|w| *w <= WATCHERS_MAX) {
-            c.watchers = w;
+        if let Some(w) = f::<u8>(o, "watchers").filter(|w| *w <= VIEWERS_MAX) {
+            c.viewers = w;
         }
         c.lang = f::<String>(o, "lang").filter(|l| LANGS.contains(&l.as_str()));
         c.region = f::<String>(o, "region").filter(|r| region_ok(r));
@@ -330,6 +351,9 @@ impl RoomCfg {
         }
         if let Some(v) = f(o, "preview") {
             c.preview = v;
+        }
+        if let Some(v) = f(o, "cover_art") {
+            c.cover_art = v;
         }
         if let Some(v) = f(o, "public_ok") {
             c.public_ok = v;
@@ -347,6 +371,93 @@ pub(crate) fn default_name(host: &str) -> String {
     let host = crate::join_names::effective(host.trim());
     let head: String = host.chars().take(24).collect();
     format!("{}'s room", head.trim_end())
+}
+
+/// The host's own name as typed ("Your name"): 1–24 characters, the hub's name rules.
+pub(crate) fn player_name(raw: &str) -> Result<String, ps5upload_hub::names::NameError> {
+    ps5upload_hub::names::clean_name(raw, 1, crate::join_names::NAME_MAX, &[])
+}
+
+/// The host's name in rooms: the one they typed; else the owner's name when the computer's name
+/// has one ("Sam's MacBook Pro" → "Sam"); else this install's friendly name (two words, the same
+/// every time: made from `seed`, which the install keeps). A machine name ("DESKTOP-4F2A1C",
+/// "localhost", "Android device", "Docker") is never shown as a person's.
+pub(crate) fn host_player(cfg: &RoomCfg, device: &str, seed: &str) -> String {
+    cfg.player
+        .clone()
+        .or_else(|| owner_of(device))
+        .unwrap_or_else(|| friendly_name(seed))
+}
+
+/// The host's name for this engine's rooms now ([`host_player`] with the computer's name and
+/// this install's seed). The views ask every second: the computer's name (a file read, and on
+/// macOS a program run) is looked up only when the host typed no name, and then once a minute.
+pub(crate) fn host_player_now(cfg: &RoomCfg) -> String {
+    if let Some(p) = &cfg.player {
+        return p.clone();
+    }
+    static DEVICE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    const FOR: Duration = Duration::from_secs(60);
+    let now = Instant::now();
+    let mut g = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let device = match g.as_ref() {
+        Some((at, d)) if now.saturating_duration_since(*at) < FOR => d.clone(),
+        _ => {
+            let d = crate::mesh_api::device_name();
+            *g = Some((now, d.clone()));
+            d
+        }
+    };
+    drop(g);
+    host_player(cfg, &device, &name_seed())
+}
+
+/// What this install's friendly name is made from: its room secret (kept in the data folder, so
+/// the name stays the same across restarts and updates).
+fn name_seed() -> String {
+    with_secrets(|s| s.lobby_secret.clone()).unwrap_or_default()
+}
+
+/// "Sam" from "Sam's MacBook Pro" / "Sam’s iPhone": the owner in a device name that says one.
+/// None for anything else (a model, a host name, a name with digits or no letters).
+fn owner_of(device: &str) -> Option<String> {
+    let d = device.trim();
+    let at = d.find("'s ").or_else(|| d.find("’s "))?;
+    let who = d[..at].trim();
+    let n = who.chars().count();
+    if !(2..=20).contains(&n)
+        || !who.chars().any(char::is_alphabetic)
+        || who
+            .chars()
+            .any(|c| c.is_ascii_digit() || c == '-' || c == '_' || c == '.')
+    {
+        return None;
+    }
+    player_name(who).ok()
+}
+
+const NAME_FIRST: [&str; 32] = [
+    "Sunny", "Brave", "Calm", "Clever", "Cosy", "Eager", "Gentle", "Happy", "Jolly", "Kind",
+    "Lively", "Lucky", "Merry", "Mighty", "Nimble", "Plucky", "Proud", "Quick", "Quiet", "Swift",
+    "Witty", "Bright", "Bold", "Cheery", "Daring", "Fuzzy", "Golden", "Humble", "Keen", "Mellow",
+    "Noble", "Snowy",
+];
+const NAME_SECOND: [&str; 32] = [
+    "Otter", "Panda", "Fox", "Koala", "Falcon", "Dolphin", "Badger", "Heron", "Lynx", "Robin",
+    "Tiger", "Whale", "Wombat", "Owl", "Puffin", "Raven", "Seal", "Sparrow", "Turtle", "Walrus",
+    "Yak", "Zebra", "Bison", "Crane", "Gecko", "Hare", "Ibis", "Lemur", "Moose", "Newt", "Penguin",
+    "Quokka",
+];
+
+/// A friendly two-word name from `seed` ("Sunny Otter"): the same seed, the same name.
+pub(crate) fn friendly_name(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(format!("ps5upload room name v1:{seed}").as_bytes());
+    format!(
+        "{} {}",
+        NAME_FIRST[usize::from(h[0]) % NAME_FIRST.len()],
+        NAME_SECOND[usize::from(h[1]) % NAME_SECOND.len()]
+    )
 }
 
 /// A room name the host typed, cleaned (3–32 characters, the hub's own name rules).
@@ -683,6 +794,9 @@ pub(crate) struct PwTries {
     by: HashMap<String, (VecDeque<Instant>, Option<Instant>)>,
     room: VecDeque<Instant>,
     paused_until: Option<Instant>,
+    /// Keys with a check running: one at a time each, so parallel guesses can't all pass the
+    /// lockout before the first wrong one is counted.
+    checking: std::collections::HashSet<String>,
     /// The host has been told about many wrong passwords (cleared by a new password).
     pub warned: bool,
 }
@@ -702,6 +816,10 @@ pub(crate) enum PwCheck {
 }
 
 static PW_TRIES_ALL: Mutex<Option<PwTries>> = Mutex::new(None);
+/// Signalled when a password check ends (the next one for that guesser may start).
+static PW_CHECKED: std::sync::Condvar = std::sync::Condvar::new();
+/// How long a knock waits for its guesser's turn at most.
+const PW_TURN_WAIT: Duration = Duration::from_secs(5);
 
 fn prune(q: &mut VecDeque<Instant>, now: Instant) {
     while q
@@ -762,25 +880,64 @@ pub(crate) fn check_password(
     }
     let key = who.limit_key();
     let mut g = PW_TRIES_ALL.lock().unwrap_or_else(|e| e.into_inner());
-    let t = g.get_or_insert_with(PwTries::default);
-    if let Some(s) = t.wait(&key, now) {
-        return PwCheck::LockedOut(s);
-    }
     let Some(pw) = given.filter(|p| !p.is_empty()) else {
-        return PwCheck::Missing;
+        let t = g.get_or_insert_with(PwTries::default);
+        return match t.wait(&key, now) {
+            Some(s) => PwCheck::LockedOut(s),
+            None => PwCheck::Missing,
+        };
     };
+    // One check at a time per guesser: the next waits its turn (a household knocking together
+    // from one address all get in), and sees the lockout if the one before it was the last
+    // wrong guess allowed.
+    let now_waited = Instant::now();
+    loop {
+        let t = g.get_or_insert_with(PwTries::default);
+        if let Some(s) = t.wait(&key, now) {
+            return PwCheck::LockedOut(s);
+        }
+        if t.checking.insert(key.clone()) {
+            break;
+        }
+        // Never for ever: a check takes well under a second, so a turn that hasn't come in
+        // PW_TURN_WAIT is answered "try again in a moment" and no thread stays parked.
+        if now_waited.elapsed() >= PW_TURN_WAIT {
+            return PwCheck::LockedOut(1);
+        }
+        g = PW_CHECKED
+            .wait_timeout(g, PW_TURN_WAIT)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
     // Off the locks: PBKDF2 takes a while, and the room's secrets are read with the parties
     // locked (every view says whether a password is set), so the hash is checked on a copy.
     drop(g);
-    let hash = with_secrets(|s| s.pw.clone()).flatten();
-    if hash.is_some_and(|h| room_seal::password_ok(&h, pw)) {
-        return PwCheck::Ok;
+    // The turn is given back whatever happens below (a panic too), or everyone behind this
+    // guesser would wait for a turn that never ends.
+    struct Turn<'a>(&'a str);
+    impl Drop for Turn<'_> {
+        fn drop(&mut self) {
+            if let Some(t) = PW_TRIES_ALL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                t.checking.remove(self.0);
+            }
+            PW_CHECKED.notify_all();
+        }
     }
-    PW_TRIES_ALL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(PwTries::default)
-        .wrong(&key, now)
+    let turn = Turn(&key);
+    let hash = with_secrets(|s| s.pw.clone()).flatten();
+    let ok = hash.is_some_and(|h| room_seal::password_ok(&h, pw));
+    drop(turn);
+    let mut g = PW_TRIES_ALL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = g.get_or_insert_with(PwTries::default);
+    if ok {
+        PwCheck::Ok
+    } else {
+        t.wrong(&key, now)
+    }
 }
 
 /// Many wrong passwords lately (the host is asked "Change it?").
@@ -866,6 +1023,8 @@ pub(crate) enum Refusal {
     HostAway,
     NotListed,
     Old,
+    /// Someone asked to watch a room that takes no viewers (the host set 0).
+    NoViewers,
 }
 
 impl Refusal {
@@ -880,6 +1039,7 @@ impl Refusal {
             Refusal::HostAway => "host_away",
             Refusal::NotListed => "not_listed",
             Refusal::Old => "old",
+            Refusal::NoViewers => "no_viewers",
         }
     }
 
@@ -910,7 +1070,9 @@ pub(crate) struct RoomNow {
     pub locked: bool,
     pub approval: Approval,
     pub password_set: bool,
-    /// Guests allowed (room size − 1).
+    /// Guests allowed (room size − 1). For someone who asks to watch ([`Asker::viewer`]): the
+    /// viewers allowed, and `guests_in` the viewers in. The two never count against each other,
+    /// so a room full of players still takes viewers.
     pub allowed: u8,
     pub guests_in: u8,
     pub pending: usize,
@@ -929,6 +1091,9 @@ pub(crate) struct Asker {
     /// A PS5 this computer knows (its roster).
     pub household: bool,
     pub proto: Option<u32>,
+    /// Asks to watch, not to play. The same door (lock, block, visibility, password, the host's
+    /// answer), counted against the viewers' places.
+    pub viewer: bool,
 }
 
 /// What happens to an ask.
@@ -964,6 +1129,9 @@ pub(crate) fn gate(r: &RoomNow, a: &Asker) -> Gate {
     };
     if !path_open {
         return Gate::Refuse(Refusal::NotListed);
+    }
+    if a.viewer && r.allowed == 0 {
+        return Gate::Refuse(Refusal::NoViewers);
     }
     if r.guests_in >= r.allowed {
         return Gate::Refuse(Refusal::Full {
@@ -1226,7 +1394,8 @@ pub(crate) struct PreviewIn {
     pub players: Vec<PreviewPlayer>,
     pub asking: usize,
     pub open_for: Duration,
-    pub watchers: usize,
+    /// Viewers in, and how many the room takes.
+    pub viewers: (u8, u8),
     pub locked: bool,
 }
 
@@ -1278,7 +1447,10 @@ pub(crate) fn preview(p: &PreviewIn) -> Value {
             "voice": p.cfg.voice(),
             "lang": p.cfg.lang,
             "region": region,
-            "watchers": p.watchers,
+            // Viewers `[in, max]` (13.0.8; max 0: nobody may watch). `watchers` is the count 13.0
+            // previews carried (always 0 then).
+            "viewers": [p.viewers.0, p.viewers.1],
+            "watchers": p.viewers.0,
             "check": show.check,
         },
         "game": p.game.as_ref().map(|g| json!({"id": g.id, "title": g.title})),
@@ -1350,18 +1522,20 @@ pub(crate) fn ad(
     password: bool,
     locked: bool,
     pk: &str,
+    viewers_in: u8,
 ) -> Option<Value> {
     if cfg.visibility == Visibility::Private {
         return None;
     }
     let caps = [
-        "web", "ps5app", "preview", "knock", "sealed", "chat", "voice",
+        "web", "ps5app", "preview", "knock", "sealed", "chat", "voice", "viewers",
     ];
+    let viewers_max = cfg.viewers.min(VIEWERS_MAX);
     let host: String = crate::join_names::effective(host)
         .chars()
         .take(24)
         .collect();
-    Some(json!({
+    let mut ad = json!({
         "listed": cfg.visibility == Visibility::Public,
         "locked": locked,
         "name": cfg.name_for(&host),
@@ -1377,7 +1551,78 @@ pub(crate) fn ad(
         "lang": cfg.lang,
         "region": cfg.region.clone().unwrap_or_else(|| "auto".into()),
         "pk": pk,
+    });
+    // Viewers in and at most: only from a room that takes any (none sent = no viewers, as a
+    // 13.0 engine's card says it).
+    if viewers_max > 0 {
+        ad["viewers"] = json!([viewers_in.min(viewers_max), viewers_max]);
+    }
+    // A Friends room also shows in Rooms as a locked summary for everyone else (a lock, the game,
+    // the players, how long it has been open; never this card's other fields: the hub's job).
+    // A hub from before summaries ignores the key.
+    if cfg.visibility == Visibility::Friends {
+        ad["sum"] = json!(true);
+    }
+    Some(ad)
+}
+
+/// The longest time open a card says (the hub's limit is a week).
+const UP_MAX_S: u64 = 7 * 86_400;
+
+/// A Private room's locked summary for the hub (`"sum": "only"`, 13.0.19): it shows in Rooms as
+/// a lock, the game, the players and how long it has been open. Nothing else goes: no name, host,
+/// tag, key, password flag, language, region or network word, and the hub lists it under an id
+/// of its own, so nobody can find, knock on or join the room from it. None for any other room.
+pub(crate) fn summary_ad(
+    cfg: &RoomCfg,
+    game: Option<&Game>,
+    guests_in: u8,
+    size: u8,
+) -> Option<Value> {
+    if cfg.visibility != Visibility::Private {
+        return None;
+    }
+    Some(json!({
+        "sum": "only",
+        "game": game.map(|g| json!({"title": g.title, "id": g.id})),
+        "slots": [guests_in.saturating_add(1).min(size), size],
+        "proto": PROTO,
+        "ver": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+/// How long the room has been open, on a card that shows as a locked summary (`sum`). Sent with
+/// a create only: the hub keeps the start time through updates.
+pub(crate) fn with_open_time(ad: &mut Value, open_s: u64) {
+    if ad.get("sum").is_some_and(|s| !s.is_null()) {
+        ad["up_s"] = json!(open_s.min(UP_MAX_S));
+    }
+}
+
+/// The most a card may be for the hub (its `ad_max_bytes`).
+const AD_MAX_BYTES: usize = 1024;
+
+/// Does this room's card carry its game's cover as a blur code? Only a Public room's (the list
+/// is where it shows), with the host's setting on.
+pub(crate) fn wants_art(cfg: &RoomCfg) -> bool {
+    cfg.cover_art && cfg.visibility == Visibility::Public
+}
+
+/// Puts a cover's blur code on a card that names a game. Left out when it is not a code the hub
+/// takes, or when the card would grow past the hub's limit with it (the card matters more).
+pub(crate) fn with_art(ad: &mut Value, code: &str) {
+    if !ps5upload_hub::rooms::valid_art(code) || !ad["game"].is_object() {
+        return;
+    }
+    let Some(o) = ad.as_object_mut() else {
+        return;
+    };
+    o.insert("art".into(), code.into());
+    if ad.to_string().len() > AD_MAX_BYTES {
+        if let Some(o) = ad.as_object_mut() {
+            o.remove("art");
+        }
+    }
 }
 
 /// This engine's 4-character host tag (from its engine id).
@@ -1389,6 +1634,107 @@ pub(crate) fn host_tag() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_carries_a_cover_code_only_for_a_public_room_with_the_setting_on() {
+        let pk = "A".repeat(44);
+        let game = Game {
+            title: "It Takes Two".into(),
+            id: "PPSA01234".into(),
+            picked: true,
+        };
+        let code = "AUmQpiLXZ4yXd2abdpmZKHKIiH6J6IiJ";
+        let public = RoomCfg {
+            visibility: Visibility::Public,
+            ..RoomCfg::default()
+        };
+        // On by default, and only where the list shows it.
+        assert!(RoomCfg::default().cover_art);
+        assert!(wants_art(&public));
+        assert!(!wants_art(&RoomCfg {
+            cover_art: false,
+            ..public.clone()
+        }));
+        assert!(!wants_art(&RoomCfg {
+            visibility: Visibility::Friends,
+            ..RoomCfg::default()
+        }));
+        assert!(!wants_art(&RoomCfg::default()));
+        // A card never has the field by itself (an engine without a cover sends none)…
+        let plain = ad(
+            &public,
+            "Sam",
+            "4F2A",
+            Some(&game),
+            1,
+            4,
+            false,
+            false,
+            &pk,
+            0,
+        )
+        .unwrap();
+        assert!(plain.get("art").is_none());
+        // …a code is put on a card with a game…
+        let mut with = plain.clone();
+        with_art(&mut with, code);
+        assert_eq!(with["art"], code);
+        assert!(ps5upload_hub::rooms::parse_card(&with, &[])
+            .unwrap()
+            .art
+            .is_some());
+        // …never on one without, and never something the hub would not take.
+        let mut none = ad(&public, "Sam", "4F2A", None, 1, 4, false, false, &pk, 0).unwrap();
+        with_art(&mut none, code);
+        assert!(none.get("art").is_none());
+        for bad in ["", "has space", "<b>", &"A".repeat(49)] {
+            let mut c = plain.clone();
+            with_art(&mut c, bad);
+            assert!(c.get("art").is_none(), "{bad}");
+        }
+        // A card at the hub's size limit stays without it.
+        let long = RoomCfg {
+            name: Some("名".repeat(32)),
+            ..public.clone()
+        };
+        let big_game = Game {
+            title: "漢".repeat(64),
+            id: "PPSA01234".into(),
+            picked: true,
+        };
+        let mut big = ad(
+            &long,
+            &"字".repeat(24),
+            "4F2A",
+            Some(&big_game),
+            1,
+            4,
+            true,
+            false,
+            &"A".repeat(100),
+            0,
+        )
+        .unwrap();
+        // Padded to just under the limit (unknown fields are ignored by the hub).
+        let room = AD_MAX_BYTES - big.to_string().len();
+        assert!(room > 20, "{room}");
+        big["x"] = "y".repeat(room - 20).into();
+        assert!(big.to_string().len() <= AD_MAX_BYTES);
+        with_art(&mut big, code);
+        assert!(big.get("art").is_none());
+        assert!(big.to_string().len() <= AD_MAX_BYTES);
+        // The setting is kept, each field on its own, and absent means on (a 13.0.7 file).
+        let off = RoomCfg {
+            cover_art: false,
+            ..RoomCfg::default()
+        };
+        assert_eq!(off.stored(), Some(json!({"cover_art": false})));
+        assert!(!RoomCfg::from_stored(off.stored().as_ref()).cover_art);
+        assert!(RoomCfg::from_stored(Some(&json!({"nearby": false}))).cover_art);
+        assert!(RoomCfg::from_stored(Some(&json!({"cover_art": "yes"}))).cover_art);
+        let old: RoomCfg = serde_json::from_value(json!({})).unwrap();
+        assert!(old.cover_art);
+    }
 
     fn room() -> RoomNow {
         RoomNow {
@@ -1412,6 +1758,7 @@ mod tests {
             friend: false,
             household: false,
             proto: Some(PROTO),
+            viewer: false,
         }
     }
 
@@ -1449,6 +1796,103 @@ mod tests {
         assert_eq!(
             gate(&r, &asker(Via::Nearby)),
             Gate::Refuse(Refusal::NotListed)
+        );
+    }
+
+    /// "Can't people spoof their way in?": the only thing that gets someone in without the
+    /// host's answer through "people you've played with" is a valid friend pass (`friend`, which
+    /// join.rs sets from nothing else). Saying "friends", being on the network or coming from the
+    /// list never does.
+    #[test]
+    fn only_a_friend_pass_gets_in_without_asking() {
+        let r = RoomNow {
+            visibility: Visibility::Public,
+            ..room()
+        };
+        assert!(r.approval.friends);
+        for via in [
+            Via::Friends,
+            Via::Nearby,
+            Via::Rooms,
+            Via::Invite,
+            Via::Group,
+        ] {
+            assert_eq!(gate(&r, &asker(via)), Gate::Ask, "{via:?} without a pass");
+        }
+        let pass = |via| Asker {
+            friend: true,
+            ..asker(via)
+        };
+        assert_eq!(gate(&r, &pass(Via::Again)), Gate::LetIn);
+        // The host wants to be asked: a pass asks too.
+        let ask_me = RoomNow {
+            approval: Approval {
+                friends: false,
+                ..Approval::default()
+            },
+            ..r
+        };
+        assert_eq!(gate(&ask_me, &pass(Via::Again)), Gate::Ask);
+        // Blocked, locked or full: a pass changes nothing.
+        let blocked = Asker {
+            blocked: true,
+            ..pass(Via::Again)
+        };
+        assert_eq!(gate(&r, &blocked), Gate::Refuse(Refusal::No));
+        let locked = RoomNow { locked: true, ..r };
+        assert_eq!(
+            gate(&locked, &pass(Via::Again)),
+            Gate::Refuse(Refusal::Locked)
+        );
+    }
+
+    /// The host's name in rooms is a person's: the one they typed, the owner in the computer's
+    /// name, or this install's friendly name. Never the machine's.
+    #[test]
+    fn the_hosts_name_is_never_a_machine_name() {
+        let typed = RoomCfg {
+            player: Some("Alex".into()),
+            ..RoomCfg::default()
+        };
+        assert_eq!(host_player(&typed, "DESKTOP-4F2A1C", "seed"), "Alex");
+        let none = RoomCfg::default();
+        assert_eq!(host_player(&none, "Sam's MacBook Pro", "seed"), "Sam");
+        assert_eq!(host_player(&none, "Sam\u{2019}s iPhone", "seed"), "Sam");
+        let nick = friendly_name("seed");
+        for machine in [
+            "DESKTOP-4F2A1C",
+            "MacBook-Pro-3",
+            "localhost",
+            "Android device",
+            "iPhone or iPad",
+            "Docker",
+            "macOS computer",
+            "raspberrypi",
+            "PC-7's backup disk",
+            "",
+        ] {
+            assert_eq!(host_player(&none, machine, "seed"), nick, "{machine}");
+        }
+        // The same install, the same name; another install, most likely another.
+        assert_eq!(friendly_name("seed"), nick);
+        assert_ne!(friendly_name("seed"), friendly_name("another seed"));
+        // Every friendly name passes the name rules, as a player and as "<name>'s room".
+        for a in NAME_FIRST {
+            for b in NAME_SECOND {
+                let n = format!("{a} {b}");
+                assert_eq!(player_name(&n).as_deref(), Ok(n.as_str()));
+                let room = default_name(&n);
+                assert_eq!(room_name(&room).as_deref(), Ok(room.as_str()));
+            }
+        }
+        assert_eq!(none.name_for(&nick), format!("{nick}'s room"));
+        // Kept with the room's settings, and a broken one is dropped.
+        let s = typed.stored().unwrap();
+        assert_eq!(s, json!({"player": "Alex"}));
+        assert_eq!(RoomCfg::from_stored(Some(&s)), typed);
+        assert_eq!(
+            RoomCfg::from_stored(Some(&json!({"player": "www.example.com"}))),
+            RoomCfg::default()
         );
     }
 
@@ -1715,7 +2159,7 @@ mod tests {
             ],
             asking: 1,
             open_for: Duration::from_secs(42 * 60 + 5),
-            watchers: 1,
+            viewers: (1, 2),
             locked: false,
         };
         let v = preview(&p);
@@ -1778,26 +2222,110 @@ mod tests {
             4,
             false,
             false,
-            &pk
+            &pk,
+            0
         )
         .is_none());
         let c = RoomCfg {
             visibility: Visibility::Friends,
             ..RoomCfg::default()
         };
-        let a = ad(&c, "Sam", "4F2A", None, 1, 4, true, false, &pk).unwrap();
+        let a = ad(&c, "Sam", "4F2A", None, 1, 4, true, false, &pk, 1).unwrap();
         assert_eq!(a["listed"], false);
         assert_eq!(a["slots"], json!([2, 4]));
         assert_eq!(a["proto"], PROTO);
         assert_eq!(a["region"], "auto");
+        // A Friends room asks for a locked summary for everyone else.
+        assert_eq!(a["sum"], true);
         let p = RoomCfg {
             visibility: Visibility::Public,
             ..c
         };
+        let a = ad(&p, "Sam", "4F2A", None, 1, 4, true, false, &pk, 0).unwrap();
+        assert_eq!(a["listed"], true);
+        // A Public room shows in full: no summary, no time open.
+        assert!(a.get("sum").is_none());
+        let mut a = a;
+        with_open_time(&mut a, 60);
+        assert!(a.get("up_s").is_none());
+    }
+
+    /// The apps ask for locked summaries through the engine's proxy (`locked=1`).
+    #[test]
+    fn the_rooms_proxy_passes_the_locked_filter_on() {
         assert_eq!(
-            ad(&p, "Sam", "4F2A", None, 1, 4, true, false, &pk).unwrap()["listed"],
-            true
+            crate::join::room_api::rooms_path(Some("locked=1&only=locked&free=1&evil=1"))
+                .as_deref(),
+            Some("/rooms?locked=1&only=locked&free=1")
         );
+    }
+
+    /// A Private room's summary carries its game, players, protocol, version and time open, and
+    /// nothing a stranger could find the room or its host by.
+    #[test]
+    fn a_private_rooms_summary_carries_nothing_that_finds_the_room() {
+        let game = Game {
+            title: "Astro Bot".into(),
+            id: "PPSA05678".into(),
+            picked: false,
+        };
+        let c = RoomCfg {
+            name: Some("Secret den".into()),
+            lang: Some("de".into()),
+            region: Some("eu-east".into()),
+            ..RoomCfg::default()
+        };
+        assert_eq!(c.visibility, Visibility::Private);
+        let mut s = summary_ad(&c, Some(&game), 1, 4).unwrap();
+        with_open_time(&mut s, 3_700);
+        let mut keys: Vec<&str> = s.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["game", "proto", "slots", "sum", "up_s", "ver"]);
+        assert_eq!(s["sum"], "only");
+        assert_eq!(s["slots"], json!([2, 4]));
+        assert_eq!(s["up_s"], 3_700);
+        assert_eq!(s["game"]["title"], "Astro Bot");
+        let text = s.to_string();
+        for bad in ["Secret den", "eu-east", "\"de\"", "pk", "host", "tag"] {
+            assert!(!text.contains(bad), "{bad} in {text}");
+        }
+        // The hub takes it as a summary and keeps none of the rest.
+        let k = ps5upload_hub::rooms::parse_card(&s, &[]).unwrap();
+        assert_eq!(k.sum, ps5upload_hub::rooms::Summary::Only);
+        // A week at most; none for a Friends or Public room.
+        let mut s = summary_ad(&c, None, 0, 2).unwrap();
+        with_open_time(&mut s, 30 * 86_400);
+        assert_eq!(s["up_s"], UP_MAX_S);
+        assert!(s["game"].is_null());
+        for v in [Visibility::Friends, Visibility::Public] {
+            let c = RoomCfg {
+                visibility: v,
+                ..RoomCfg::default()
+            };
+            assert!(summary_ad(&c, None, 0, 2).is_none());
+        }
+        // A Friends card gets its time open; the hub takes the card with it.
+        let f = RoomCfg {
+            visibility: Visibility::Friends,
+            ..RoomCfg::default()
+        };
+        let mut a = ad(
+            &f,
+            "Sam",
+            "4F2A",
+            None,
+            1,
+            4,
+            false,
+            false,
+            &"A".repeat(87),
+            0,
+        )
+        .unwrap();
+        with_open_time(&mut a, 125);
+        assert_eq!(a["up_s"], 125);
+        let k = ps5upload_hub::rooms::parse_card(&a, &[]).unwrap();
+        assert_eq!(k.sum, ps5upload_hub::rooms::Summary::Also);
     }
 
     #[test]

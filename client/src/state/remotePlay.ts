@@ -30,10 +30,11 @@ import { setGameMode } from "../lib/gameMode";
 import { setScreenWakeReason } from "../lib/androidScreenWake";
 import { setPadForwardReason } from "../lib/androidPadBridge";
 import { installPadTouchReceiver, padMotion, padTouchState, setPadTouchpad } from "../lib/padTouchpad";
-import { DualSenseEffects, dualSenseCapable, findDualSense } from "../lib/dualSense";
+import { DualSenseEffects, dualSenseCapable, dualSenseHinted, findDualSenseAtStart, nativePadStats, onDualSenseSeen, PadLight, PadRumble } from "../lib/dualSense";
 import { applyControls } from "../lib/gameControls";
 import { DEFAULT_PICTURE, readPicture, type PictureTools } from "../lib/rpPicture";
 import { DEFAULT_BUTTON_MAP, readButtonMap, remapPad, type ButtonMap } from "../lib/rpButtonMap";
+import { comboToPs } from "../lib/psButton";
 import type { CodecPref } from "../lib/rpHdr";
 import { nextKeyboard, type RpKeyboardState } from "../lib/rpKeyboard";
 import { pushNotification } from "./notifications";
@@ -100,6 +101,9 @@ export interface RpPrefs {
   bitrateKbps: number;
   /** What each controller button sends (lib/rpButtonMap.ts); empty = each sends itself. */
   buttonMap: ButtonMap;
+  /** Create + Options held together send PS (for a controller whose own home button the system
+   *  takes). Off: games may use the two together. */
+  psCombo: boolean;
   /** While the PS5 has the keyboard and mouse, a small "⌃ ⌥ to release" over the picture. */
   kbmChip: boolean;
   /** Holding Esc gives the keyboard and mouse back too (besides the release shortcut). */
@@ -147,6 +151,7 @@ export const DEFAULT_RP_PREFS: RpPrefs = {
   codec: "auto",
   bitrateKbps: 0,
   buttonMap: DEFAULT_BUTTON_MAP,
+  psCombo: false,
   kbmChip: true,
   escHoldRelease: true,
   touchMode: "controller",
@@ -236,6 +241,7 @@ export function loadRpPrefs(): RpPrefs {
       touchpadSpeed,
       picture: readPicture(p.picture),
       buttonMap: readButtonMap(p.buttonMap),
+      psCombo: p.psCombo === true,
     };
   } catch {
     return DEFAULT_RP_PREFS;
@@ -248,6 +254,10 @@ export interface RpTarget {
   name: string;
   registKey: string;
   rpKey: string;
+  /** The PS5 user this pairing is for, when known (#1041): its PSN account id (base64), for the
+   *  engine to compare with the user in front on the PS5, and its name, for the end message. */
+  accountId?: string;
+  userName?: string;
 }
 
 /** The capture device's sound plays in place of Remote Play's (state/capturePicture.ts). */
@@ -367,9 +377,15 @@ function readPad(): PadState {
   // rule as its buttons, and the click is the touchpad button whatever the browser reports.
   const pt = live ? padTouchState() : null;
   // Controller buttons sent as Settings › Controller buttons says (the keyboard has its own map).
-  const pads = remapPad(pt?.click ? { ...read, buttons: read.buttons | PadButton.TOUCHPAD } : read, s.prefs.buttonMap);
+  const mapped = remapPad(pt?.click ? { ...read, buttons: read.buttons | PadButton.TOUCHPAD } : read, s.prefs.buttonMap);
+  // Create + Options together as PS, when turned on (a controller whose own home button never
+  // gets here: lib/psButton.ts).
+  const pads = s.prefs.psCombo ? { ...mapped, buttons: comboToPs(mapped.buttons, true) } : mapped;
+  const both = mergePads(mergePads(keys, pads), rpInput.touchPad);
   const merged = {
-    ...mergePads(mergePads(keys, pads), rpInput.touchPad),
+    ...both,
+    // The page's own PS button (the bar's, the menu's).
+    buttons: rpInput.ps ? both.buttons | PadButton.PS : both.buttons,
     touch: rpInput.touch ?? pt?.touch ?? rpInput.touchPad.touch ?? null,
     // A phone's motion, else a DualSense's (read with its touchpad, same rule).
     motion: rpInput.motion ?? (live ? padMotion() : null),
@@ -448,18 +464,59 @@ export const useRemotePlayStore = create<RpState>((set, get) => ({
     const [width, height] = (quality?.res ?? prefs.res).split("x").map(Number);
     // A DualSense here: the session starts in DualSense mode (triggers and haptics). Only the
     // desktop app looks (and only it waits for the answer).
-    const ds = prefs.dualSense && dualSenseCapable() ? await findDualSense() : null;
+    const wantsDs = prefs.dualSense && dualSenseCapable();
+    const found = wantsDs ? await findDualSenseAtStart(() => dualSenseHinted(rpGamepads())) : null;
+    const ds = found?.info ?? null;
+    // Why a session has controller effects or has none is the first thing a report about them
+    // needs (#1009, #1013).
+    if (found) log.info("remote-play", found.line);
+    else if (dualSenseCapable()) log.info("remote-play", "controller effects: no DualSense mode, turned off in Settings");
     // Started meanwhile (a second tap while the controller was looked for).
     const now = get().stream;
     if (now && now.currentPhase !== "ended") return;
     const dualSense = ds
       ? new DualSenseEffects(ds, (strong, weak) => get().stream?.vibrate(strong, weak))
       : undefined;
+    // Without DualSense mode the desktop app still writes the console's rumble to a DualSense it
+    // has open (#1009): one found only after the start (the session began with none, so the PS5
+    // was told the controller is a plain one) vibrates without a stop and a new start.
+    const padRumble = !dualSense && dualSenseCapable() ? new PadRumble() : undefined;
+    // The console's light-bar colour goes to a DualSense the app has open in every desktop
+    // stream (#1013); the pad gets its own light back with the reset `dualSense.stop()` or
+    // `padRumble.stop()` sends at the end.
+    const padLight = dualSenseCapable() ? new PadLight() : undefined;
     // A page joining a running session takes what the session has (the engine says).
     const pictureHere = opts?.attach ? undefined : (quality?.pictureHere ?? prefs.pictureHere);
     // A page joining a running session asks for nothing: the session has its bitrate.
     const askedKbps = opts?.attach ? 0 : (quality?.bitrateKbps ?? prefs.bitrateKbps) || 0;
     let played = false;
+    // A DualSense that shows up after a start without DualSense mode: the console was told the
+    // controller is a plain one when the session began and cannot be told otherwise now. Its
+    // rumble goes to it from now on (`padRumble`); the player is told, once, that its trigger
+    // effects and haptics need a new start.
+    let stopSeen: (() => void) | null = null;
+    let seenEnded = false;
+    if (wantsDs && !ds) {
+      let told = false;
+      void onDualSenseSeen(() => {
+        if (told || get().stream !== stream || stream.currentPhase === "ended") return;
+        told = true;
+        log.info(
+          "remote-play",
+          "controller effects: a DualSense appeared after the start; rumble is written to it now, triggers and haptics need a stop and a new start",
+        );
+        pushNotification(
+          "info",
+          trStatic(
+            "rp_dualsense_late",
+            "Your DualSense was found after the stream started. To get its trigger effects and haptics, stop the stream and start it again.",
+          ),
+        );
+      }).then((stop) => {
+        if (seenEnded) stop();
+        else stopSeen = stop;
+      });
+    }
     const stream: RemotePlayStream = new RemotePlayStream({
       pictureHere,
       onPictureHere: (on) => {
@@ -468,6 +525,7 @@ export const useRemotePlayStore = create<RpState>((set, get) => ({
       host: t.host,
       registKey: t.registKey,
       rpKey: t.rpKey,
+      accountId: t.accountId,
       width,
       height,
       fps: light ? CAPTURE_LIGHT.fps : prefs.fps,
@@ -478,6 +536,8 @@ export const useRemotePlayStore = create<RpState>((set, get) => ({
       fit: prefs.fit,
       mic: prefs.mic,
       dualSense,
+      padRumble,
+      padLight,
       replayS: prefs.replayS,
       picture: prefs.picture,
       decoding: prefs.decoding,
@@ -523,12 +583,23 @@ export const useRemotePlayStore = create<RpState>((set, get) => ({
         );
       },
       rumble: () => get().prefs.rumble,
+      padStats: dualSenseCapable()
+        ? async () => {
+            const st = await nativePadStats();
+            if (st) log.info("remote-play", `controller effects at the end: ${JSON.stringify(st)}`);
+            return st as Record<string, number> | null;
+          }
+        : undefined,
       onPhase: (p) => {
         if (get().stream !== stream) return;
         if (p === "playing") played = true;
         set({ phase: p });
         if (p === "ended") {
+          seenEnded = true;
+          stopSeen?.();
+          stopSeen = null;
           dualSense?.stop();
+          padRumble?.stop();
           rpInput.held.clear();
           set({ stream: null, light: null, keyboard: null, passcode: null, sessionQuality: null });
         }

@@ -72,7 +72,8 @@ AVA1_LIB := ava1_wire.c ava1_frame.c ava1_keys.c ava1_noise.c ava1_conn.c \
 AVA1_OBJS := $(patsubst %.c,build/ava1/lib/%.o,$(AVA1_LIB)) build/ava1/src/ava1_glue.o build/ava1/gen/ava1_app_gen.o
 AVA1_CFLAGS = $(CFLAGS) -O2 \
     -DAVA1_TIMING_FLAG='"/data/ps5upload/debug/ava1-timing"' \
-    -DAVA1_LOG_SMALL_OFF_FLAG='"/data/ps5upload/debug/ava1-log-small-off"'
+    -DAVA1_LOG_SMALL_OFF_FLAG='"/data/ps5upload/debug/ava1-log-small-off"' \
+    -DAVA1_PREALLOC_REOPEN_OFF_FLAG='"/data/ps5upload/debug/ava1-prealloc-reopen-off"'
 
 # Only the compile-time options that are safe with the *prebuilt*
 # amalgamation. SQLite's grammar-affecting SQLITE_OMIT_* flags (OMIT_VACUUM,
@@ -110,7 +111,7 @@ TAILNET_DIR := ../tailnet
 TAILNET_BUILD := $(TAILNET_DIR)/build/ps5
 TAILNET_LIBS := $(TAILNET_BUILD)/libtailnet.a $(TAILNET_BUILD)/liblwip.a $(TAILNET_BUILD)/libbearssl.a
 
-INCLUDES := -Iinclude -Ismb -I$(BLAKE3_DIR) -I$(SQLITE_DIR) -Ithird_party/tiny_aes -I$(AVA1) -I$(AVA1)/gen -I$(MONO_DIR) -Igen -I$(TAILNET_DIR)/include
+INCLUDES := -Iinclude -Ismb -I$(BLAKE3_DIR) -I$(SQLITE_DIR) -Ithird_party/tiny_aes -I$(AVA1) -I$(AVA1)/gen -I$(MONO_DIR) -Igen -I$(TAILNET_DIR)/include -I../third_party/bearssl/inc
 CFLAGS := -Wall -Wextra -Werror -g $(INCLUDES)
 
 # Sony sprx linkage. The payload calls sceLncUtilLaunchApp +
@@ -258,7 +259,7 @@ USBNET_DEPS := $(wildcard $(USBNET_DIR)/*.c $(USBNET_DIR)/*.h $(USBNET_DIR)/arch
         include/usbnet_proto.h smb/smbd_json.c smb/smbd_json.h
 
 SRCS :=src/main.c src/runtime.c src/shell_builtin.c src/takeover.c src/takeover_flag.c src/start_dedupe.c src/start_trace.c src/ownership_record.c src/ava1_stop.c src/register.c src/hw_info.c \
-        src/drive_sensors.c src/plog.c \
+        src/drive_sensors.c src/plog.c src/ava1_ends.c \
         src/proc_list.c src/ptrace_remote.c src/shellui_rpc.c \
         src/sony_api_lock.c src/kernel_rw_lock.c src/sys_time.c \
         src/sys_registry.c src/smp_meta.c src/profile.c \
@@ -271,9 +272,9 @@ SRCS :=src/main.c src/runtime.c src/shell_builtin.c src/takeover.c src/takeover_
         src/app_dump.c src/app_dump_core.c src/app_dump_pkg.c src/app_dump_fself.c src/app_dump_self.c src/app_dump_sha256.c $(WEBUI_TILE_ICON_C) $(EXTRACTOR_ELF_C) \
         src/pkg_info.c src/webui_pkg.c $(WEBUI_INSTALLER_C) \
         src/webui_smb.c src/smb_shares.c src/smb_client.c smb/smbd_json.c smb/smbd_path.c $(SMBD_ELF_C) \
-        src/tailnet_node.c src/usbnet.c src/usbnet_util.c $(USBNET_ELF_C) src/app_api.c src/app_api_server.c src/play_app.c src/play_host.c src/rate_gate.c \
+        src/tailnet_node.c src/console_download.c src/dl_inflight.c src/http_download.c src/dl_net.c src/usbnet.c src/usbnet_util.c src/stream_relay.c installer/http_range.c $(USBNET_ELF_C) src/app_api.c src/app_api_server.c src/play_app.c src/play_host.c src/rate_gate.c \
         src/save_sfo.c src/save_owner.c src/trophy_fix.c src/title_restore.c \
-        src/helper_uninstall.c \
+        src/helper_uninstall.c src/home_restart.c src/reg_scan.c \
         src/file_compare.c \
         $(WEBUI_PAGE_C) $(WEBUI_STRINGS_C) $(WEBUI_OFFLINE_C) \
         third_party/tiny_aes/aes.c \

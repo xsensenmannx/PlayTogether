@@ -18,8 +18,9 @@ import {
 import { Channel } from "@tauri-apps/api/core";
 import { getEngineUrl } from "../state/engine";
 import { hostOf } from "../lib/addr";
+import { LOADER_NOT_CHECKED, loaderCheckHeld } from "../lib/helperSendGate";
 import { kernelPatcherOf, rememberKernelSend } from "../lib/autoLoaderGuard";
-import { fetchConsoleStat } from "./consoleFiles";
+import { fetchConsoleStat, fetchConsoleStatOrMissing } from "./consoleFiles";
 import { readWithRetries } from "../lib/pollRead";
 import { ENGINE_LONG_TIMEOUT_MS, ENGINE_TIMEOUT_MS, engineFetch, engineLongPost } from "../lib/engineFetch";
 import { WORDED_ERROR_CODES } from "../lib/payloadErrors";
@@ -1711,8 +1712,9 @@ export function isPathMissingError(e: unknown): boolean {
  *  when the console could not answer, for decisions where "don't know" must not read as "no". */
 export async function fsPathPresent(transferAddr: string, path: string): Promise<boolean> {
   try {
-    await fetchConsoleStat(transferAddr, path);
-    return true;
+    // missing_ok: "not there" is an answer, not an error the engine logs (the Hush check asks
+    // every few seconds on consoles without it).
+    return (await fetchConsoleStatOrMissing(transferAddr, path)) !== null;
   } catch (e) {
     if (isPathMissingError(e)) return false;
     throw e;
@@ -2507,12 +2509,6 @@ export async function payloadsLocalInventory(): Promise<PayloadLocalEntry[]> {
   return invoke<PayloadLocalEntry[]>("payloads_local_inventory");
 }
 
-/** Remove a user-added custom repo by id (#93). No-op for a catalogue id.
- *  Returns true if something was removed. */
-export async function payloadsRemoveCustomRepo(id: string): Promise<boolean> {
-  return invoke<boolean>("payloads_remove_custom_repo", { id });
-}
-
 /** A payload list added by its address (#829), Payload Manager's "Payload Sources" format. */
 export interface PayloadSourceInfo {
   id: string;
@@ -2746,6 +2742,8 @@ export interface UsbDrive {
   label: string;
   free_bytes: number;
   total_bytes: number;
+  /** A drive built into the computer (macOS says so): listed last and marked. */
+  internal?: boolean;
 }
 
 export interface AutoloaderInstallResult {
@@ -5717,6 +5715,10 @@ export async function portProbe(
   ip: string,
   port: number,
 ): Promise<{ open: boolean; error: string | null }> {
+  // #1006: the loader is not connected to while a helper is being sent to it or is still
+  // starting. It took (or is taking) that send, so it reads as open; `error` says it was not
+  // looked at.
+  if (loaderCheckHeld(ip, port)) return { open: true, error: LOADER_NOT_CHECKED };
   const resp = await invoke<{ open?: boolean; error?: string }>("port_check", {
     ip,
     port,
@@ -6151,6 +6153,31 @@ export interface RemotePlayReadiness {
   login_count?: number;
   /** The registry slot of the signed-in user, account ID or not; -1 when there is none. */
   signed_in_slot?: number;
+  /** When the console booted, seconds on its own clock; 0 when unread. Compared for change
+   *  only: the offline sign-in takes effect after a restart (#971). A newer helper sends it. */
+  boot_time_sec?: number;
+  /** Every user the console's registry knows, raw (no names, no account IDs). A newer helper
+   *  sends it. */
+  slots?: ReadinessSlot[];
+}
+
+/** One user in the console's registry as the helper read it; an int it could not read is -1. */
+export interface ReadinessSlot {
+  /** Registry slot, 1 to 16. */
+  slot: number;
+  uid: number;
+  /** An account ID is set (0 or 1). */
+  acct: number;
+  /** The account type reads "np" (0 or 1). */
+  np: number;
+  /** login_flag. */
+  lf: number;
+  /** user_status. */
+  us: number;
+  /** NP_sub_account, which the offline sign-in sets. */
+  sf: number;
+  /** An online ID is set (0 or 1). */
+  oid: number;
 }
 
 /** ── Console health check ──────────────────────────────────────────
@@ -6823,6 +6850,14 @@ export async function hostNetAllowFirewall(profile: "public" | "private"): Promi
   await invoke("host_net_allow_firewall", { profile, confirm: true });
 }
 
+/** Where a stream install stopped part way (the engine's `install::status::Stopped`). */
+interface InstallStopped {
+  covered: number;
+  total: number;
+  rereading: boolean;
+  same_as_before: boolean;
+}
+
 export interface InstallStatus {
   job: string;
   ps5_addr: string;
@@ -6865,6 +6900,10 @@ export interface InstallStatus {
   reach?: ReachFail | null;
   /** On a running job: what it waits for before the PS5 has moved a byte. */
   waiting?: InstallWaiting | null;
+  /** With `reason: "stalled"` once the PS5 had more than the header (#1060): where it stopped,
+   *  whether it went on asking only for parts it already had, and whether an earlier try of the
+   *  same package stopped at the same place. Absent from an older engine. */
+  stopped?: InstallStopped | null;
   started_at: number;
   updated_at: number;
 }

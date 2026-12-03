@@ -64,6 +64,37 @@ export interface UsbNetStatus {
   link_changes: number;
   uptime_s: number;
   restarts: number;
+  /** Large packets (experimental, off unless turned on): the setting. Absent from a helper older
+   *  than the setting, like the six fields below. */
+  large_packets?: boolean;
+  /** The running adapter uses them. */
+  large_active?: boolean;
+  /** The adapter's packet size: 1500, or 9000 with large packets; 0 while it is not running. */
+  mtu?: number;
+  /** Why large packets are not in use although turned on ("" otherwise). */
+  large_error?: string;
+  /** Received packets dropped for being larger than the packet size allows. */
+  rx_too_large?: number;
+  /** Received packets whose checksum the adapter's chip had checked. */
+  rx_csum_chip?: number;
+  /** Received packets the PS5 verified itself. */
+  rx_csum_soft?: number;
+  /** Receive tuning (experimental, #986): the setting. Absent from a helper older than it, like
+   *  the fields below. */
+  tuning?: UsbNetTuning;
+  /** The running adapter's receive path: "pipelined" (the default), "classic" (as before), or ""
+   *  while it is not running. */
+  rx_mode?: string;
+  /** Its USB receive transfer size in KiB (0 while it is not running). */
+  rx_kib?: number;
+  /** Whether it runs with "Maximum speed", and how many receive transfers it keeps waiting. */
+  rx_deep?: boolean;
+  rx_depth?: number;
+  /** Why a size chosen in `tuning` is not in use ("" otherwise). */
+  rx_why?: string;
+  mtu_why?: string;
+  /** Where the adapter's last busy stretch spent its time (numbers only; null before one). */
+  perf?: UsbNetPerf | null;
   /** The other USB devices' vendor:product IDs (hubs left out). */
   seen: string[];
   /** The engine's own look (absent from the helper's answer, e.g. on the console page). */
@@ -92,7 +123,48 @@ export function usbNetStatus(host: string): Promise<UsbNetStatus> {
   return call(`/api/ps5/usbnet?addr=${encodeURIComponent(consoleAddr(host))}`);
 }
 
-export type UsbNetOp = "enable" | "disable" | "address";
+/** Receive tuning (experimental, #986), kept on the console. */
+export interface UsbNetTuning {
+  /** Large packets at 16K instead of 9000 (RTL8157 and RTL8159). */
+  mtu16k: boolean;
+  /** The receive method as up to 13.0.19 (the kill switch). */
+  classic: boolean;
+  /** USB receive transfer size in KiB: 0 (automatic: 128 on the RTL8157/8159 since 13.0.22),
+   *  48 (the old size), 64, 96 or 128. */
+  rx_kib: number;
+  /** "Maximum speed" (#986): more receive buffers, 16 transfers waiting. Absent from older helpers. */
+  deep?: boolean;
+}
+
+/** The figures of the adapter's last busy stretch that the app reads. */
+export interface UsbNetPerf {
+  rx_mb_s?: number;
+  /** Average size of the frames the PS5 received. */
+  frame_avg?: number;
+  /** 1: large packets are on but this computer sends small frames. */
+  small_frames?: number;
+  [key: string]: number | undefined;
+}
+
+/** "large_on" / "large_off": large packets; the tuning ops: receive tuning. The adapter's
+ *  connection restarts for each. */
+export type UsbNetOp =
+  | "enable"
+  | "disable"
+  | "address"
+  | "large_on"
+  | "large_off"
+  | "mtu_16k"
+  | "mtu_9000"
+  | "rx_classic"
+  | "rx_pipelined"
+  | "rx_kib_0"
+  | "rx_kib_48"
+  | "rx_kib_64"
+  | "rx_kib_96"
+  | "rx_kib_128"
+  | "rx_deep"
+  | "rx_normal";
 
 /** op "address": a static address, or `ip: ""` for DHCP. */
 export interface UsbNetAddress {

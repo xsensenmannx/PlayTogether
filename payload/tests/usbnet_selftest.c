@@ -9,10 +9,13 @@
 #include "usbnet.h"
 #include "webui_http.h"
 
+#include "../usbnet/frame.h"
+#include "../usbnet/huge_watch.h"
 #include "../usbnet/fwd.h"
 #include "../usbnet/link.h"
 #include "../usbnet/ncm.h"
 #include "../usbnet/rtl.h"
+#include "../usbnet/vendor.h"
 #include "usbnet_proto.h"
 
 #include <arpa/inet.h>
@@ -58,6 +61,21 @@ static void test_helper_parts(void) {
     check(usbnet_supported(0x0bda, 0x815a) == USBNET_CHIP_8159, "0bda:815a is the RTL8159");
     check(usbnet_supported(0x0bda, 0x8153) == USBNET_CHIP_NONE, "the gigabit RTL8153 is not driven");
     check(usbnet_supported(0x2357, 0x8156) == USBNET_CHIP_NONE, "an OEM vendor ID is not guessed at");
+    /* An adapter found but not driven is named, so the status does not read "no adapter". */
+    check(usbnet_unsupported_why(0x0bda, 0x8156) == NULL && usbnet_unsupported_why(0x0bda, 0x815a) == NULL,
+          "a supported adapter is not called unsupported");
+    check(usbnet_unsupported_why(0x0bda, 0x8153) && strstr(usbnet_unsupported_why(0x0bda, 0x8153), "RTL8153"),
+          "0bda:8153: found, named a gigabit RTL8153");
+    check(usbnet_unsupported_why(0x0bda, 0x8152) && strstr(usbnet_unsupported_why(0x0bda, 0x8152), "RTL8152"),
+          "0bda:8152: found, named an RTL8152");
+    check(usbnet_unsupported_why(0x17ef, 0x721e) && strstr(usbnet_unsupported_why(0x17ef, 0x721e), "maker's own USB ID") &&
+              usbnet_unsupported_why(0x2357, 0x0601) && usbnet_unsupported_why(0x20f4, 0xe02c) &&
+              usbnet_unsupported_why(0x0b05, 0x1d91),
+          "a Realtek-based adapter under its maker's own ID (Linux r8152's table): found, not supported");
+    check(usbnet_unsupported_why(0x046d, 0xc52b) == NULL && usbnet_unsupported_why(0x2357, 0x8156) == NULL &&
+              usbnet_unsupported_why(0x0bda, 0x5411) == NULL,
+          "a keyboard receiver, an ID no driver lists, and a Realtek hub are not adapters");
+    check(strlen(usbnet_unsupported_why(0x17ef, 0x721e)) + 11 < 160, "the reason fits the status's error field");
     check(usbnet_chip_max_mbps(USBNET_CHIP_8157) == 5000 && !strcmp(usbnet_chip_name(USBNET_CHIP_8159), "RTL8159"),
           "names and top rates");
     check(usbnet_parse_ugen("ugen0.3", &bus, &addr) == 0 && bus == 0 && addr == 3, "ugen0.3");
@@ -76,6 +94,9 @@ static void test_helper_parts(void) {
     check(usbnet_parse_settings("ip 10.0.0.9 255.255.0.0\r\n", &on, ip, mask, gw) == 0 && !gw[0], "no gateway, CRLF");
     check(usbnet_parse_settings("off\nip 10.0.0.300 255.0.0.0\n", &on, ip, mask, gw) != 0 && !on && !ip[0],
           "a bad line: DHCP, and off stays off");
+    check(!usbnet_parse_large("") && !usbnet_parse_large(NULL) && !usbnet_parse_large("0\n") && !usbnet_parse_large("on") &&
+              usbnet_parse_large("1\n") && usbnet_parse_large("1"),
+          "large packets: off with no file, an empty one or anything else; on only for 1");
 }
 
 static void test_descriptors(void) {
@@ -99,6 +120,19 @@ static void test_descriptors(void) {
     check(rtl_parse_config(captured_vendor_hs, sizeof captured_vendor_hs - 1, 0, 0, &iface) != 0, "a cut descriptor is refused");
     check(rtl_identify_target(&dev, 0x7410, &chip) == 0 && chip == RTL_8156B, "8156 + version 0x7410: RTL8156B");
     check(rtl_identify_target(&dev, 0x7030, &chip) != 0, "the first RTL8156 (0x7030) is not driven");
+    /* The RTL8156B, BG and BL: every value Linux's r8152 and Realtek's own driver take for the
+     * RTL8156B's path (RTL_VER_12, 13, 15) is driven. */
+    check(rtl_identify_target(&dev, 0x7400, &chip) == 0 && chip == RTL_8156B && rtl_identify_target(&dev, 0x7420, &chip) == 0 &&
+              chip == RTL_8156B,
+          "8156 + 0x7400 / 0x7420 (the other RTL8156B revisions): RTL8156B");
+    check(rtl_identify_target(&dev, 0x7410 | 0x000f, &chip) == 0 && chip == RTL_8156B, "the version's low bits are masked off");
+    check(!strcmp(rtl_version_chip(0x7410), "RTL8156B") && !strcmp(rtl_version_chip(0x7420), "RTL8156B") &&
+              strstr(rtl_version_chip(0x7030), "first") && strstr(rtl_version_chip(0x7020), "RTL8156") &&
+              !strcmp(rtl_version_chip(0x5c20), "RTL8153") && !strcmp(rtl_version_chip(0x6400), "RTL8153C") &&
+              !strcmp(rtl_version_chip(0x1030), "RTL8157") && !strcmp(rtl_version_chip(0x2020), "RTL8159") &&
+              !strcmp(rtl_version_chip(0x4c10), "RTL8152"),
+          "a rejected adapter's chip is named from its version (r8152's table)");
+    check(rtl_version_chip(0x7440) == NULL && rtl_version_chip(0) == NULL, "a version no driver knows is not named");
     dev.pid = 0x815a;
     check(rtl_identify_target(&dev, 0x2020, &chip) == 0 && chip == RTL_8159, "815a + 0x2020: RTL8159");
     dev.pid = 0x8157;
@@ -158,6 +192,257 @@ static void test_aggregates(void) {
           "PHY status: link bit and rate");
 }
 
+static void le32_put(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24);
+}
+
+/* Large packets (off unless the user turns them on): 9014-byte frames through the same codec, in
+ * the 48 KiB a bulk IN transfer holds, and a length no frame may have. */
+static void test_large_frames(void) {
+    enum { RX_BYTES = 48 * 1024 }; /* vendor.h's VND_RX_BYTES */
+    static uint8_t big[2][LARGE_FRAME], small[60], buf[RX_BYTES], out[RTL_MAX_FRAME + 64];
+    struct rtl_frame frames[5] = {{big[0], LARGE_FRAME}, {small, 60}, {big[1], LARGE_FRAME}, {big[0], LARGE_FRAME}, {big[1], LARGE_FRAME}};
+    struct rtl_frame five[5] = {{big[0], LARGE_FRAME}, {big[1], LARGE_FRAME}, {big[0], LARGE_FRAME}, {big[1], LARGE_FRAME}, {big[0], LARGE_FRAME}};
+    struct rtl_frame six[6];
+    struct rtl_frame_view views[8];
+    enum rtl_chip chips[3] = {RTL_8156B, RTL_8157, RTL_8159};
+    uint8_t h[RTL_MAX_TX_HEADER];
+    size_t written = 0, count = 0, i;
+    int c;
+    printf("daemon: large frames\n");
+    for (i = 0; i < LARGE_FRAME; i++) {
+        big[0][i] = (uint8_t)(i * 3 + 1);
+        big[1][i] = (uint8_t)(i * 5 + 2);
+    }
+    memset(small, 0x5a, sizeof small);
+    for (i = 0; i < 6; i++) six[i] = five[i % 5];
+    check(LARGE_MTU == 9000 && LARGE_FRAME == 9014 && LARGE_FRAME + 4 <= RTL_MAX_FRAME, "9000 + 14 bytes, with room for a VLAN tag under the codec's limit");
+    for (c = 0; c < 3; c++) {
+        struct rtl_format f;
+        char label[128];
+        int ok = rtl_rx_fixture_encode(chips[c], frames, 3, buf, sizeof buf, &written) == 0 &&
+                 rtl_rx_scan(chips[c], buf, written, views, 8, &count) == 0 && count == 3 && views[0].len == LARGE_FRAME &&
+                 views[1].len == 60 && views[2].len == LARGE_FRAME && !memcmp(views[0].data, big[0], LARGE_FRAME) &&
+                 !memcmp(views[1].data, small, 60) && !memcmp(views[2].data, big[1], LARGE_FRAME);
+        snprintf(label, sizeof label, "chip %d: a large frame, a small one and a large one in one transfer come out whole", (int)chips[c]);
+        check(ok, label);
+        ok = rtl_rx_fixture_encode(chips[c], five, 5, buf, sizeof buf, &written) == 0 && written <= RX_BYTES &&
+             rtl_rx_scan(chips[c], buf, written, views, 8, &count) == 0 && count == 5 && !memcmp(views[4].data, big[0], LARGE_FRAME) &&
+             rtl_rx_fixture_encode(chips[c], six, 6, buf, sizeof buf, &written) == RTL_ENOSPC;
+        snprintf(label, sizeof label, "chip %d: five large frames fit a 48 KiB transfer, a sixth does not (nothing is written)", (int)chips[c]);
+        check(ok, label);
+        /* A cut inside the second large frame: the first is still given, nothing is read past the end. */
+        ok = rtl_rx_fixture_encode(chips[c], five, 2, buf, sizeof buf, &written) == 0 &&
+             rtl_rx_scan(chips[c], buf, written - 4000, views, 8, &count) == RTL_ETRUNC && count == 1 && views[0].len == LARGE_FRAME;
+        snprintf(label, sizeof label, "chip %d: a transfer cut inside a large frame gives the frames before it", (int)chips[c]);
+        check(ok, label);
+        /* A descriptor that claims more than any frame may be: refused, with what came before. */
+        rtl_get_format(chips[c], &f);
+        ok = rtl_rx_fixture_encode(chips[c], frames + 1, 1, buf, sizeof buf, &written) == 0;
+        written = (written + f.rx_align - 1) & ~(f.rx_align - 1);
+        memset(buf + written, 0, f.rx_header);
+        le32_put(buf + written, chips[c] == RTL_8156B ? RTL_MAX_FRAME + 5 : (RTL_MAX_FRAME + 5) << 17);
+        ok = ok && rtl_rx_scan(chips[c], buf, sizeof buf, views, 8, &count) == RTL_EFORMAT && count == 1 && views[0].len == 60;
+        le32_put(buf + written, chips[c] == RTL_8156B ? RTL_MAX_FRAME + 4 : (RTL_MAX_FRAME + 4) << 17);
+        ok = ok && rtl_rx_scan(chips[c], buf, written + f.rx_header + RTL_MAX_FRAME + 4, views, 8, &count) == 0 && count == 2 &&
+             views[1].len == RTL_MAX_FRAME;
+        snprintf(label, sizeof label, "chip %d: a length over the largest frame is refused, the largest itself is taken", (int)chips[c]);
+        check(ok, label);
+        ok = rtl_tx_encode(chips[c], frames, 1, out, sizeof out, &written) == 0 &&
+             rtl_tx_decode(chips[c], out, written, views, 8, &count) == 0 && count == 1 && views[0].len == LARGE_FRAME &&
+             !memcmp(views[0].data, big[0], LARGE_FRAME);
+        snprintf(label, sizeof label, "chip %d: a large frame goes out and decodes back", (int)chips[c]);
+        check(ok, label);
+    }
+    check(rtl_tx_header(RTL_8156B, h, LARGE_FRAME) == 8 && rtl_tx_header(RTL_8159, h, LARGE_FRAME) == 16 &&
+              rtl_tx_header(RTL_8157, h, RTL_MAX_FRAME) == 16 && rtl_tx_header(RTL_8157, h, RTL_MAX_FRAME + 1) < 0 &&
+              rtl_tx_header(RTL_8156B, h, RTL_MAX_FRAME + 1) < 0,
+          "transmit descriptors: a large frame is described, one over the limit is not");
+    /* One large frame and its descriptor fit the smallest transfer the daemon fills (16 KiB), two do not. */
+    check(16 + LARGE_FRAME <= 16 * 1024 && 2 * (16 + LARGE_FRAME) > 16 * 1024, "one large frame per 16 KiB transfer out");
+}
+
+/* #986: 16K frames through the codec, and seven of them in one 128 KiB receive transfer. */
+static void test_huge_frames(void) {
+    static const enum rtl_chip chips[3] = {RTL_8156B, RTL_8157, RTL_8159};
+    static uint8_t big[HUGE_FRAME], buf[128 * 1024];
+    static struct rtl_frame_view views[16];
+    struct rtl_frame frames[7];
+    size_t written = 0, count = 0, i;
+    int c, ok = 1;
+
+    check(HUGE_MTU == 16362 && HUGE_FRAME == 16376 && HUGE_FRAME + 4 <= RTL_MAX_FRAME && RTL_MAX_FRAME == 16384,
+          "16362 + 14 bytes, with a VLAN tag's room, is the codec's limit: the chips' 16 KiB receive size");
+    for (i = 0; i < HUGE_FRAME; i++) big[i] = (uint8_t)(i * 31 + 7);
+    for (i = 0; i < 7; i++) frames[i].data = big, frames[i].len = HUGE_FRAME;
+    for (c = 0; c < 3; c++) {
+        ok = ok && rtl_rx_fixture_encode(chips[c], frames, 7, buf, sizeof buf, &written) == 0 && written <= sizeof buf &&
+             rtl_rx_scan(chips[c], buf, written, views, 16, &count) == 0 && count == 7 && views[6].len == HUGE_FRAME &&
+             !memcmp(views[6].data, big, HUGE_FRAME);
+    }
+    check(ok, "seven 16K frames in a 128 KiB aggregate, read back whole on every chip");
+    check(16 + HUGE_FRAME > 16 * 1024 && 16 * 1024 - 16 - 14 - 40 == 16314,
+          "a 16K frame does not fit a 16 KiB transfer out: the RTL8157 sends segments of at most 16314 bytes");
+}
+
+/* #986: the receive tuning words the helper passes in the key file's third line. */
+static void test_tuning_words(void) {
+    struct usbnet_tuning t;
+    char w[64];
+
+    check(!usbnet_tuning_parse("", &t) && !t.huge && !t.classic && !t.rx_kib && usbnet_tuning_parse("large", &t) &&
+              usbnet_tuning_parse("large\n", &t) && !t.huge,
+          "no line: nothing; \"large\" alone: large packets, as before the words existed");
+    check(usbnet_tuning_parse("large mtu16k rx_kib=96\n", &t) && t.huge && !t.classic && t.rx_kib == 96,
+          "large packets at 16K with 96 KiB transfers");
+    check(!usbnet_tuning_parse("classic", &t) && t.classic && !t.huge && !t.rx_kib, "the kill switch alone");
+    check(!usbnet_tuning_parse("rx_kib=100 rx_kib=1280 rx_kib= rx_kib=64x future-word largex", &t) && !t.rx_kib && !t.huge &&
+              !t.classic,
+          "sizes other than 64, 96, 128 and unknown words are left out, never an error");
+    check(!usbnet_tuning_parse("mtu16k\nlarge", &t) && t.huge, "only the first line is read");
+    t.huge = 1, t.classic = 1, t.rx_kib = 128;
+    check(usbnet_tuning_words(&t, w, sizeof w) > 0 && !strcmp(w, "mtu16k classic rx_kib=128"), "written back as words");
+    t.huge = 0, t.classic = 0, t.rx_kib = 64;
+    check(usbnet_tuning_words(&t, w, sizeof w) == 9 && !strcmp(w, "rx_kib=64"), "one word");
+    t.rx_kib = 0;
+    check(usbnet_tuning_words(&t, w, sizeof w) == 0 && !w[0], "the default: no words");
+    t.huge = 1, t.classic = 1, t.rx_kib = 96;
+    check(usbnet_tuning_words(&t, w, 10) < 0, "a buffer too small says so");
+    /* #986, 13.0.22: 48 KiB chosen by hand (the old size, now that automatic means 128 KiB on the
+     * RTL8157/8159), and "Maximum speed" */
+    check(!usbnet_tuning_parse("rx_kib=48 rxdeep", &t) && t.rx_kib == 48 && t.deep && !t.huge, "48 KiB and maximum speed");
+    check(!usbnet_tuning_parse("rx_kib=32 rxdeepx", &t) && !t.rx_kib && !t.deep, "other sizes and near words left out");
+    t.huge = 1, t.classic = 1, t.rx_kib = 128, t.deep = 1;
+    check(usbnet_tuning_words(&t, w, 48) > 0 && !strcmp(w, "mtu16k classic rx_kib=128 rxdeep"),
+          "every word fits the helper's 48-byte buffers");
+    t.huge = 0, t.classic = 0, t.rx_kib = 48, t.deep = 0;
+    check(usbnet_tuning_words(&t, w, sizeof w) > 0 && !strcmp(w, "rx_kib=48") && usbnet_tuning_parse(w, &t) == 0 && t.rx_kib == 48,
+          "48 written and read back");
+}
+
+/* #986: 16K packets fall back to 9000 for the session when they never arrive or go missing. */
+static void test_huge_watch(void) {
+    struct huge_watch w;
+    int k;
+
+    huge_watch_arm(&w, 0);
+    for (k = 0; k < 20000; k++) huge_watch_frame(&w, 9014);
+    check(huge_watch_verdict(&w) == HUGE_KEEP, "not armed (9000 or no large packets): never a verdict");
+
+    huge_watch_arm(&w, 1);
+    for (k = 0; k < 7000; k++) huge_watch_frame(&w, 9018);
+    check(huge_watch_verdict(&w) == HUGE_KEEP, "under 64 MiB of 9000-size frames: too early to say");
+    for (k = 0; k < 1000; k++) huge_watch_frame(&w, 9018);
+    check(huge_watch_verdict(&w) == HUGE_NONE_ARRIVED && huge_verdict_why(HUGE_NONE_ARRIVED)[0],
+          "64 MiB and not one 16K frame: the computer or a switch uses 9000");
+
+    huge_watch_arm(&w, 1);
+    huge_watch_frame(&w, 16376);
+    for (k = 0; k < 20000; k++) huge_watch_frame(&w, 9018);
+    huge_watch_mss(&w, 16322);
+    for (k = 0; k < 10; k++) huge_watch_gap(&w);
+    check(huge_watch_verdict(&w) == HUGE_KEEP, "one 16K frame got through: 16K works, losses later are just losses");
+
+    huge_watch_arm(&w, 1);
+    huge_watch_mss(&w, 16322);
+    huge_watch_gap(&w);
+    huge_watch_gap(&w);
+    check(huge_watch_verdict(&w) == HUGE_KEEP, "two holes: not yet");
+    huge_watch_gap(&w);
+    check(huge_watch_verdict(&w) == HUGE_DROPPED, "the PC offered 16K, none arrived, and segments came past holes: dropped");
+
+    huge_watch_arm(&w, 1);
+    huge_watch_mss(&w, 8960);
+    for (k = 0; k < 10; k++) huge_watch_gap(&w);
+    check(huge_watch_verdict(&w) == HUGE_KEEP, "a PC at 9000 with some loss is not a 16K problem");
+}
+
+#define BIT(n) (1u << (n))
+
+/* What the chip says of a frame's checksums, read from the receive descriptor (rtl_rx_csum): only
+ * "IPv4 checked, this kind of packet checked, nothing failed" counts. */
+static void test_checksum_flags(void) {
+    static uint8_t frame[100], buf[512];
+    struct rtl_frame one = {frame, sizeof frame};
+    struct rtl_frame_view v, views[2];
+    size_t written = 0, count = 0;
+    printf("daemon: the chip's checksum flags\n");
+    memset(&v, 0, sizeof v);
+    check(rtl_rx_csum(RTL_8156B, &v) == 0 && rtl_rx_csum(RTL_8157, &v) == 0 && rtl_rx_csum(RTL_8159, &v) == 0 &&
+              rtl_rx_csum(RTL_8159, NULL) == 0,
+          "no flags: nothing is vouched for");
+    /* RTL8156B: opts2 says what was checked, opts3 what failed. */
+    v.status[1] = BIT(19) | BIT(22);
+    v.status[2] = 0;
+    check(rtl_rx_csum(RTL_8156B, &v) == RTL_CSUM_TCP, "RTL8156B: IPv4 and TCP checked, no failure: TCP is good");
+    v.status[2] = BIT(21);
+    check(rtl_rx_csum(RTL_8156B, &v) == 0, "RTL8156B: the TCP failure bit: not good");
+    v.status[2] = BIT(23);
+    check(rtl_rx_csum(RTL_8156B, &v) == 0, "RTL8156B: the IPv4 header failure bit: not good");
+    v.status[1] = BIT(22);
+    v.status[2] = 0;
+    check(rtl_rx_csum(RTL_8156B, &v) == 0, "RTL8156B: TCP checked but IPv4 not: not good");
+    v.status[1] = BIT(19);
+    check(rtl_rx_csum(RTL_8156B, &v) == 0, "RTL8156B: IPv4 checked, neither TCP nor UDP: not good");
+    v.status[1] = BIT(19) | BIT(23);
+    check(rtl_rx_csum(RTL_8156B, &v) == RTL_CSUM_UDP, "RTL8156B: IPv4 and UDP checked: UDP is good");
+    v.status[2] = BIT(22);
+    check(rtl_rx_csum(RTL_8156B, &v) == 0, "RTL8156B: the UDP failure bit: not good");
+    v.status[1] = BIT(20) | BIT(22);
+    v.status[2] = 0;
+    check(rtl_rx_csum(RTL_8156B, &v) == 0, "RTL8156B: IPv6 is not taken on the chip's word (no IPv6 here)");
+    /* RTL8157 and RTL8159: all in opts3. */
+    memset(&v, 0, sizeof v);
+    v.status[2] = BIT(14) | BIT(10);
+    check(rtl_rx_csum(RTL_8157, &v) == RTL_CSUM_TCP && rtl_rx_csum(RTL_8159, &v) == RTL_CSUM_TCP,
+          "RTL8157/8159: IPv4 and TCP checked, no failure: TCP is good");
+    check(rtl_rx_csum(RTL_8156B, &v) == 0, "the same bits mean nothing in the RTL8156B's descriptor");
+    v.status[2] = BIT(14) | BIT(10) | BIT(24);
+    check(rtl_rx_csum(RTL_8159, &v) == 0, "RTL8157/8159: the TCP failure bit: not good");
+    v.status[2] = BIT(14) | BIT(10) | BIT(26);
+    check(rtl_rx_csum(RTL_8159, &v) == 0, "RTL8157/8159: the IPv4 header failure bit: not good");
+    v.status[2] = BIT(10);
+    check(rtl_rx_csum(RTL_8159, &v) == 0, "RTL8157/8159: TCP checked but IPv4 not: not good");
+    v.status[2] = BIT(15) | BIT(10);
+    check(rtl_rx_csum(RTL_8159, &v) == 0, "RTL8157/8159: IPv6 is not taken on the chip's word");
+    v.status[2] = BIT(14) | BIT(11);
+    check(rtl_rx_csum(RTL_8157, &v) == RTL_CSUM_UDP, "RTL8157/8159: IPv4 and UDP checked: UDP is good");
+    v.status[2] = BIT(14) | BIT(11) | BIT(25);
+    check(rtl_rx_csum(RTL_8157, &v) == 0, "RTL8157/8159: the UDP failure bit: not good");
+    /* From the bytes of a transfer: the walk hands the descriptor words on unchanged. */
+    memset(frame, 0x11, sizeof frame);
+    check(rtl_rx_fixture_encode(RTL_8156B, &one, 1, buf, sizeof buf, &written) == 0 &&
+              rtl_rx_scan(RTL_8156B, buf, written, views, 2, &count) == 0 && count == 1 && rtl_rx_csum(RTL_8156B, &views[0]) == 0,
+          "RTL8156B: a descriptor without flags, from a transfer: nothing vouched for");
+    le32_put(buf + 4, BIT(19) | BIT(22));
+    check(rtl_rx_scan(RTL_8156B, buf, written, views, 2, &count) == 0 && rtl_rx_csum(RTL_8156B, &views[0]) == RTL_CSUM_TCP,
+          "RTL8156B: the flags in the transfer's second word are read");
+    check(rtl_rx_fixture_encode(RTL_8159, &one, 1, buf, sizeof buf, &written) == 0 &&
+              rtl_rx_scan(RTL_8159, buf, written, views, 2, &count) == 0 && rtl_rx_csum(RTL_8159, &views[0]) == 0,
+          "RTL8159: a descriptor without flags, from a transfer: nothing vouched for");
+    le32_put(buf + 8, BIT(14) | BIT(10));
+    check(rtl_rx_scan(RTL_8159, buf, written, views, 2, &count) == 0 && count == 1 && views[0].len == sizeof frame &&
+              rtl_rx_csum(RTL_8159, &views[0]) == RTL_CSUM_TCP,
+          "RTL8159: the flags in the transfer's third word are read, the length is not disturbed");
+}
+
+/* The receive thread's spin guard (vendor.h, #986): no nap once a burst is reaped, a nap while a
+ * poll keeps saying ready with nothing to take. */
+static void test_rx_nap(void) {
+    int ready = 1;                      /* a poll woke for a transfer */
+
+    check(vnd_rx_next(&ready, 3) == VND_RX_REAP, "transfers taken: reap again, no poll");
+    check(vnd_rx_next(&ready, 0) == VND_RX_POLL, "the burst reaped: poll at once, no nap after it");
+    ready = 1;
+    check(vnd_rx_next(&ready, 0) == VND_RX_NAP_POLL, "ready with nothing to take: nap before polling");
+    ready = 1;
+    check(vnd_rx_next(&ready, 0) == VND_RX_NAP_POLL, "and again while the poll stays ready: it never spins");
+    ready = 0;
+    check(vnd_rx_next(&ready, 0) == VND_RX_POLL, "a poll that timed out: poll again, no nap");
+    ready = -1;
+    check(vnd_rx_next(&ready, 0) == VND_RX_POLL, "a poll that failed: poll again, no nap");
+}
+
 static void test_link(void) {
     struct usbn_link s;
     memset(&s, 0, sizeof s);
@@ -197,6 +482,12 @@ int main(void) {
     test_helper_parts();
     test_descriptors();
     test_aggregates();
+    test_large_frames();
+    test_huge_frames();
+    test_tuning_words();
+    test_huge_watch();
+    test_checksum_flags();
+    test_rx_nap();
     test_link();
     test_proxy();
     printf("%s (%d failed)\n", failures ? "FAILED" : "ok", failures);

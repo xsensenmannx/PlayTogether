@@ -24,6 +24,9 @@
 pub(crate) const DEFAULT_ENGINE_URL: &str = "http://127.0.0.1:19113";
 
 mod linux_gpu;
+mod linux_va;
+// Linux: a dead web process reloads the page instead of leaving a white window (#996).
+mod linux_webview;
 #[cfg(target_os = "linux")]
 mod quit_signals;
 
@@ -135,6 +138,12 @@ pub fn screenshot_decoder_child() -> bool {
     commands::screenshot_convert::child_mode()
 }
 
+/// Started as the Linux video decoder probe (a child of the app, see linux_va.rs): answers, then
+/// exits the process. False for a normal launch and on other systems.
+pub fn gst_probe_child() -> bool {
+    linux_va::gst_probe_child()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // The app's uptime in a bug report counts from here.
@@ -159,9 +168,11 @@ pub fn run() {
     // graphics mode (Settings, --safe-graphics) forces them on. Only ever set
     // when unset, so an explicit user choice wins in either direction.
     // The bare AppImage on Wayland + NVIDIA: restart once with the system's libwayland-client
-    // (what the .zip's PS5Upload.sh does before launch). Before anything else starts.
+    // (what the .zip's PS5Upload.sh does before launch), and the AppImage on any computer with a
+    // libva of its own, so GStreamer can open the graphics card's video decoder (#996, linux_va.rs).
+    // Before anything else starts.
     #[cfg(target_os = "linux")]
-    linux_gpu::reexec_with_system_wayland();
+    linux_gpu::reexec_with_system_libs();
     #[cfg(target_os = "linux")]
     linux_gpu::apply();
 
@@ -276,6 +287,16 @@ pub fn run() {
             #[cfg(mobile)]
             pip_window::build_main(app.handle())?;
 
+            // Linux: a web process that dies reloads the page, with the reason in the log,
+            // instead of leaving the window white (#996).
+            #[cfg(target_os = "linux")]
+            {
+                use tauri::Manager;
+                if let Some(w) = app.get_webview_window("main") {
+                    linux_webview::watch(app.handle(), &w);
+                }
+            }
+
             // Linux: SIGTERM / SIGINT / SIGHUP quit through the normal exit, so the
             // webview's processes shut down instead of crashing (quit_signals.rs).
             #[cfg(target_os = "linux")]
@@ -364,6 +385,7 @@ pub fn run() {
             commands::engine_url_get,
             commands::engine_diagnose,
             commands::engine_restart,
+            commands::engine_running_work,
             commands::agent_mcp_status,
             commands::agent_mcp_add,
             commands::agent_mcp_remove,
@@ -481,6 +503,8 @@ pub fn run() {
             commands::game_inspect_files,
             commands::fpkg_build,
             commands::fpkg_delete,
+            commands::fpkg_finish,
+            commands::fpkg_unchecked,
             commands::fpkg_ampr_emu,
             commands::fpkg_zstd_runtime,
             commands::ps5_smp_emulator,
@@ -706,13 +730,18 @@ pub fn run() {
             commands::set_status_bar_hidden,
             // Remote Play playing: the OS's game mode where an app can ask for one.
             commands::game_mode_set,
+            // Remote Play's mouse capture: a way out that does not depend on the page.
+            commands::capture_guard_set,
             // Remote Play playing: a DualSense's touchpad, which the Gamepad API never gives.
             commands::pad_touchpad_set,
             // ...and in DualSense mode its adaptive triggers and haptics.
             commands::pad_dualsense_info,
             commands::pad_dualsense_triggers,
             commands::pad_dualsense_intensity,
+            commands::pad_dualsense_rumble,
+            commands::pad_dualsense_light,
             commands::pad_dualsense_reset,
+            commands::pad_dualsense_stats,
             commands::pad_haptics_set,
             commands::pad_haptics_push,
             // Linux: controllers read natively (WebKitGTK without libmanette sees none).
@@ -756,7 +785,10 @@ pub fn run() {
             linux_gpu::linux_graphics_get,
             linux_gpu::linux_graphics_safe_mode_set,
             linux_gpu::linux_video_software_set,
+            linux_gpu::linux_gpu_renderer_set,
             linux_gpu::linux_video_starting,
+            linux_gpu::linux_video_hardware_seen,
+            linux_va::linux_video_probe,
             // ── Title metadata fetch (cover art + display title) ────
             // Server-side fetch (Rust/reqwest) of the public PS5
             // title-info site, bypassing renderer CSP/CORS. Hostname
@@ -829,6 +861,11 @@ pub fn run() {
             tauri::async_runtime::spawn(engine::check_listener(_handle.clone()));
         }
         if let tauri::RunEvent::Exit = event {
+            // A stream's mouse capture never outlives the app.
+            commands::capture_guard::release_now();
+            // Linux: this run with Faster video did not crash (linux_gpu.rs).
+            #[cfg(target_os = "linux")]
+            linux_gpu::gpu_renderer_clean_exit();
             // The window's last size and place, if the delayed save has not written it yet.
             #[cfg(desktop)]
             window_state::flush();
@@ -846,6 +883,7 @@ pub fn run() {
                 // until reboot.
                 commands::game_mode_release_on_exit().await;
                 commands::keep_awake_release_on_exit().await;
+                engine::shell_note("stopping the engine: the app is closing");
                 engine::stop().await;
             };
             // Desktop: never wait on it without a limit (exit_guard.rs: an 8.1.1 Mac froze

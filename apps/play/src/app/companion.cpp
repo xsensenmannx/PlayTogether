@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "companion.hpp"
 
+#include "../core/chat.hpp"
 #include "../core/json.hpp"
 #include "log.hpp"
 
@@ -12,7 +13,7 @@ namespace play
 {
 namespace
 {
-constexpr std::size_t kTokens = 1400;
+constexpr std::size_t kTokens = 1800; // four players, four viewers, four asks, the room
 
 void copy(char *dst, std::size_t cap, const char *src) noexcept
 {
@@ -23,6 +24,17 @@ void jstr(const json::Doc &d, int i, char *out, std::size_t cap) noexcept
 {
     if (!d.str(i, out, cap))
         out[0] = 0;
+}
+
+// A name somebody else chose (a person asking, a guest, a blocked device, a room, a game), as it
+// is drawn: without the characters the canvas reads as the app's own translated words, and
+// without control and direction marks (chat::clean_from, as chat lines' names are).
+void jname(const json::Doc &d, int i, char *out, std::size_t cap) noexcept
+{
+    char raw[320];
+    if (!d.str(i, raw, sizeof raw))
+        raw[0] = 0;
+    chat::clean_from(raw, out, cap);
 }
 } // namespace
 
@@ -39,6 +51,7 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
     doc = CompanionDoc{};
     doc.rev = rev + 1;
     doc.paired = d.boolean(d.get(root, "paired"));
+    doc.address_hidden = !doc.paired && d.boolean(d.get(root, "address_hidden"));
     const int eng = d.get(root, "engine");
     if (d.type(eng) == json::Type::object)
     {
@@ -74,13 +87,16 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
         const int a = d.item(pend, i);
         auto &x = doc.asks[doc.n_asks++];
         x.id = d.integer(d.get(a, "id"));
-        jstr(d, d.get(a, "name"), x.name, sizeof x.name);
+        jname(d, d.get(a, "name"), x.name, sizeof x.name);
         jstr(d, d.get(a, "client_kind"), x.client_kind, sizeof x.client_kind);
         jstr(d, d.get(a, "codec_warning"), x.codec_warning, sizeof x.codec_warning);
         // How they found the room: the engine's word is `came` (`via` was the stand-in's).
         jstr(d, d.get(a, "came") >= 0 ? d.get(a, "came") : d.get(a, "via"), x.via, sizeof x.via);
         jstr(d, d.get(a, "tag"), x.tag, sizeof x.tag);
         x.own = d.boolean(d.get(a, "own"));
+        x.friend_ok = d.type(d.get(a, "friend")) == json::Type::object;
+        jname(d, d.get(a, "like_friend"), x.like_friend, sizeof x.like_friend);
+        x.viewer = d.str_is(d.get(a, "role"), "viewer");
         const int pw = d.get(a, "password_ok");
         x.password_ok = d.type(pw) == json::Type::boolean ? (d.boolean(pw) ? 1 : 0) : -1;
         const int rh = d.get(a, "rtt_hint");
@@ -95,7 +111,7 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
         auto &x = doc.guests[doc.n_guests++];
         x.id = d.integer(d.get(g, "id"));
         x.player = static_cast<int>(d.integer(d.get(g, "player")));
-        jstr(d, d.get(g, "name"), x.name, sizeof x.name);
+        jname(d, d.get(g, "name"), x.name, sizeof x.name);
         jstr(d, d.get(g, "state"), x.state, sizeof x.state);
         const int r = d.get(g, "rtt_ms");
         x.rtt_ms = d.type(r) == json::Type::number ? static_cast<int>(d.integer(r)) : -1;
@@ -115,7 +131,48 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
         else
             x.muted_voice = d.boolean(mu);
         x.group = d.integer(d.get(g, "group"));
+        // whether they may be moved to watching; a PS5Upload that does not say: as before (true)
+        x.can_watch = d.boolean(d.get(g, "can_watch"), true);
     }
+    // Viewers (13.0.8): their own list, and how many may watch. Neither key: a PS5Upload from
+    // before viewers.
+    const int vmax = d.get(tog, "viewers_max");
+    if (d.type(vmax) == json::Type::number)
+        doc.viewers_max = static_cast<int>(d.integer(vmax));
+    const int vs = d.get(tog, "viewers");
+    for (std::uint32_t i = 0; d.type(vs) == json::Type::array && i < d.count(vs) && doc.n_viewers < 4; ++i)
+    {
+        const int g = d.item(vs, i);
+        if (d.type(g) != json::Type::object)
+            continue;
+        auto &x = doc.viewers[doc.n_viewers++];
+        x.id = d.integer(d.get(g, "id"));
+        jname(d, d.get(g, "name"), x.name, sizeof x.name);
+        jstr(d, d.get(g, "state"), x.state, sizeof x.state);
+        const int r = d.get(g, "rtt_ms");
+        x.rtt_ms = d.type(r) == json::Type::number ? static_cast<int>(d.integer(r)) : -1;
+        jstr(d, d.get(g, "route"), x.route, sizeof x.route);
+        jstr(d, d.get(g, "tier"), x.tier, sizeof x.tier);
+        jstr(d, d.get(g, "tag"), x.tag, sizeof x.tag);
+        x.from_rooms = d.boolean(d.get(g, "from_rooms"));
+        const int mu = d.get(g, "muted");
+        if (d.type(mu) == json::Type::object)
+        {
+            x.muted_voice = d.boolean(d.get(mu, "voice"));
+            x.muted_chat = d.boolean(d.get(mu, "chat"));
+        }
+        else
+            x.muted_voice = d.boolean(mu);
+        x.paused = d.boolean(d.get(g, "paused"));
+        jstr(d, d.get(g, "pause"), x.pause, sizeof x.pause);
+        x.talk = d.boolean(d.get(g, "talk"));
+        x.can_play = d.boolean(d.get(g, "can_play"));
+        x.asks_seat = d.boolean(d.get(g, "asks_seat"));
+        const int as = d.get(g, "asks_seat_s");
+        x.asks_seat_s = x.asks_seat && d.type(as) == json::Type::number ? static_cast<int>(d.integer(as)) : -1;
+    }
+    if (doc.n_viewers && doc.viewers_max < 0)
+        doc.viewers_max = doc.n_viewers;
     // The room (GET /api/join `room`): in the doc beside "together", or inside it.
     int rm = d.get(root, "room");
     if (d.type(rm) != json::Type::object)
@@ -124,7 +181,7 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
     {
         auto &r = doc.room;
         r.known = true;
-        jstr(d, d.get(rm, "name"), r.name, sizeof r.name);
+        jname(d, d.get(rm, "name"), r.name, sizeof r.name);
         jstr(d, d.get(rm, "visibility"), r.vis, sizeof r.vis);
         r.size = static_cast<int>(d.integer(d.get(rm, "size")));
         r.password = d.boolean(d.get(rm, "password"));
@@ -143,9 +200,9 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
         r.nearby = d.boolean(d.get(rm, "nearby"), true);
         const int gm = d.get(rm, "game");
         if (d.type(gm) == json::Type::object)
-            jstr(d, d.get(gm, "title"), r.game, sizeof r.game);
+            jname(d, d.get(gm, "title"), r.game, sizeof r.game);
         else
-            jstr(d, gm, r.game, sizeof r.game);
+            jname(d, gm, r.game, sizeof r.game);
         const int hl = d.get(rm, "host_link");
         const int lr = d.get(hl, "rtt_ms");
         r.link_rtt = d.type(lr) == json::Type::number ? static_cast<int>(d.integer(lr)) : -1;
@@ -154,7 +211,7 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
         for (std::uint32_t i = 0; i < d.count(bl) && r.n_blocked < 8; ++i)
         {
             const int b = d.item(bl, i);
-            jstr(d, d.get(b, "name"), r.blocked[r.n_blocked].name, sizeof r.blocked[0].name);
+            jname(d, d.get(b, "name"), r.blocked[r.n_blocked].name, sizeof r.blocked[0].name);
             jstr(d, d.get(b, "tag"), r.blocked[r.n_blocked].tag, sizeof r.blocked[0].tag);
             ++r.n_blocked;
         }
@@ -184,6 +241,18 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
     static const char *const kRp[] = {"remote_play", "paired"};
     static const char *const kHelper[] = {"helper", "present"};
     doc.rp_paired = d.boolean(d.path(root, kRp, 2));
+    const int rp = d.get(root, "remote_play");
+    doc.can_host = d.boolean(d.get(rp, "host"));
+    const int us = d.get(rp, "users");
+    for (std::uint32_t i = 0; i < d.count(us) && doc.n_rp_users < 4; ++i)
+    {
+        const int u = d.item(us, i);
+        auto &x = doc.rp_users[doc.n_rp_users];
+        jname(d, d.get(u, "name"), x.name, sizeof x.name);
+        x.chosen = d.boolean(d.get(u, "chosen"));
+        if (x.name[0])
+            ++doc.n_rp_users;
+    }
     const int hp = d.path(root, kHelper, 2);
     doc.helper_present = d.type(hp) == json::Type::boolean ? (d.boolean(hp) ? 1 : 0) : -1;
     const int ka = d.get(root, "keep_awake");
@@ -197,30 +266,36 @@ Companion::Companion(std::uint8_t *msg_buf, std::size_t msg_cap) noexcept : ws_{
     pthread_mutex_init(&lock_, nullptr);
 }
 
+Companion::~Companion()
+{
+    stop_and_wait();
+    pthread_mutex_destroy(&lock_);
+}
+
 bool Companion::start(const char *addr, std::uint16_t port, const char *token, const char *version,
                       TokenFn fn, void *ctx) noexcept
 {
-    if (running_.load())
-        return false;
-    if (thread_)
-    {
-        pthread_join(thread_, nullptr);
-        thread_ = {};
-    }
-    copy(addr_, sizeof addr_, addr);
-    port_ = port;
-    copy(token_, sizeof token_, token);
     copy(version_, sizeof version_, version);
-    token_fn_ = fn;
-    ctx_ = ctx;
-    stop_ = false;
     pthread_mutex_lock(&lock_);
+    copy(next_.addr, sizeof next_.addr, addr);
+    next_.port = port;
+    copy(next_.token, sizeof next_.token, token);
+    copy(next_.version, sizeof next_.version, version);
+    next_.token_fn = fn;
+    next_.ctx = ctx;
+    // A new session: a thread still on the last one sees the number change and ends; nothing it
+    // learns after this line reaches the view.
+    gen_.fetch_add(1);
     view_ = CompanionView{};
+    view_.phase = CompanionView::connecting;
     pthread_mutex_unlock(&lock_);
-    running_ = true;
-    if (pthread_create(&thread_, nullptr, entry, this) != 0)
+    work_.want(true);
+    if (!work_.pump(entry, this))
     {
-        running_ = false;
+        pthread_mutex_lock(&lock_);
+        view_.phase = CompanionView::failed;
+        copy(view_.why, sizeof view_.why, "unreachable");
+        pthread_mutex_unlock(&lock_);
         return false;
     }
     return true;
@@ -228,12 +303,17 @@ bool Companion::start(const char *addr, std::uint16_t port, const char *token, c
 
 void Companion::stop() noexcept
 {
-    stop_ = true;
-    if (thread_)
-    {
-        pthread_join(thread_, nullptr);
-        thread_ = {};
-    }
+    work_.want(false);
+}
+
+void Companion::pump() noexcept
+{
+    work_.pump(entry, this);
+}
+
+void Companion::stop_and_wait() noexcept
+{
+    work_.stop_and_wait();
 }
 
 CompanionView Companion::view() noexcept
@@ -251,35 +331,49 @@ CompanionView Companion::view() noexcept
 
 void *Companion::entry(void *self) noexcept
 {
-    static_cast<Companion *>(self)->run();
+    auto *c = static_cast<Companion *>(self);
+    c->run();
+    c->work_.finished(); // the last step: nothing of the owner's is touched after it
     return nullptr;
+}
+
+bool Companion::cancelled(void *self) noexcept
+{
+    return !static_cast<Companion *>(self)->live();
 }
 
 void Companion::run() noexcept
 {
+    pthread_mutex_lock(&lock_);
+    cur_ = next_;
+    my_gen_ = gen_.load();
+    pthread_mutex_unlock(&lock_);
     int fails = 0;
-    while (!stop_.load())
+    while (live())
     {
-        pthread_mutex_lock(&lock_);
-        if (view_.phase != CompanionView::retrying)
+        if (lock_mine() && view_.phase != CompanionView::retrying)
             view_.phase = CompanionView::connecting;
         pthread_mutex_unlock(&lock_);
         int status = 0;
-        if (!ws_.open(addr_, port_, "/api/play/app", 4000, &status))
+        if (!ws_.open(cur_.addr, cur_.port, "/api/play/app", 4000, &status, cancelled, this))
         {
-            log("companion: connect %s:%u: %s (http %d)", addr_, static_cast<unsigned>(port_), ws_.error(), status);
-            pthread_mutex_lock(&lock_);
-            // An engine without the app channel answers the upgrade with 404.
-            const bool old = status == 404;
-            if (old || ++fails >= 3)
+            if (!live())
+                break; // called off (stopped, or another session): nothing to say
+            log("companion: connect %s:%u: %s (http %d)", cur_.addr, static_cast<unsigned>(cur_.port), ws_.error(), status);
+            if (lock_mine())
             {
-                view_.phase = CompanionView::failed;
-                copy(view_.why, sizeof view_.why, old ? "old_engine" : status == 429 ? "busy" : "unreachable");
+                // An engine without the app channel answers the upgrade with 404.
+                const bool old = status == 404;
+                if (old || ++fails >= 3)
+                {
+                    view_.phase = CompanionView::failed;
+                    copy(view_.why, sizeof view_.why, old ? "old_engine" : status == 429 ? "busy" : "unreachable");
+                }
+                else
+                    view_.phase = CompanionView::retrying;
             }
-            else
-                view_.phase = CompanionView::retrying;
             pthread_mutex_unlock(&lock_);
-            for (int i = 0; i < 20 && !stop_.load(); ++i)
+            for (int i = 0; i < 20 && live(); ++i)
                 net::sleep_ms(100);
             continue;
         }
@@ -287,24 +381,35 @@ void Companion::run() noexcept
         char hello[400];
         json::Writer w(hello, sizeof hello);
         w.raw("{\"hello\":{");
-        if (token_[0])
-            w.raw("\"token\":").str(token_).raw(",");
-        else if (grant_[0])
-            w.raw("\"grant\":").str(grant_).raw(",");
-        if (app_id_[0])
-            w.raw("\"app_id\":").str(app_id_).raw(",");
-        w.raw("\"v\":").str(version_).raw("}}");
+        if (cur_.token[0])
+            w.raw("\"token\":").str(cur_.token).raw(",");
+        else if (cur_.grant[0])
+            w.raw("\"grant\":").str(cur_.grant).raw(",");
+        if (cur_.app_id[0])
+            w.raw("\"app_id\":").str(cur_.app_id).raw(",");
+        w.raw("\"v\":").str(cur_.version).raw("}}");
         ws_.send_text(hello);
-        app_state(true);
+        send_app_state(true, cur_.version);
+        open_gen_.store(my_gen_); // the owner's intents go out from here on
         std::uint64_t last_ping = net::now_us();
-        while (!stop_.load())
+        Quiet quiet;
+        quiet.start(ws_.bytes_in(), last_ping);
+        while (live())
         {
-            const auto got = ws_.next(200);
+            const auto got = ws_.next(100);
             if (got == net::WsClient::Got::closed)
                 break;
             if (got == net::WsClient::Got::message && ws_.op() == ws::kText)
                 handle(reinterpret_cast<const char *>(ws_.data()), ws_.size());
             const std::uint64_t now = net::now_us();
+            if (quiet.gone(ws_.bytes_in(), now, quiet_ms_.load() * 1000ull))
+            {
+                // The computer went away without a word (off, asleep, unplugged): the same as a
+                // socket that closed, so the screen stops showing a room that may be long gone.
+                log("companion: nothing from PS5Upload for %u s; coming back", quiet_ms_.load() / 1000);
+                ws_.close();
+                break;
+            }
             if (now - last_ping > 10000000)
             {
                 last_ping = now;
@@ -313,20 +418,23 @@ void Companion::run() noexcept
                 ws_.send_text(m);
             }
         }
-        if (stop_.load())
+        open_gen_.store(0); // no intent of a newer session goes down this socket
+        if (!live())
         {
-            app_state(false);
+            // Stopped (or replaced): PS5Upload hears that the app left from this thread, on its
+            // way out; nobody waits for it.
+            send_app_state(false, cur_.version);
             net::sleep_ms(30);
             break;
         }
-        pthread_mutex_lock(&lock_);
-        view_.phase = CompanionView::retrying;
+        if (lock_mine())
+            view_.phase = CompanionView::retrying;
         pthread_mutex_unlock(&lock_);
-        for (int i = 0; i < 20 && !stop_.load(); ++i)
+        for (int i = 0; i < 20 && live(); ++i)
             net::sleep_ms(100);
     }
+    open_gen_.store(0);
     ws_.close();
-    running_ = false;
 }
 
 void Companion::handle(const char *t, std::size_t n) noexcept
@@ -345,12 +453,14 @@ void Companion::handle(const char *t, std::size_t n) noexcept
             log("companion: unread doc (%zu bytes): %.*s", n, static_cast<int>(n > 160 ? 160 : n), t);
             return;
         }
-        pthread_mutex_lock(&lock_);
-        view_.doc = doc;
-        if (doc.paired)
-            view_.phase = CompanionView::paired;
-        else if (view_.phase != CompanionView::pairing)
-            view_.phase = CompanionView::unpaired;
+        if (lock_mine())
+        {
+            view_.doc = doc;
+            if (doc.paired)
+                view_.phase = CompanionView::paired;
+            else if (view_.phase != CompanionView::pairing)
+                view_.phase = CompanionView::unpaired;
+        }
         pthread_mutex_unlock(&lock_);
         return;
     }
@@ -359,12 +469,14 @@ void Companion::handle(const char *t, std::size_t n) noexcept
     int v;
     if ((v = d.get(0, "pairing")) >= 0)
     {
-        pthread_mutex_lock(&lock_);
-        jstr(d, d.get(v, "code"), view_.pair_code, sizeof view_.pair_code);
-        jstr(d, d.get(v, "code_display"), view_.pair_display, sizeof view_.pair_display);
         const long long s = d.integer(d.get(v, "expires_in_s"), 300);
-        view_.pair_until_us = net::now_us() + static_cast<std::uint64_t>(s) * 1000000ull;
-        view_.phase = CompanionView::pairing;
+        if (lock_mine())
+        {
+            jstr(d, d.get(v, "code"), view_.pair_code, sizeof view_.pair_code);
+            jstr(d, d.get(v, "code_display"), view_.pair_display, sizeof view_.pair_display);
+            view_.pair_until_us = net::now_us() + static_cast<std::uint64_t>(s) * 1000000ull;
+            view_.phase = CompanionView::pairing;
+        }
         pthread_mutex_unlock(&lock_);
         log("companion: pairing code shown (%lld s)", s);
     }
@@ -374,60 +486,150 @@ void Companion::handle(const char *t, std::size_t n) noexcept
         jstr(d, d.get(v, "token"), tok, sizeof tok);
         if (tok[0])
         {
-            copy(token_, sizeof token_, tok);
-            if (token_fn_)
-                token_fn_(addr_, port_, tok, ctx_);
+            // kept for the computer this thread talks to, whatever the owner asked for since
+            copy(cur_.token, sizeof cur_.token, tok);
+            if (cur_.token_fn)
+                cur_.token_fn(cur_.addr, cur_.port, tok, cur_.ctx);
             log("companion: paired");
         }
     }
     else if ((v = d.get(0, "auth")) >= 0)
     {
-        pthread_mutex_lock(&lock_);
-        jstr(d, v, view_.auth, sizeof view_.auth);
-        view_.phase = CompanionView::unpaired;
+        char auth[16];
+        jstr(d, v, auth, sizeof auth);
+        if (lock_mine())
+        {
+            copy(view_.auth, sizeof view_.auth, auth);
+            view_.phase = CompanionView::unpaired;
+        }
         pthread_mutex_unlock(&lock_);
-        log("companion: token not accepted (%s)", view_.auth);
-        token_[0] = 0;
-        if (token_fn_)
-            token_fn_(addr_, port_, "", ctx_);
+        log("companion: token not accepted (%s)", auth);
+        cur_.token[0] = 0;
+        if (cur_.token_fn)
+            cur_.token_fn(cur_.addr, cur_.port, "", cur_.ctx);
+    }
+    else if ((v = d.get(0, "hosting")) >= 0)
+    {
+        // Hosting from the couch, as it goes (only the start this app asked for last).
+        const long long req = d.integer(d.get(v, "req"));
+        char stage[12], err[32];
+        jstr(d, d.get(v, "stage"), stage, sizeof stage);
+        jstr(d, d.get(v, "error"), err, sizeof err);
+        if (lock_mine() && view_.hosting.req && req == static_cast<long long>(view_.hosting.req) && stage[0])
+        {
+            copy(view_.hosting.stage, sizeof view_.hosting.stage, stage);
+            copy(view_.hosting.error, sizeof view_.hosting.error, err);
+        }
+        pthread_mutex_unlock(&lock_);
+        log("companion: hosting %s %s", stage, err);
     }
     else if ((v = d.get(0, "done")) >= 0)
     {
-        if (!d.boolean(d.get(0, "ok"), true))
+        char kind[16];
+        jstr(d, v, kind, sizeof kind);
+        const bool ok = d.boolean(d.get(0, "ok"), true);
+        if (!std::strcmp(kind, "host"))
         {
-            pthread_mutex_lock(&lock_);
-            jstr(d, d.get(0, "error"), view_.last_error, sizeof view_.last_error);
-            view_.last_error_us = net::now_us();
+            const long long req = d.integer(d.get(0, "req"));
+            char stage[12], err[32];
+            jstr(d, d.get(0, "stage"), stage, sizeof stage);
+            jstr(d, d.get(0, "error"), err, sizeof err);
+            if (lock_mine() && view_.hosting.req && req == static_cast<long long>(view_.hosting.req) &&
+                !std::strcmp(view_.hosting.stage, "asked"))
+            {
+                copy(view_.hosting.stage, sizeof view_.hosting.stage, ok ? (stage[0] ? stage : "starting") : "failed");
+                copy(view_.hosting.error, sizeof view_.hosting.error, ok ? "" : err);
+            }
             pthread_mutex_unlock(&lock_);
-            log("companion: PS5Upload said no: %s", view_.last_error);
+            log("companion: host %s %s", ok ? "taken" : "refused", ok ? stage : err);
+            return; // its words are the host screen's, never the "PS5Upload said no" line
+        }
+        if (!ok)
+        {
+            char err[32];
+            jstr(d, d.get(0, "error"), err, sizeof err);
+            if (lock_mine())
+            {
+                copy(view_.last_error, sizeof view_.last_error, err);
+                view_.last_error_us = net::now_us();
+            }
+            pthread_mutex_unlock(&lock_);
+            log("companion: PS5Upload said no: %s", err);
         }
     }
     else if ((v = d.get(0, "error")) >= 0)
     {
-        pthread_mutex_lock(&lock_);
-        jstr(d, v, view_.last_error, sizeof view_.last_error);
-        view_.last_error_us = net::now_us();
+        char err[32];
+        jstr(d, v, err, sizeof err);
+        if (lock_mine())
+        {
+            copy(view_.last_error, sizeof view_.last_error, err);
+            view_.last_error_us = net::now_us();
+        }
         pthread_mutex_unlock(&lock_);
-        log("companion: PS5Upload said no: %s", view_.last_error);
+        log("companion: PS5Upload said no: %s", err);
     }
 }
 
 bool Companion::intent(const char *body) noexcept
 {
-    if (!ws_.is_open())
+    // Only down the socket of the session asked for now: one that is stopping, or still up for
+    // the computer before, takes nothing.
+    if (!work_.wanted() || open_gen_.load() != gen_.load() || !ws_.is_open())
         return false;
     pthread_mutex_lock(&lock_);
     view_.last_error[0] = 0;
     pthread_mutex_unlock(&lock_);
+    return send_intent(body);
+}
+
+bool Companion::send_intent(const char *body, std::uint32_t req) noexcept
+{
     char m[512];
-    std::snprintf(m, sizeof m, "{%s,\"req\":%u}", body, req_.fetch_add(1));
-    return ws_.send_text(m);
+    const int n = std::snprintf(m, sizeof m, "{%s,\"req\":%u}", body, req ? req : req_.fetch_add(1));
+    return n > 0 && static_cast<std::size_t>(n) < sizeof m && ws_.send_text(m);
+}
+
+bool Companion::host_start(const char *body, std::size_t len) noexcept
+{
+    pthread_mutex_lock(&lock_);
+    const bool known = view_.doc.can_host;
+    pthread_mutex_unlock(&lock_);
+    if (!known || !len || len > 400 || !work_.wanted() || open_gen_.load() != gen_.load() || !ws_.is_open())
+        return false;
+    // The view says "asked", with the req it waits for, before the answer can come.
+    const std::uint32_t req = req_.fetch_add(1);
+    pthread_mutex_lock(&lock_);
+    view_.last_error[0] = 0;
+    view_.hosting = CompanionView::Hosting{};
+    view_.hosting.req = req;
+    copy(view_.hosting.stage, sizeof view_.hosting.stage, "asked");
+    pthread_mutex_unlock(&lock_);
+    char b[420];
+    std::snprintf(b, sizeof b, "%.*s", static_cast<int>(len), body);
+    const bool sent = send_intent(b, req);
+    if (!sent)
+    {
+        pthread_mutex_lock(&lock_);
+        view_.hosting = CompanionView::Hosting{};
+        pthread_mutex_unlock(&lock_);
+    }
+    return sent;
+}
+
+void Companion::host_forget() noexcept
+{
+    pthread_mutex_lock(&lock_);
+    view_.hosting = CompanionView::Hosting{};
+    pthread_mutex_unlock(&lock_);
 }
 
 void Companion::set_hello(const char *grant, const char *app_id) noexcept
 {
-    copy(grant_, sizeof grant_, grant);
-    copy(app_id_, sizeof app_id_, app_id);
+    pthread_mutex_lock(&lock_);
+    copy(next_.grant, sizeof next_.grant, grant);
+    copy(next_.app_id, sizeof next_.app_id, app_id);
+    pthread_mutex_unlock(&lock_);
 }
 
 bool Companion::pair() noexcept
@@ -532,6 +734,123 @@ bool Companion::seat(int player, int to) noexcept
     return intent(b);
 }
 
+// ---- viewers (13.0.8) ---------------------------------------------------------------------------
+namespace intents
+{
+namespace
+{
+std::size_t fit(int n, std::size_t cap) noexcept
+{
+    return n > 0 && static_cast<std::size_t>(n) < cap ? static_cast<std::size_t>(n) : 0;
+}
+} // namespace
+
+std::size_t seat_watch(char *out, std::size_t cap, long long guest) noexcept
+{
+    return fit(std::snprintf(out, cap, "\"seat\":{\"id\":%lld,\"to\":\"watch\"}", guest), cap);
+}
+
+std::size_t seat_viewer(char *out, std::size_t cap, long long viewer, int to) noexcept
+{
+    // never straight to Player 1 (the stream's own controller): 2-4, else the lowest free seat
+    if (to >= 2 && to <= 4)
+        return fit(std::snprintf(out, cap, "\"seat\":{\"id\":%lld,\"to\":%d}", viewer, to), cap);
+    return fit(std::snprintf(out, cap, "\"seat\":{\"id\":%lld,\"to\":\"seat\"}", viewer), cap);
+}
+
+std::size_t viewer_pause(char *out, std::size_t cap, long long viewer, bool pause) noexcept
+{
+    return fit(std::snprintf(out, cap, "\"viewer\":{\"id\":%lld,\"pause\":%s}", viewer, pause ? "true" : "false"), cap);
+}
+
+std::size_t viewers_pause_all(char *out, std::size_t cap, bool pause) noexcept
+{
+    return fit(std::snprintf(out, cap, "\"viewer\":{\"all\":true,\"pause\":%s}", pause ? "true" : "false"), cap);
+}
+
+std::size_t viewer_talk(char *out, std::size_t cap, long long viewer, bool talk) noexcept
+{
+    return fit(std::snprintf(out, cap, "\"viewer\":{\"id\":%lld,\"talk\":%s}", viewer, talk ? "true" : "false"), cap);
+}
+
+std::size_t kick_id(char *out, std::size_t cap, long long viewer, const char *block) noexcept
+{
+    const bool room = block && !std::strcmp(block, "room"), always = block && !std::strcmp(block, "always");
+    if (room || always)
+        return fit(std::snprintf(out, cap, "\"kick\":{\"id\":%lld,\"block\":\"%s\"}", viewer, always ? "always" : "room"), cap);
+    return fit(std::snprintf(out, cap, "\"kick\":{\"id\":%lld}", viewer), cap);
+}
+
+std::size_t seat_ask_no(char *out, std::size_t cap, long long viewer) noexcept
+{
+    return fit(std::snprintf(out, cap, "\"viewer\":{\"id\":%lld,\"seat_ask\":false}", viewer), cap);
+}
+
+std::size_t mute_id(char *out, std::size_t cap, long long viewer, bool voice, bool chat) noexcept
+{
+    return fit(std::snprintf(out, cap, "\"mute\":{\"id\":%lld,\"voice\":%s,\"chat\":%s}", viewer, voice ? "true" : "false",
+                             chat ? "true" : "false"),
+               cap);
+}
+} // namespace intents
+
+// Sent only when this PS5Upload said it has viewers: nothing of these goes to an older one.
+bool Companion::viewer_intent(const char *body, std::size_t len) noexcept
+{
+    pthread_mutex_lock(&lock_);
+    const bool known = view_.doc.viewers_max >= 0;
+    pthread_mutex_unlock(&lock_);
+    return known && len && intent(body);
+}
+
+bool Companion::to_watch(long long guest) noexcept
+{
+    char b[96];
+    return viewer_intent(b, intents::seat_watch(b, sizeof b, guest));
+}
+
+bool Companion::give_seat(long long viewer, int to) noexcept
+{
+    char b[96];
+    return viewer_intent(b, intents::seat_viewer(b, sizeof b, viewer, to));
+}
+
+bool Companion::viewer_pause(long long viewer, bool pause) noexcept
+{
+    char b[96];
+    return viewer_intent(b, intents::viewer_pause(b, sizeof b, viewer, pause));
+}
+
+bool Companion::viewers_pause_all(bool pause) noexcept
+{
+    char b[96];
+    return viewer_intent(b, intents::viewers_pause_all(b, sizeof b, pause));
+}
+
+bool Companion::viewer_talk(long long viewer, bool talk) noexcept
+{
+    char b[96];
+    return viewer_intent(b, intents::viewer_talk(b, sizeof b, viewer, talk));
+}
+
+bool Companion::kick_viewer(long long viewer, const char *block) noexcept
+{
+    char b[96];
+    return viewer_intent(b, intents::kick_id(b, sizeof b, viewer, block));
+}
+
+bool Companion::mute_viewer(long long viewer, bool voice, bool chat) noexcept
+{
+    char b[112];
+    return viewer_intent(b, intents::mute_id(b, sizeof b, viewer, voice, chat));
+}
+
+bool Companion::seat_ask_no(long long viewer) noexcept
+{
+    char b[96];
+    return viewer_intent(b, intents::seat_ask_no(b, sizeof b, viewer));
+}
+
 bool Companion::ready_check() noexcept
 {
     return intent("\"ready\":{\"start\":true}");
@@ -562,5 +881,14 @@ bool Companion::app_state(bool foreground) noexcept
     std::snprintf(b, sizeof b, "\"app\":{\"open\":true,\"foreground\":%s,\"v\":\"%s\"}",
                   foreground ? "true" : "false", version_);
     return intent(b);
+}
+
+// The thread's own (its session's socket, whatever is wanted now).
+bool Companion::send_app_state(bool foreground, const char *version) noexcept
+{
+    char b[128];
+    std::snprintf(b, sizeof b, "\"app\":{\"open\":true,\"foreground\":%s,\"v\":\"%s\"}",
+                  foreground ? "true" : "false", version);
+    return ws_.is_open() && send_intent(b);
 }
 } // namespace play

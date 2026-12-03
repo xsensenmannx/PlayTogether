@@ -27,6 +27,7 @@
 #include <sys/uio.h>
 #include <sys/sysctl.h>
 
+#include "json_escape.h"
 #include "authid.h"
 #include "config.h"
 #include "register.h"
@@ -1206,17 +1207,9 @@ int list_registered_titles_json(char *out_json,
         /* Minimal JSON escape for src (paths can contain spaces, not
          * much else -- but backslash/quote protection is cheap). */
         char src_esc[REG_MAX_PATH * 2 + 2];
-        size_t sei = 0;
-        for (const char *sp = src; *sp && sei + 2 < sizeof(src_esc); sp++) {
-            unsigned char c = (unsigned char)*sp;
-            if (c == '\\' || c == '"') {
-                src_esc[sei++] = '\\';
-                src_esc[sei++] = (char)c;
-            } else if (c >= 0x20) {
-                src_esc[sei++] = (char)c;
-            }
-        }
-        src_esc[sei] = '\0';
+        /* The shared escape: it also replaces bytes that aren't UTF-8 (one such byte in a path
+         * made the app refuse the whole list). */
+        json_escape_into(src, src_esc, sizeof(src_esc));
 
         /* Resolve the human-readable title name from the game's
          * param.json/param.sfo (mount.lnk gave us its source path). Without
@@ -1236,17 +1229,7 @@ int list_registered_titles_json(char *out_json,
         /* Same minimal JSON escape as src — game titles can contain quotes
          * or backslashes (e.g. "Marvel's Spider-Man"). */
         char name_esc[sizeof(title_name) * 2 + 2];
-        size_t nei = 0;
-        for (const char *np = name_src; *np && nei + 2 < sizeof(name_esc); np++) {
-            unsigned char c = (unsigned char)*np;
-            if (c == '\\' || c == '"') {
-                name_esc[nei++] = '\\';
-                name_esc[nei++] = (char)c;
-            } else if (c >= 0x20) {
-                name_esc[nei++] = (char)c;
-            }
-        }
-        name_esc[nei] = '\0';
+        json_escape_into(name_src, name_esc, sizeof(name_esc));
 
         n = snprintf(out_json + off, out_cap - off,
                      "%s{\"title_id\":\"%s\",\"title_name\":\"%s\","
@@ -1312,12 +1295,31 @@ int register_title_installed_by_console(const char *title_id, install_guard_hit_
 
 /* -- Public register / unregister / launch ----------------------------- */
 
+/* How many register / unregister / launch calls run now, start to finish: their sleeps between
+ * Sony calls too, which sony_api_lock does not cover. A restart of the home screen is refused
+ * while this is not 0 (home_restart.c). */
+static int g_ops_in_flight;
+
+int register_ops_in_flight(void) { return __atomic_load_n(&g_ops_in_flight, __ATOMIC_SEQ_CST); }
+
+static void ops_leave(int *counted) {
+    (void)counted;
+    (void)__atomic_sub_fetch(&g_ops_in_flight, 1, __ATOMIC_SEQ_CST);
+}
+
+/* First statement of a counted function: counts it now, and uncounts it on every way out (the
+ * compiler runs ops_leave when the variable leaves scope, so no return path can forget it). */
+#define OPS_IN_FLIGHT_SCOPE()                                                                \
+    int ops_in_flight_scope_ __attribute__((cleanup(ops_leave), unused)) =                  \
+        (int)__atomic_add_fetch(&g_ops_in_flight, 1, __ATOMIC_SEQ_CST)
+
 int register_title_from_path(const char *src_path,
                              int patch_drm_type,
                              char *out_title_id,
                              char *out_title_name,
                              int *out_used_nullfs,
                              const char **err_reason_out) {
+    OPS_IN_FLIGHT_SCOPE();
     register_module_init();
     if (!src_path || !out_title_id || !out_title_name) {
         if (err_reason_out) *err_reason_out = "register_args_invalid";
@@ -1622,6 +1624,7 @@ int unregister_title(const char *title_id, const char **err_reason_out,
 
 int unregister_title_ex(const char *title_id, int registration_only, const char **err_reason_out,
                         unregister_outcome_t *out) {
+    OPS_IN_FLIGHT_SCOPE();
     register_module_init();
     unregister_outcome_t local = {0};
     if (!out) out = &local;
@@ -2028,6 +2031,7 @@ static int launch_wait_for_fg_user(const char *title_id) {
 
 int launch_title(const char *title_id, const char **err_reason_out,
                  char *reason_buf, size_t reason_cap) {
+    OPS_IN_FLIGHT_SCOPE();
     register_module_init();
     if (!title_id || !is_safe_component(title_id)) {
         if (err_reason_out) *err_reason_out = "launch_title_id_invalid";

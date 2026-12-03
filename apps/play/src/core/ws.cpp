@@ -131,8 +131,9 @@ std::size_t handshake_request(char *out, std::size_t cap, const char *host, cons
                                 "Sec-WebSocket-Key: %s\r\n"
                                 "Sec-WebSocket-Version: 13\r\n"
                                 "User-Agent: PS5UploadPlay\r\n"
+                                "%s"
                                 "\r\n",
-                                path, host, key_b64);
+                                path, host, key_b64, kClientHeader);
     return n > 0 && static_cast<std::size_t>(n) < cap ? static_cast<std::size_t>(n) : 0;
 }
 
@@ -282,7 +283,15 @@ Reader::Got Reader::feed(const std::uint8_t *in, std::size_t len, std::size_t *u
                 *used = i;
                 return Got::bad;
             }
-            if (!control && msg_len_ + pay_len_ > cap_)
+            // A length with the top bit set is not a WebSocket length (RFC 6455 5.2).
+            if (pay_len_ >> 63)
+            {
+                *used = i;
+                return Got::bad;
+            }
+            // Compared without adding: a huge length must not wrap past the check (msg_len_ is
+            // never above cap_).
+            if (!control && (pay_len_ > cap_ || msg_len_ > cap_ - static_cast<std::size_t>(pay_len_)))
                 skipping_ = true;
         }
         // payload bytes

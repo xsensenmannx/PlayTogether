@@ -18,6 +18,7 @@ import {
   hydrateFromUserConfig,
 } from "./state/userConfig";
 import { installConsoleCapture, installDiskLogSink, log } from "./state/logs";
+import { usePayloadPlaylistsStore } from "./state/payloadPlaylists";
 import { installEngineLogBridge } from "./state/engineLogBridge";
 import { installEngineStartupEvents } from "./state/engineStartupEvents";
 import { installAccidentalReloadGuard } from "./lib/preventAccidentalReload";
@@ -38,7 +39,11 @@ log.info("app", "ps5upload client booting");
 installEngineStartupEvents();
 // The Linux app: Play crashed while starting the picture last time, so this launch decodes video
 // in software. Said once (lib/videoDecoderGuard.ts).
-void import("./lib/videoDecoderGuard").then((m) => m.announceVideoRecovery());
+// So is Faster video turned off after two crashes in a row (#996).
+void import("./lib/videoDecoderGuard").then((m) => {
+  m.announceVideoRecovery();
+  m.announceGpuRendererRevert();
+});
 
 // Auto-collect a detailed diagnostic report to ~/.ps5upload/crash-reports/
 // whenever the app surfaces an error (error-level notification) or the React
@@ -74,6 +79,10 @@ installUserConfigMirror();
 // Fire-and-forget: if the Tauri command isn't registered yet (dev mode
 // first launch before compile), the inner call silently no-ops.
 void hydrateFromUserConfig();
+// The saved playlists and the auto-loader choice, at startup. They were read only when Payloads ›
+// Send was first opened, so until then the auto-loader never ran when a console's helper came
+// up, and Quick bring-up sent the helper without the playlists set for before and after it.
+void usePayloadPlaylistsStore.getState().hydrate();
 
 // Suppress the WebView's right-click menu (Back/Reload/Inspect) so a stray
 // click can't restart the app out from under a running transfer/install;

@@ -44,6 +44,8 @@
 #include "content_db.h"
 #include "icon_keeper.h"
 #include "helper_uninstall.h"
+#include "home_restart.h"
+#include "reg_scan.h"
 #include "webui_pkg.h"
 #include "console_convert.h"
 #include "archive_extract.h"
@@ -413,6 +415,12 @@
 /* the USB Ethernet adapter, experimental (usbnet.c) */
 #define MGMT_FRAME_USBNET 384u
 #define MGMT_FRAME_USBNET_ACK 385u
+/* restart the home screen, only when asked (home_restart.c) */
+#define MGMT_FRAME_HOME_RESTART 386u
+#define MGMT_FRAME_HOME_RESTART_ACK 387u
+/* read registry keys, read-only, secrets redacted (reg_scan.c) */
+#define MGMT_FRAME_REG_READ 388u
+#define MGMT_FRAME_REG_READ_ACK 389u
 #define MGMT_FRAME_SDK_SCAN 214u
 #define MGMT_FRAME_SDK_SCAN_ACK 215u
 #define MGMT_FRAME_SDK_PATCH 216u
@@ -4194,7 +4202,7 @@ static int handle_time_set(runtime_state_t *state, const char *request_body, uin
     int ok_sec  = json_read_int_field(request_body, (size_t)body_len, "sec",   &second);
     if (!ok_year || !ok_mon || !ok_day || !ok_hr || !ok_min || !ok_sec ||
         year < 1970 || year > 2200 || month < 1 || month > 12 ||
-        day < 1 || day > 31 || hour < 0 || hour > 23 ||
+        day < 1 || day > sys_time_days_in_month((int)year, (int)month) || hour < 0 || hour > 23 ||
         minute < 0 || minute > 59 || second < 0 || second > 59) {
         const char *err = "{\"ok\":false,\"err_code\":3758104577}"; /* SYS_TIME_ERR_NULL_ARG */
         return mgmt_reply(MGMT_FRAME_TIME_SET_ACK, err, (uint64_t)strlen(err));
@@ -4470,7 +4478,9 @@ static int handle_time_state_set(runtime_state_t *state, const char *request_bod
      * we don't have the exact upper bound for every firmware so
      * accept any non-negative int. A wrong value is easily reset
      * via Settings → Date and Time. */
-    if (has_tz       && tz_idx    < 0)                        has_tz       = 0;
+    /* Not above what fits the registry's int with room to spare: a huge number must not wrap
+     * into a negative or another zone. */
+    if (has_tz       && (tz_idx < 0 || tz_idx > 1023))           has_tz       = 0;
 
     /* Issue each write. Each populates its own rc + err_code. */
     int rc_tz = 1, rc_date = 1, rc_time = 1, rc_summer = 1, rc_auto = 1;
@@ -4627,7 +4637,8 @@ static int handle_smp_meta_control(runtime_state_t *state, const char *request_b
      * atomic. So we run them whether or not start was issued. */
     if (do_run_now) (void)smp_meta_run_now();
     int poll = smp_meta_get_poll_seconds();
-    if (do_set_poll) poll = smp_meta_set_poll_seconds((int)interval);
+    /* Bounded before the cast: 2^32+30 must not arrive as 30. */
+    if (do_set_poll) poll = smp_meta_set_poll_seconds(interval > 86400 ? 86400 : interval < 0 ? 0 : (int)interval);
 
     char body[160];
     int n;
@@ -5294,7 +5305,8 @@ static int handle_user_list(runtime_state_t *state) {
         char name[64];
         name[0] = '\0';
         int rc_name = sceUserServiceGetUserName(ids[i], name, sizeof(name));
-        if (n >= (int)sizeof(body) - 100) break;
+        /* Room for one whole entry (an escaped name is up to 127 bytes) and the closing. */
+        if (n >= (int)sizeof(body) - 256) break;
         if (wrote_one) {
             body[n++] = ',';
         }
@@ -9394,6 +9406,42 @@ static int handle_usbnet(runtime_state_t *state, const char *body, uint64_t body
     if (!out) return mgmt_reply(MGMT_FRAME_ERROR, "out_of_memory", 13);
     int n = usbnet_call(body ? body : "", (size_t)body_len, out, USBNET_OUT_MAX);
     int rc = n > 0 ? mgmt_reply(MGMT_FRAME_USBNET_ACK, out, (uint64_t)n) : mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    free(out);
+    return rc;
+}
+
+/* home.restart: restart the PS5's home screen (home_restart.h). Takes no arguments; runs only when a
+ * person asked for it. MGMT_SONY: it holds sony_api_lock (and shellui_rpc's lock) for the whole
+ * sequence, so no Sony call of the helper's runs while the home screen restarts. No notification is
+ * shown: the process that draws them is the one being restarted. Up to about 15 s. */
+#define HOME_RESTART_OUT_MAX 512u
+static int handle_home_restart(runtime_state_t *state, const char *body, uint64_t body_len) {
+    char out[HOME_RESTART_OUT_MAX];
+    int n;
+    (void)body;
+    if (!state || body_len > 1024u) return mgmt_reply(MGMT_FRAME_ERROR, "bad_request", 11);
+    n = home_restart_now(out, sizeof out);
+    if (n <= 0) return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    pthread_mutex_lock(&state->state_mtx);
+    state->command_count += 1;
+    pthread_mutex_unlock(&state->state_mtx);
+    return mgmt_reply(MGMT_FRAME_HOME_RESTART_ACK, out, (uint64_t)n);
+}
+
+/* ── Registry reads (reg_scan.c): read-only, secrets redacted; takes sony_api_lock itself in short
+ * chunks (reg_scan_console_ops). ───────────────────────────────────────── */
+static int handle_reg_read(runtime_state_t *state, const char *body, uint64_t body_len) {
+    char *out;
+    int n, rc;
+    if (!state || body_len > REG_SCAN_REQ_MAX) return mgmt_reply(MGMT_FRAME_ERROR, "bad_request", 11);
+    out = malloc(REG_SCAN_OUT_MAX);
+    if (!out) return mgmt_reply(MGMT_FRAME_ERROR, "out_of_memory", 13);
+    n = reg_scan_json(reg_scan_console_ops(), body, (size_t)body_len, out, REG_SCAN_OUT_MAX);
+    if (n <= 0) {
+        free(out);
+        return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    }
+    rc = mgmt_reply(MGMT_FRAME_REG_READ_ACK, out, (uint64_t)n);
     free(out);
     return rc;
 }

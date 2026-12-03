@@ -10,6 +10,7 @@
 #include "../core/notice.hpp"
 #include "log.hpp"
 #include "platform.hpp"
+#include "stay.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -69,6 +70,15 @@ int others(const rooms::RoomState &rs, Other *out, int cap) noexcept
     return n;
 }
 
+// The Room menu's "Ask for a seat" row as it is now (core/role.hpp): the room push says whether a
+// player's seat is free.
+role::SeatRowState seat_state(const GuestView &v) noexcept
+{
+    const rooms::RoomState &rs = v.room;
+    const int free = rs.known && rs.size > 0 ? (rs.n_players < rs.size ? 1 : 0) : -1;
+    return role::seat_row(v.seat, v.role, v.engine_viewers, free, net::now_us());
+}
+
 const char *mic_line(const char *why) noexcept
 {
     if (!*why)
@@ -115,10 +125,32 @@ void App::voice_tick(const GuestView &v) noexcept
     platform::voice_duck(settings_.duck);
 }
 
+bool App::ov_sync(const rooms::RoomState &rs, bool keep) noexcept
+{
+    Other people[8];
+    int ids[8];
+    const int np = others(rs, people, 8);
+    for (int i = 0; i < np; ++i)
+        ids[i] = people[i].id;
+    // the engine's `people` and the room push's players number people differently
+    const int source = rs.n_people ? 1 : 0;
+    bool lost = false;
+    if (keep)
+    {
+        const int at = stay::resolve(ov_cur_, ov_sel_, r_people, ids, np, 2, source, &lost);
+        if (at != ov_sel_)
+            ov_sel_ = at, dirty_ = true;
+    }
+    ov_cur_ = stay::mark(ov_sel_, r_people, ids, np, source);
+    return lost;
+}
+
 void App::overlay_frame(std::uint64_t now) noexcept
 {
     (void)now;
     const GuestView v = guest_view();
+    if (ov_open_)
+        ov_sync(v.room, true); // someone came or went: the cursor stays on who it was on
     if (v.chat_rev != ov_chat_rev_)
     {
         ov_chat_rev_ = v.chat_rev;
@@ -164,6 +196,8 @@ void App::overlay_frame(std::uint64_t now) noexcept
                 s = S::mic_off;
             else if (!std::strcmp(w, "poor"))
                 s = S::mic_paused;
+            else if (!std::strcmp(w, "viewer"))
+                s = S::vw_mic_no; // watching: the mic is theirs only when the host lets them talk
             else
                 s = voice_side ? S::mic_off : S::chat_off;
             std::snprintf(note_, sizeof note_, "%s", tr(s));
@@ -178,6 +212,43 @@ void App::overlay_frame(std::uint64_t now) noexcept
         ready_sent_ = false;
         dirty_ = true;
         platform::blip(platform::Blip::choose);
+    }
+    // The host's engine answered an ask for a seat: said once, in words.
+    if (v.seat.rev == 0)
+        seat_rev_seen_ = 0; // a new join
+    else if (v.seat.rev != seat_rev_seen_)
+    {
+        seat_rev_seen_ = v.seat.rev;
+        const role::SeatAsk &a = v.seat;
+        S s = S::vw_seat_asked;
+        bool say = true;
+        if (a.said == role::SeatAsk::Said::full)
+            s = S::vw_seat_none;
+        else if (!std::strcmp(a.why, "not_now"))
+            s = S::vw_seat_not_now;
+        else if (a.said == role::SeatAsk::Said::wait)
+            s = S::vw_seat_wait;
+        else if (a.said != role::SeatAsk::Said::ok)
+            say = false;
+        if (say)
+        {
+            if (s == S::vw_seat_wait)
+                std::snprintf(note_, sizeof note_, tr(s), a.retry_s);
+            else
+                std::snprintf(note_, sizeof note_, "%s", tr(s));
+            note_until_ = net::now_us() + 4000000;
+            ov_note_until_ = note_until_;
+            platform::blip(a.said == role::SeatAsk::Said::ok ? platform::Blip::choose : platform::Blip::bad);
+        }
+        dirty_ = true;
+    }
+    // the row's countdown ("Ask again in N s") and its end
+    if (ov_open_)
+    {
+        const role::SeatRowState st = seat_state(v);
+        const int key = static_cast<int>(st.row) * 1000 + st.left_s;
+        if (key != ov_seat_key_)
+            ov_seat_key_ = key, dirty_ = true;
     }
     voice_tick(v);
 }
@@ -207,6 +278,12 @@ void App::input_overlay(std::uint32_t p) noexcept
     const int np = others(rs, people, 8);
     const int n = r_people + np + 2; // + Rules, Leave
     const int r_rules = r_people + np, r_leave = r_rules + 1;
+    // "Ask for a seat" while watching (where the host's engine takes the ask): a row above the
+    // quick messages, as "I'm ready" is for a player
+    const role::SeatRowState seat = seat_state(v);
+    // The row is found again by who it was on, in the list as it is now. When that person is
+    // gone the cursor lands on another row: this press does nothing to whoever is there.
+    const bool lost = ov_sync(rs, true);
     if (p & (pad::kCircle | pad::kOptions))
     {
         ov_open_ = false;
@@ -231,6 +308,31 @@ void App::input_overlay(std::uint32_t p) noexcept
             ov_sel_ = r_leave, platform::blip(platform::Blip::move);
         return;
     }
+    const bool seat_row = !ready_row && seat.row != role::SeatRow::hidden;
+    if (ov_sel_ == kOvSeat && !seat_row)
+        ov_sel_ = 0; // seated now (or the engine said there is nothing to ask)
+    if (ov_sel_ == kOvSeat)
+    {
+        // A viewer opened the menu with ✕ a moment ago: a second press on its way is not an ask.
+        if ((p & pad::kCross) && net::now_us() - ov_opened_us_ >= 500000)
+        {
+            // greyed while no seat is free, the host sees the ask already, or the engine said to wait
+            const bool sent = seat.can_press() && guest_->ask_seat();
+            if (!sent && seat.row == role::SeatRow::wait)
+            {
+                std::snprintf(note_, sizeof note_, tr(S::vw_seat_wait), seat.left_s);
+                note_until_ = net::now_us() + 3000000;
+                ov_note_until_ = note_until_;
+            }
+            platform::blip(sent ? platform::Blip::choose : platform::Blip::bad);
+            return;
+        }
+        if (p & kDown)
+            ov_sel_ = 0, platform::blip(platform::Blip::move);
+        else if (p & kUp)
+            ov_sel_ = r_leave, platform::blip(platform::Blip::move);
+        return;
+    }
     if (p & (kUp | kDown | kLeftB | kRight))
         ov_leave_until_ = 0; // moved away: "Leave room" asks again
     // the quick grid: 4 x 4, then the rows below
@@ -241,7 +343,7 @@ void App::input_overlay(std::uint32_t p) noexcept
         if (p & kRight)
             ov_sel_ = ov_sel_ % 4 == 3 ? ov_sel_ - 3 : ov_sel_ + 1;
         if (p & kUp)
-            ov_sel_ = ov_sel_ < 4 ? (ready_row ? kOvReady : r_leave) : ov_sel_ - 4;
+            ov_sel_ = ov_sel_ < 4 ? (ready_row ? kOvReady : seat_row ? kOvSeat : r_leave) : ov_sel_ - 4;
         else if (p & kDown)
             ov_sel_ = ov_sel_ + 4 >= kQuickCells ? r_type : ov_sel_ + 4;
     }
@@ -250,11 +352,15 @@ void App::input_overlay(std::uint32_t p) noexcept
         if (p & kUp)
             ov_sel_ = ov_sel_ == r_type ? kQuickCells - 4 : ov_sel_ - 1;
         else if (p & kDown)
-            ov_sel_ = ov_sel_ + 1 >= n ? (ready_row ? kOvReady : 0) : ov_sel_ + 1;
+            ov_sel_ = ov_sel_ + 1 >= n ? (ready_row ? kOvReady : seat_row ? kOvSeat : 0) : ov_sel_ + 1;
     }
     if (p & (kUp | kDown | kLeftB | kRight))
         platform::blip(platform::Blip::move);
-    const bool cross = p & pad::kCross, left = p & kLeftB, right = p & kRight;
+    ov_sync(rs, false); // what the cursor is on now
+    // A viewer opened the menu with ✕ a moment ago: a second press already on its way is not a
+    // choice (it would send the quick message under the cursor).
+    const bool too_soon = v.role.viewer() && net::now_us() - ov_opened_us_ < 500000;
+    const bool cross = (p & pad::kCross) && !too_soon, left = p & kLeftB, right = p & kRight;
     if (ov_sel_ < kQuickCells)
     {
         if (!cross)
@@ -291,6 +397,15 @@ void App::input_overlay(std::uint32_t p) noexcept
     case r_mic:
         if (cross || left || right)
         {
+            if (v.role.viewer() && !v.role.talk)
+            {
+                // watching: no mic unless the host lets this viewer talk
+                std::snprintf(note_, sizeof note_, "%s", tr(S::vw_mic_no));
+                note_until_ = net::now_us() + 4000000;
+                ov_note_until_ = note_until_;
+                platform::blip(platform::Blip::bad);
+                break;
+            }
             if (!mic_on_)
             {
                 if (!need_notice(static_cast<int>(notice::Need::voice), Pending::mic))
@@ -357,7 +472,7 @@ void App::input_overlay(std::uint32_t p) noexcept
             log("app: leave from the Room menu");
             leave_game();
         }
-        else if (ov_sel_ >= r_people && ov_sel_ < r_rules)
+        else if (!lost && ov_sel_ >= r_people && ov_sel_ < r_rules)
         {
             // a person: ←/→ volume (10 % steps, 0-200), □ mute (for you only), △ tell the host
             const int id = people[ov_sel_ - r_people].id;
@@ -431,6 +546,16 @@ int App::draw_overlay(Canvas &l, const GuestView &v, std::uint64_t now) noexcept
     int used = 0;
     {
         int x = 40;
+        if (v.role.viewer())
+        {
+            // watching: a small label, always there (no player's seat, no controller in the game)
+            const char *label = tr(S::vw_label);
+            const int w = Canvas::text_width(Font::small, label) + 40;
+            panel(l, x, 34, w, 48, col::panel, 215);
+            l.text(Font::small, x + 20, 34 + (48 - ui::font_height(Font::small)) / 2, label, col::text);
+            x += w + 12;
+            used = 100;
+        }
         Other who[8];
         const int nw = others(rs, who, 8);
         const std::uint32_t heard = fake_.on ? 0u : platform::voice_speaking();
@@ -520,6 +645,26 @@ int App::draw_overlay(Canvas &l, const GuestView &v, std::uint64_t now) noexcept
         }
         yy += 54;
     }
+    // who is in the room: players and, where the room takes them, who watches
+    if (rs.viewers_max > 0 || rs.n_viewers > 0)
+    {
+        std::snprintf(b, sizeof b, tr(S::vw_room_counts), rs.n_players, rs.size > 0 ? rs.size : rs.n_players, rs.n_viewers,
+                      rs.viewers_max > rs.n_viewers ? rs.viewers_max : rs.n_viewers);
+        l.text(Font::small, x + 40, yy - 8, b, col::muted, w - 80);
+        yy += 34;
+        if (rs.n_viewers)
+        {
+            char names[200] = {}, line[260];
+            for (int i = 0; i < rs.n_viewers; ++i)
+            {
+                const std::size_t o = std::strlen(names);
+                std::snprintf(names + o, sizeof names - o, "%s%s", i ? ", " : "", rs.viewers[i].name);
+            }
+            std::snprintf(line, sizeof line, tr(S::vw_names), names);
+            l.text(Font::small, x + 40, yy - 8, line, col::muted, w - 80);
+            yy += 34;
+        }
+    }
     // the host's ready check: "I'm ready" above everything else
     if (ready_pending(rs))
     {
@@ -527,6 +672,27 @@ int App::draw_overlay(Canvas &l, const GuestView &v, std::uint64_t now) noexcept
         std::snprintf(b, sizeof b, tr(S::ov_ready), rs.ready_left_s);
         panel(l, x + 30, yy, w - 60, 52, s ? col::accent : col::panel, 240);
         l.text(Font::body, x + 52, yy + (52 - ui::font_height(Font::body)) / 2, b, s ? col::on_accent : col::text, w - 100);
+        yy += 62;
+    }
+    // watching: "Ask for a seat" in the same place, greyed with why while it can't be pressed
+    else if (const role::SeatRowState seat = seat_state(v); seat.row != role::SeatRow::hidden)
+    {
+        const bool s = ov_sel_ == kOvSeat;
+        const bool on = seat.can_press();
+        const char *why = seat.row == role::SeatRow::asked     ? tr(S::vw_seat_asked)
+                          : seat.row == role::SeatRow::no_seat ? tr(S::vw_seat_none)
+                                                               : nullptr;
+        char wb[96];
+        if (seat.row == role::SeatRow::wait)
+        {
+            std::snprintf(wb, sizeof wb, tr(S::vw_seat_wait), seat.left_s);
+            why = wb;
+        }
+        panel(l, x + 30, yy, w - 60, 52, s ? (on ? col::accent : col::panel_hi) : col::panel, 240);
+        const std::uint32_t tc = s && on ? col::on_accent : on ? col::text : col::muted;
+        l.text(Font::body, x + 52, yy + (52 - ui::font_height(Font::body)) / 2, tr(S::vw_seat_ask), tc, w - 560);
+        if (why)
+            l.text(Font::small, x + w - 470, yy + (52 - ui::font_height(Font::small)) / 2, why, s && on ? col::on_accent : col::muted, 430);
         yy += 62;
     }
     // quick messages: 4 x 4
@@ -605,6 +771,12 @@ int App::draw_overlay(Canvas &l, const GuestView &v, std::uint64_t now) noexcept
     std::snprintf(hint, sizeof hint, "✕ %s   ← → %s   □ %s   △ %s   ○ %s", tr(S::hint_choose), tr(S::hint_volume),
                   tr(S::hint_mute), tr(S::hint_flag), tr(S::hint_close));
     l.text(Font::small, x + 40, y + h - 50, hint, col::muted, w - 80);
+    // what was just refused, in words (a viewer's mic, a line sent too soon)
+    if (ov_note_until_ && net::now_us() < ov_note_until_ && note_[0])
+    {
+        panel(l, x + 30, y + h - 96, w - 60, 40, col::bg, 255);
+        l.text(Font::small, x + 40, y + h - 92, note_, col::warn, w - 80);
+    }
     return ui::kH; // the whole layer is drawn on
 }
 } // namespace play

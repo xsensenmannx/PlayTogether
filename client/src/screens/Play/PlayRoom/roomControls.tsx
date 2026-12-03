@@ -65,6 +65,30 @@ export function VisibilityPicker({
           </label>
         );
       })}
+      {value !== "public" && (
+        <p className="text-xs text-[var(--color-muted)]" data-testid="room-locked-how">
+          {value === "private"
+            ? tr(
+                "room_vis_private_locked",
+                undefined,
+                "In Rooms, a private room shows as a locked card with the game and player count, but no name and no way in.",
+              )
+            : tr(
+                "room_vis_friends_locked",
+                undefined,
+                "Anyone who isn't a friend sees it in Rooms as a locked card with the game and player count, but no name and no way in.",
+              )}
+        </p>
+      )}
+      {value !== "private" && (
+        <p className="text-xs text-[var(--color-muted)]" data-testid="room-friends-how">
+          {tr(
+            "room_friends_how",
+            undefined,
+            "How friends work: when you let someone in from your invite, their device keeps a secret pass from this PS5Upload. Only a device with that pass shows as \"Played with you before\"; a name alone never does, and anyone else has to ask you.",
+          )}
+        </p>
+      )}
     </fieldset>
   );
 }

@@ -7,7 +7,8 @@
 //! the server runs inside the app process). The `windows_subsystem`
 //! console suppression lives on the binary (`main.rs`), not here.
 //!
-//! Listens on 0.0.0.0:19113 by default (set PS5UPLOAD_ENGINE_PORT env var to override). Peers
+//! Listens on 0.0.0.0:19113 by default (set PS5UPLOAD_ENGINE_PORT env var to override, and
+//! PS5UPLOAD_BIND_LOOPBACK=1 for 127.0.0.1 only, as tests that start the binary do). Peers
 //! are gated by the `loopback_guard` middleware: loopback and the IPs in PS5UPLOAD_ALLOW_IP
 //! (comma-separated, for remote clients) reach everything; any other peer only the few routes
 //! `loopback_allows` names. PS5 address defaults to 192.168.137.2 (set PS5_ADDR to override).
@@ -36,10 +37,13 @@ mod collection;
 mod collection_api;
 mod collection_check_api;
 mod collection_tidy_api;
+mod console_automation_api;
 mod console_backup;
 mod console_cleanup_api;
+mod console_download;
 mod console_files_api;
 mod console_move;
+mod console_pad;
 mod console_payload;
 mod console_read;
 mod console_shares_api;
@@ -75,8 +79,11 @@ mod golive_ffmpeg;
 mod helper_copies_api;
 mod helper_mirror;
 mod helper_send;
+mod helper_silence;
 mod helper_stop;
+mod home_restart_api;
 mod host_guard;
+mod https_serve;
 mod icon_cache;
 mod image_browse;
 mod image_build;
@@ -88,14 +95,17 @@ mod join_chat;
 mod join_comms;
 mod join_friends;
 mod join_history;
+mod join_lang;
 mod join_names;
 mod join_net;
 mod join_room;
 mod join_route;
+mod join_test_guest;
 mod join_voice;
 mod link;
 mod link_drops;
 mod link_lz4;
+mod local_access;
 mod local_fs;
 mod log_dedup;
 mod log_levels;
@@ -112,6 +122,8 @@ mod ops;
 mod pad_link;
 mod payload_updates_api;
 mod payloads_api;
+#[cfg(test)]
+mod perf_probe;
 mod pkg_install;
 mod pkg_name_api;
 mod pkg_sidecar;
@@ -127,6 +139,7 @@ mod remote;
 mod remote_download;
 mod remote_pkg;
 mod remove_backport;
+mod room_art;
 mod room_seal;
 mod rp_dev_replay;
 mod rp_diag;
@@ -135,6 +148,7 @@ mod rp_keyboard;
 mod rp_live_ts;
 mod rp_replay;
 mod rp_stream_api;
+mod rp_user_watch;
 mod save_backup;
 mod save_backup_console;
 mod save_backup_pass;
@@ -961,6 +975,8 @@ fn loopback_allows(cfg: &LoopbackGuardConfig, peer: std::net::IpAddr, path: &str
         // A friend joining Play Together (join.rs): the guest page and its socket, which checks
         // the invite or the resume token itself. The rest of /api/join is the host's.
         || path == "/join"
+        // …and its other languages, one small file each (join_lang.rs): exactly those names.
+        || join_lang::is_lang_path(path)
         || path == "/api/join/ws"
         // PS5Upload Play on the host's PS5 (play_app.rs): its socket, which checks the app's
         // token itself and tells an app without one only that the engine is there.
@@ -4171,12 +4187,17 @@ async fn ps5_hw_info(
     Query(q): Query<AddrQuery>,
 ) -> impl IntoResponse {
     let addr = console_addr_or_default(q.addr, &state.default_ps5_addr);
+    let console = addr.clone();
     let r: Result<HwInfo, anyhow::Error> = tokio::task::spawn_blocking(move || hw_info(&addr))
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r);
     match r {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => {
+            // Firmware and model, for a helper_send_silence record (helper_silence.rs).
+            helper_silence::note_hw(&console, &v);
+            (StatusCode::OK, Json(v)).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
     }
 }
@@ -4552,13 +4573,18 @@ async fn ps5_process_list(
     Query(q): Query<AddrQuery>,
 ) -> impl IntoResponse {
     let addr = console_addr_or_default(q.addr, &state.default_ps5_addr);
+    let console = addr.clone();
     let r: Result<ProcessListResult, anyhow::Error> =
         tokio::task::spawn_blocking(move || process_list(&addr))
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r);
     match r {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => {
+            // The other payloads running, for a helper_send_silence record (helper_silence.rs).
+            helper_silence::note_processes(&console, &v);
+            (StatusCode::OK, Json(v)).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
     }
 }
@@ -4570,25 +4596,30 @@ struct HostQuery {
 }
 
 /// GET /api/ps5/elfldr/health?host= — whether the loader on :9021 answers (`healthy`), took
-/// the connection and never answered (`stuck`), or isn't there (`absent`).
+/// the connection and never answered (`stuck`), or isn't there (`absent`). `probed` is false
+/// when the loader was not asked because a helper is being sent or was a moment ago (`reason`).
 async fn ps5_elfldr_health(Query(q): Query<HostQuery>) -> impl IntoResponse {
-    let health = tokio::task::spawn_blocking(move || {
-        elfldr_guard::probe(
-            q.host.trim(),
-            9021,
-            std::time::Duration::from_secs(3),
-            std::time::Duration::from_secs(5),
-        )
-    })
-    .await;
+    let health =
+        tokio::task::spawn_blocking(move || elfldr_guard::health_answer(q.host.trim(), 9021)).await;
     match health {
-        Ok(h) => (StatusCode::OK, Json(serde_json::json!({ "health": h }))).into_response(),
+        Ok(a) => {
+            let health: elfldr_guard::Health = a.health;
+            let probed: bool = a.probed;
+            let reason: Option<&str> = a.reason;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "health": health, "probed": probed, "reason": reason })),
+            )
+                .into_response()
+        }
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
 
 /// POST /api/ps5/elfldr/ensure {host} — swap the console's stock elfldr for the patched one
-/// (see `elfldr_guard`). Needs the helper up.
+/// (see `elfldr_guard`). One that already drops a silent connection is the patched build and is
+/// kept (`current`, reason `already_patched`); telling them apart takes about 15 s. Needs the
+/// helper up.
 async fn ps5_elfldr_ensure(Json(q): Json<HostQuery>) -> impl IntoResponse {
     let r = tokio::task::spawn_blocking(move || elfldr_guard::ensure(q.host.trim())).await;
     match r {
@@ -6427,8 +6458,23 @@ async fn serve_cached_icon(
             icon_response(bytes, &etag)
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no icon").into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "no icon").into_response(),
+        Err(_) => console_unreachable_response(),
     }
+}
+
+/// `503 {ok:false, error:"console_unreachable"}`: the console or its helper did not answer, so
+/// nothing is known. A client must not keep this as a result ("no cover", "no problem"): it is a
+/// moment, and the next try may answer.
+pub(crate) fn console_unreachable_response() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": "console_unreachable",
+            "message": "The PS5 or its helper did not answer. Check that it is on and the helper runs, then try again.",
+        })),
+    )
+        .into_response()
 }
 
 /// The full cover from the console, written to the cache. Ok(Some) = found; Ok(None) = every
@@ -6444,30 +6490,63 @@ async fn fetch_icon(
     identity: String,
     remote_paths: Vec<String>,
 ) -> Result<Option<Vec<u8>>, anyhow::Error> {
-    tokio::task::spawn_blocking(move || {
-        let mut transport_err = None;
-        for p in &remote_paths {
-            match fs_read(&addr, p, 0, 2 * 1024 * 1024) {
-                Ok(bytes) if !bytes.is_empty() => {
-                    icon_cache::put(&addr, kind, &identity, &bytes);
-                    return Ok(Some(bytes));
-                }
-                Ok(_) => {}
-                Err(e) if icon_cache::is_console_said_no(&e) => {}
-                Err(e) => transport_err = Some(e),
+    tokio::task::spawn_blocking(move || fetch_icon_blocking(&addr, kind, &identity, &remote_paths))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|inner| inner)
+}
+
+/// [`fetch_icon`] on the calling (blocking) thread.
+fn fetch_icon_blocking(
+    addr: &str,
+    kind: &str,
+    identity: &str,
+    remote_paths: &[String],
+) -> Result<Option<Vec<u8>>, anyhow::Error> {
+    let mut transport_err = None;
+    for p in remote_paths {
+        match fs_read(addr, p, 0, 2 * 1024 * 1024) {
+            Ok(bytes) if !bytes.is_empty() => {
+                icon_cache::put(addr, kind, identity, &bytes);
+                return Ok(Some(bytes));
             }
+            Ok(_) => {}
+            Err(e) if icon_cache::is_console_said_no(&e) => {}
+            Err(e) => transport_err = Some(e),
         }
-        match transport_err {
-            Some(e) => Err(e),
-            None => {
-                icon_cache::put_missing(&addr, kind, &identity);
-                Ok(None)
-            }
+    }
+    match transport_err {
+        Some(e) => Err(e),
+        None => {
+            icon_cache::put_missing(addr, kind, identity);
+            Ok(None)
         }
-    })
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|inner| inner)
+    }
+}
+
+/// An installed title's full cover on the console at `console`, the very one
+/// `/api/ps5/app-icon` serves: from the artwork cache when it is there, else read from the
+/// console the same way (and cached). None: no cover, or the console could not be asked.
+/// Blocking (disk, and maybe the console).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn app_cover_blocking(console: &str, title_id: &str) -> Option<Vec<u8>> {
+    let b = title_id.as_bytes();
+    if b.len() != 9
+        || !b[..4].iter().all(u8::is_ascii_uppercase)
+        || !b[4..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let addr = console_addr(&consoles_api::resolve(console));
+    match icon_cache::get(&addr, "app", title_id) {
+        icon_cache::Cached::Hit { bytes, .. } => Some(bytes),
+        icon_cache::Cached::KnownMissing => None,
+        icon_cache::Cached::Unknown => {
+            fetch_icon_blocking(&addr, "app", title_id, &app_icon_paths(title_id))
+                .ok()
+                .flatten()
+        }
+    }
 }
 
 /// The sizes a grid may ask an icon route for; any other `size` serves the full cover.
@@ -6558,7 +6637,8 @@ async fn serve_icon_thumbnail(
                 Err(_) => (StatusCode::NOT_FOUND, "no icon").into_response(),
             }
         }
-        _ => (StatusCode::NOT_FOUND, "no icon").into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no icon").into_response(),
+        Err(_) => console_unreachable_response(),
     }
 }
 
@@ -7500,6 +7580,8 @@ async fn ps5_status(
             link_drops::after_status_ok(&console, &json);
             // After an unattended helper send: whether the console restarted on the way.
             helper_send::after_status_ok(&console, &json);
+            // After any helper send: the new helper answered (helper_silence.rs, #1006/#1016).
+            helper_silence::after_status_ok(&console, &json);
             // A helper with the converter gets the zstd runtime it needs (background, once).
             convert_runtime::after_status(console_addr(&console), &json);
             // The console's USB adapter (experimental): what the helper says of it, so
@@ -7519,6 +7601,8 @@ async fn ps5_status(
             link_drops::after_status_failed(&console, &e);
             let power = ps5upload_ava1::console::recent_power(&console);
             helper_send::after_status_failed(&console, power);
+            // After any helper send: whether the console went silent (helper_silence.rs).
+            helper_silence::after_status_failed(&console, power);
             (
                 StatusCode::BAD_GATEWAY,
                 Json(status_failure_body(&e, power)),
@@ -8272,6 +8356,16 @@ fn link_stall_verdict<T>(
     }
 }
 
+/// Refuses a transfer whose source on this computer macOS keeps behind its folder-access
+/// dialog, or has refused (#1022, local_access.rs): 403 with the sentence that says which
+/// folder and what to do, instead of a transfer that waits with nothing said.
+async fn source_access_refusal(paths: Vec<String>) -> Option<axum::response::Response> {
+    local_access::check_sources_async(paths)
+        .await
+        .err()
+        .map(|msg| json_err(StatusCode::FORBIDDEN, msg).into_response())
+}
+
 /// POST /api/transfer/file
 async fn transfer_file_handler(
     State(state): State<AppState>,
@@ -8280,6 +8374,10 @@ async fn transfer_file_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.src.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
@@ -8511,6 +8609,10 @@ async fn transfer_dir_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.src_dir.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
@@ -9197,6 +9299,10 @@ async fn transfer_zip_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.zip_path.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
@@ -9836,6 +9942,7 @@ async fn profile_np_state_handler(Json(req): Json<ProfileNpReq>) -> impl IntoRes
         return missing_console_addr();
     };
     let (slot, uid) = (req.slot, req.uid);
+    let seen_addr = addr.clone();
     let r = tokio::task::spawn_blocking(move || {
         ps5upload_core::profile::profile_np_state(&addr, slot, uid)
     })
@@ -9843,7 +9950,11 @@ async fn profile_np_state_handler(Json(req): Json<ProfileNpReq>) -> impl IntoRes
     .map_err(anyhow::Error::from)
     .and_then(|r| r);
     match r {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => {
+            // What Play's sign-in step reads, in the log when it changes (#971, #990).
+            rp_diag::np_state_seen(&seen_addr, &v);
+            (StatusCode::OK, Json(v)).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
     }
 }
@@ -10826,6 +10937,10 @@ async fn transfer_7z_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.archive_path.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
@@ -11113,6 +11228,10 @@ async fn transfer_tar_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.archive_path.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
@@ -11362,6 +11481,10 @@ async fn transfer_rar_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.archive_path.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
@@ -11992,6 +12115,12 @@ async fn transfer_file_list_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) =
+        source_access_refusal(req.files.iter().map(|f| f.src.clone()).collect()).await
+    {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
@@ -12736,8 +12865,13 @@ async fn transfer_dir_diff_preview_handler(
     State(state): State<AppState>,
     Json(req): Json<TransferDirReconcileReq>,
 ) -> impl IntoResponse {
-    let addr = req.addr.unwrap_or_else(|| state.default_ps5_addr.clone());
-    let mgmt = console_addr(&addr);
+    // Named, as for every other upload route (and through the same resolver, so a console's
+    // name or id works here as it does there): never "whichever console is the default".
+    let _ = &state;
+    let Some(addr) = required_console_addr(req.addr.clone()) else {
+        return missing_console_addr().into_response();
+    };
+    let mgmt = addr.clone();
     let src_path = std::path::PathBuf::from(&req.src_dir);
     let dest_root = req.dest_root.clone();
     let excludes = req.excludes.clone();
@@ -12820,7 +12954,14 @@ async fn transfer_dir_reconcile_handler(
     State(state): State<AppState>,
     Json(req): Json<TransferDirReconcileReq>,
 ) -> impl IntoResponse {
-    let addr = req.addr.unwrap_or_else(|| state.default_ps5_addr.clone());
+    let _ = &state;
+    let Some(addr) = required_console_addr(req.addr.clone()) else {
+        return missing_console_addr().into_response();
+    };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.src_dir.clone()]).await {
+        return refusal;
+    }
     let skip = match req.mode.as_deref().unwrap_or("fast") {
         "fast" => "fast",
         "safe" => "safe",
@@ -13030,6 +13171,13 @@ async fn ps5_port_check(Query(q): Query<PortCheckQuery>) -> impl IntoResponse {
             StatusCode::OK,
             Json(serde_json::json!({ "open": true, "error": null, "via": via })),
         ),
+        // #1006: the loader of a console being sent a helper (or a minute after) is not
+        // connected to. Answered as the app's own port check answers it: not looked at, not
+        // closed (`checked: false`), so nothing reads it as "no loader".
+        Ok((Err(e), via)) if e == ps5upload_core::loader_gate::NOT_CHECKED => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "open": true, "checked": false, "error": e, "via": via })),
+        ),
         Ok((Err(e), via)) => (
             StatusCode::OK,
             Json(serde_json::json!({ "open": false, "error": e, "via": via })),
@@ -13112,6 +13260,9 @@ async fn engine_version() -> impl IntoResponse {
                 .ok()
                 .map(|a| a.trim().to_string())
                 .filter(|a| !a.is_empty()),
+            // The web UI over HTTPS (https_serve.rs): its port and the certificate's SHA-256, for
+            // the "Open the secure version" link and Settings. `null` when it is off.
+            "https": https_serve::info(),
         })),
     )
 }
@@ -13477,6 +13628,41 @@ fn spawn_drain_ceiling() {
     });
 }
 
+/// How long a stopping engine waits for its resumable image builds to save where they are.
+/// Inside [`DRAIN_CEILING`], which ends the process whatever is still going.
+const SAVE_AT_STOP: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// What a stopping engine does about its running jobs: waits, at most `limit`, for the
+/// resumable image builds that are writing (`saving` says how many) to make what they wrote
+/// durable and save a checkpoint there. Answers how many had not by then.
+///
+/// It does not wait for jobs to finish. A conversion can take hours more, and the engine has
+/// let its port go by now: nothing could show the job or stop it, the app's next engine would
+/// know nothing of it, and that engine clears unfinished outputs it does not know as leftovers
+/// (or goes on from the same checkpoint, writing the same file). Nor does it cancel them: a
+/// cancelled build removes its partial output, which is exactly what must be kept. So a build
+/// that can be gone on from saves its place and stops, and the others end with the process, as
+/// they do when it is killed. The engine never outlives its parent by more than the drain.
+fn save_running_builds(limit: std::time::Duration, saving: impl Fn() -> usize) -> usize {
+    let end = std::time::Instant::now() + limit;
+    loop {
+        let left = saving();
+        if left == 0 || std::time::Instant::now() >= end {
+            return left;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The jobs running now.
+fn running_job_count(jobs: &Mutex<HashMap<Uuid, JobState>>) -> usize {
+    jobs.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|j| matches!(j, JobState::Running { .. }))
+        .count()
+}
+
 /// Print to stderr without panicking. `eprintln!` panics when stderr is a closed pipe, which is
 /// exactly the state a dead desktop parent leaves behind (it was reading our stderr): the
 /// parent-watch thread died on its first message and the engine lived on, holding its port.
@@ -13527,7 +13713,7 @@ fn spawn_parent_watcher() {
         // printed from here on may be able to stop this thread.
         trigger_shutdown();
         stderr_quiet(&format!(
-            "[engine] {why}; draining in-flight requests then exiting"
+            "[engine] {why}; finishing open requests and saving resumable builds, then exiting"
         ));
         // Belt-and-braces watchdog: if axum's graceful-shutdown drain takes
         // longer than 10 seconds (e.g. a stuck pkg-host range read), hard-exit
@@ -13563,6 +13749,9 @@ pub struct EngineConfig {
     /// from `PS5UPLOAD_ALLOW_IP` (comma-separated IPs or CIDR ranges). Lets
     /// remote desktop clients reach the `/api/*` surface when self-hosting.
     pub allow_ips: Vec<AllowRule>,
+    /// Also serve over HTTPS on this port (`PS5UPLOAD_HTTPS`, `PS5UPLOAD_HTTPS_PORT`; see
+    /// https_serve.rs). `None`: plain HTTP alone.
+    pub https_port: Option<u16>,
 }
 
 /// Core server entry. Builds the router, binds, and serves until
@@ -13653,7 +13842,14 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
     usbnet_engine::boot();
     // Every new session says who this engine is, whatever opened it (Devices showed a phone
     // that had only checked the console's status as an app from before 8.0.0).
-    ps5upload_ava1::pool::on_new_session(mesh_api::greet);
+    // At home, also put this device on the PS5's Tailscale list (tailnet_api::list_me_at_home).
+    ps5upload_ava1::pool::on_new_session(|console| {
+        mesh_api::greet(console);
+        tailnet_api::list_me_at_home(console);
+    });
+    // A console the router starts sending another way (home to Tailscale or back): the AVA1
+    // pool lets go of what it learnt the old way (#1055).
+    ps5upload_core::route::on_change(|host| ps5upload_ava1::pool::pool().route_changed(host));
     // Renamed variables: the old name is read once with a deprecation line. Archives stream
     // (nothing is staged or held back to inflate), so both settings are accepted and reported
     // but change nothing.
@@ -13766,6 +13962,7 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
     }
 
     let state_jobs_for_presence = state.jobs.clone();
+    let jobs_at_stop = state.jobs.clone();
     let sweep_installs = pkg_state.clone();
     let (app, mcp_state) = build_app_and_mcp(
         state,
@@ -13832,6 +14029,15 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
     // middleware. Without this, axum hands handlers a generic ConnectInfo
     // and the middleware would have to fall back to header-based source
     // detection (less reliable, easier to spoof from a hostile LAN peer).
+    // The same router over HTTPS when asked (https_serve.rs); it stops with the HTTP server.
+    let (https_stop, https_stop_rx) = tokio::sync::watch::channel(false);
+    if let Some(port) = cfg.https_port {
+        let https_bind = match bind.rsplit_once(':') {
+            Some((host, _)) => format!("{host}:{port}"),
+            None => format!("0.0.0.0:{port}"),
+        };
+        tokio::spawn(https_serve::start(https_bind, app.clone(), https_stop_rx));
+    }
     let served = if cfg.exit_on_error {
         axum::serve(
             no_delay(listener),
@@ -13839,24 +14045,52 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
         )
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            let _ = https_stop.send(true);
+            // Ports this engine holds open on the router (Play Rooms over the internet) are
+            // given back now, while the connections drain.
+            tokio::spawn(join_net::nat::release_all());
             // An open MCP subscription would hold the drain up for as long as its client stays.
             mcp_state.begin_shutdown();
             spawn_drain_ceiling();
+            // This process is on its way out, and the jobs it runs end with it. A resumable
+            // image build saves where it is first (see `save_running_builds`).
+            ps5upload_convert_core::image_build::save_and_stop();
         })
         .await
     } else {
         serve_rebindable(&bind, listener, app, async move {
             shutdown_signal().await;
+            let _ = https_stop.send(true);
+            tokio::spawn(join_net::nat::release_all());
             mcp_state.begin_shutdown();
         })
         .await
     };
+    // Whatever is still held on the router goes before the process does (nothing held: at once).
+    join_net::nat::release_all().await;
+    let running = running_job_count(&jobs_at_stop);
+    if cfg.exit_on_error {
+        let unsaved = tokio::task::spawn_blocking(|| {
+            save_running_builds(SAVE_AT_STOP, ps5upload_convert_core::image_build::saving)
+        })
+        .await
+        .unwrap_or(0);
+        if running > 0 {
+            stderr_quiet(&format!(
+                "[ps5upload-engine] stopped with {running} job(s) running ({unsaved} image build(s) not saved to the last byte)"
+            ));
+        }
+    }
     ps5upload_core::events::emit(
         ps5upload_core::events::Cat::System,
         ps5upload_core::events::Level::Info,
         "engine_stop",
         None,
-        "engine stopped",
+        &if running == 0 {
+            "engine stopped".to_string()
+        } else {
+            format!("engine stopped with {running} job(s) running")
+        },
     );
     event_journal::flush_now();
     if let Err(e) = served {
@@ -13906,6 +14140,7 @@ fn build_app_and_mcp(
     let jobs_installs = pkg_state.clone();
     let helper_stop_installs = pkg_state.clone();
     let helper_uninstall_installs = pkg_state.clone();
+    let home_restart_installs = pkg_state.clone();
     let eject_installs = pkg_state.clone();
     let browser_payload_installs = pkg_state.clone();
     let health_fix_installs = pkg_state.clone();
@@ -14050,6 +14285,8 @@ fn build_app_and_mcp(
         .route("/api/fpkg/inspect", post(fpkg_api::fpkg_inspect_handler))
         .route("/api/fpkg/build", post(fpkg_api::fpkg_build_handler))
         .route("/api/fpkg/delete", post(fpkg_api::fpkg_delete_handler))
+        .route("/api/fpkg/finish", post(fpkg_api::fpkg_finish_handler))
+        .route("/api/fpkg/unchecked", get(fpkg_api::fpkg_unchecked_handler))
         .route("/api/fpkg/ampr-emu", post(ampr_emu_api::ampr_emu_handler))
         .route(
             "/api/fpkg/zstd-runtime",
@@ -14342,6 +14579,7 @@ fn build_app_and_mcp(
         .route("/api/ps5/fs/move", post(ps5_fs_move))
         .route("/api/ps5/fs/unpack", post(ps5_fs_unpack))
         .route("/api/ps5/fs/extract", post(ps5_fs_extract))
+        .route("/api/ps5/fs/download-url", post(console_download::handler))
         .route("/api/ps5/dump", post(app_dump_api::dump))
         .route("/api/ps5/fs/copy", post(ps5_fs_copy))
         .route("/api/ps5/fs/op-status", get(ps5_fs_op_status))
@@ -14477,6 +14715,7 @@ fn build_app_and_mcp(
         .route("/api/ps5/fs/read-preview", post(ps5_fs_read_preview))
         .route("/api/ps5/process/list", get(ps5_process_list))
         .route("/api/ps5/elfldr/health", get(ps5_elfldr_health))
+        .route("/api/ps5/helper-silence", get(helper_silence::route))
         .route("/api/ampr/trace", get(ampr_trace::status))
         .route("/api/ampr/trace/start", post(ampr_trace::start))
         .route("/api/ampr/trace/stop", post(ampr_trace::stop))
@@ -14535,6 +14774,16 @@ fn build_app_and_mcp(
                       Query(confirm): Query<together_guard::ConfirmQuery>,
                       Json(req): Json<HelperUninstallReq>| {
                     ps5_helper_uninstall(helper_uninstall_installs.clone(), headers, confirm, req)
+                },
+            ),
+        )
+        .route(
+            "/api/ps5/home/restart",
+            post(
+                move |headers: HeaderMap,
+                      Query(confirm): Query<together_guard::ConfirmQuery>,
+                      Json(req): Json<home_restart_api::HomeRestartReq>| {
+                    home_restart_api::restart(home_restart_installs.clone(), headers, confirm, req)
                 },
             ),
         )
@@ -14616,6 +14865,7 @@ fn build_app_and_mcp(
         .route("/api/pad/ws", get(pad_link::ws))
         // Play Together (#641): guests as Players 2-4 (join.rs).
         .route("/join", get(join::page))
+        .route("/join/lang/{name}", get(join_lang::file))
         .route("/api/join/ws", get(join::ws))
         .route("/api/join/relay", get(join::relay))
         .route("/api/join/bridge", get(join::bridge))
@@ -14624,7 +14874,16 @@ fn build_app_and_mcp(
         // and what the host and an agent read about each guest's way.
         .route("/api/join/probe", get(join_route::probe))
         .route("/api/join/routes", get(join::routes))
+        // The connection check for internet play (join_net/netcheck.rs): read-only.
+        .route("/api/join/netcheck", get(join_net::netcheck::route))
         .route("/api/join", get(join::get_state))
+        // A test guest this engine runs for a local script or agent (join_test_guest.rs).
+        .route(
+            "/api/join/test-guest",
+            get(join_test_guest::status).post(join_test_guest::start),
+        )
+        .route("/api/join/test-guest/act", post(join_test_guest::act))
+        .route("/api/join/test-guest/stop", post(join_test_guest::stop))
         .route("/api/join/open", post(join::open))
         .route("/api/join/close", post(join::close))
         .route("/api/join/invite", post(join::invite))
@@ -14633,6 +14892,8 @@ fn build_app_and_mcp(
         .route("/api/join/room", post(join::room))
         .route("/api/join/unblock", post(join::unblock))
         .route("/api/join/seat", post(join::seat))
+        // Play Rooms viewers: pause or resume one, let one talk (join_room_api.rs).
+        .route("/api/join/viewer", post(join::viewer_set))
         // Play Rooms: the ready check, and Recent players (the host's only, join_history.rs).
         .route("/api/join/ready", post(join::ready))
         .route("/api/join/history", get(join_history::get))
@@ -14640,6 +14901,7 @@ fn build_app_and_mcp(
         .route("/api/join/preview", get(join::preview))
         .route("/api/join/rooms", get(join::rooms_proxy))
         .route("/api/join/rooms/status", get(join::rooms_status_proxy))
+        .route("/api/join/rooms/art", get(join::rooms_art_proxy))
         .route(
             "/api/join/rooms/{id}/preview",
             get(join::rooms_preview_proxy),
@@ -14774,6 +15036,7 @@ fn build_app_and_mcp(
         .merge(browser_payload::router(browser_payload_installs))
         .merge(payloads_api::router())
         .merge(console_tools_api::router())
+        .merge(console_automation_api::router())
         .route("/api/remote/test", post(remote::api::test_form_handler))
         .route("/api/remote/list", post(remote::api::list_dir_handler))
         .route(
@@ -15264,6 +15527,21 @@ pub use mcp::stdio::run_cli as run_mcp_bridge;
 pub use convert_cli::run_cli as run_convert_cli;
 pub const CLI_USAGE: &str = convert_cli::USAGE;
 
+/// Set to `1` and the engine listens on this computer only (127.0.0.1), with play discovery
+/// off as it follows that address. For tests and dev runs that start the engine binary: a
+/// listener on every interface makes the macOS firewall ask about each new test build.
+const BIND_LOOPBACK_ENV: &str = "PS5UPLOAD_BIND_LOOPBACK";
+
+/// The address the engine binary listens on: every interface (the PS5, phones and other
+/// computers reach it there), or loopback only when [`BIND_LOOPBACK_ENV`] is `1`.
+fn cli_bind(port: u16, loopback_only: Option<&std::ffi::OsStr>) -> String {
+    let host = match loopback_only.and_then(|v| v.to_str()).map(str::trim) {
+        Some("1") => "127.0.0.1",
+        _ => "0.0.0.0",
+    };
+    format!("{host}:{port}")
+}
+
 pub async fn run_cli() {
     install_panic_logger();
     // `PS5UPLOAD_ENGINE_PORT` matches the name the desktop client sets
@@ -15282,10 +15560,11 @@ pub async fn run_cli() {
     // log, rather than only after the first failed install.
     if pkg_install::bridged_container_without_pkg_host_ip() {
         eprintln!(
-            "[ps5upload-engine] WARNING: running in a container with bridge networking and no \
-             PS5UPLOAD_PKG_HOST_IP. Stream installs will fail: the PS5 would be told to fetch \
-             from the container's internal address. Use host networking (--network host), or \
-             set PS5UPLOAD_PKG_HOST_IP to this host's LAN IP."
+            "[ps5upload-engine] WARNING: running in a container that sees only its own address \
+             (bridge networking, or Docker Desktop on a Mac or Windows, even with host \
+             networking) and no PS5UPLOAD_PKG_HOST_IP. Stream installs and invite links would \
+             use an address the PS5 and other devices cannot reach. Set PS5UPLOAD_PKG_HOST_IP \
+             to this computer's LAN address (on Linux, host networking also works)."
         );
     }
     // A mounted folder the engine's user cannot write (or read) fails later as a vague error in
@@ -15327,11 +15606,12 @@ pub async fn run_cli() {
     // (exit_on_error = true), so the returned Result is only `Ok(())`
     // on normal graceful shutdown.
     let _ = run(EngineConfig {
-        bind: format!("0.0.0.0:{port}"),
+        bind: cli_bind(port, std::env::var_os(BIND_LOOPBACK_ENV).as_deref()),
         ps5_addr,
         parent_watch: true,
         exit_on_error: true,
         allow_ips,
+        https_port: https_serve::port_from_env(port),
     })
     .await;
 }
@@ -15349,6 +15629,7 @@ pub async fn serve_in_process(bind: &str, ps5_addr: String) -> anyhow::Result<()
         parent_watch: false,
         exit_on_error: false,
         allow_ips: Vec::new(),
+        https_port: None,
     })
     .await
 }
@@ -15584,6 +15865,12 @@ mod loopback_guard_tests {
         let c = cfg(&[]);
         assert!(loopback_allows(&c, ip("192.168.1.30"), "/join"));
         assert!(loopback_allows(&c, ip("192.168.1.30"), "/api/join/ws"));
+        // Its other languages (join_lang.rs), and nothing else under /join/.
+        assert!(loopback_allows(
+            &c,
+            ip("192.168.1.30"),
+            "/join/lang/de.json"
+        ));
         assert!(loopback_allows(&c, ip("100.101.2.3"), "/api/join/signal"));
         assert!(loopback_allows(&c, ip("100.101.2.3"), "/api/join/probe"));
         assert!(loopback_allows(&c, ip("192.168.1.30"), "/api/join/preview"));
@@ -15600,6 +15887,7 @@ mod loopback_guard_tests {
             "/api/join/room",
             "/api/join/rooms",
             "/api/join/seat",
+            "/api/join/viewer",
             "/api/join/unblock",
             "/api/join/ready",
             "/api/join/history",
@@ -15612,6 +15900,7 @@ mod loopback_guard_tests {
             "/api/join/voice",
             "/api/join/relay",
             "/api/join/routes",
+            "/api/join/netcheck",
             "/api/join/probe/x",
             "/api/join/ws/x",
             "/api/join/wsx",
@@ -15620,6 +15909,9 @@ mod loopback_guard_tests {
             "/join/../api/join/open",
             "/joinx",
             "/join/x",
+            "/join/lang/",
+            "/join/lang/x.json",
+            "/join/lang/../../api/join/open",
         ] {
             assert!(!loopback_allows(&c, ip("192.168.1.30"), p), "{p}");
         }
@@ -15670,6 +15962,26 @@ mod loopback_guard_tests {
             ip("127.0.0.1"),
             "/api/play/app/pair_confirm"
         ));
+    }
+
+    #[test]
+    fn the_engine_binary_listens_on_every_interface_unless_told_loopback() {
+        use std::ffi::OsStr;
+        // The product default: unset (or anything but 1) keeps every interface.
+        assert_eq!(super::cli_bind(19113, None), "0.0.0.0:19113");
+        assert_eq!(
+            super::cli_bind(19113, Some(OsStr::new(""))),
+            "0.0.0.0:19113"
+        );
+        assert_eq!(
+            super::cli_bind(19113, Some(OsStr::new("0"))),
+            "0.0.0.0:19113"
+        );
+        assert_eq!(
+            super::cli_bind(8080, Some(OsStr::new("1"))),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(super::BIND_LOOPBACK_ENV, "PS5UPLOAD_BIND_LOOPBACK");
     }
 
     #[test]
@@ -17715,6 +18027,42 @@ mod no_delay_tests {
     }
 }
 
+#[cfg(test)]
+mod stop_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A stopping engine waits for its resumable builds to save, and no longer than its limit:
+    /// it must never stay behind for a job.
+    #[test]
+    fn a_stopping_engine_waits_for_saves_but_never_past_its_limit() {
+        // Nothing writing: at once.
+        let t = Instant::now();
+        assert_eq!(super::save_running_builds(Duration::from_secs(5), || 0), 0);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // Two builds that save after a moment: waited for.
+        let asked = AtomicUsize::new(0);
+        let left = super::save_running_builds(Duration::from_secs(5), || {
+            2usize.saturating_sub(asked.fetch_add(1, Ordering::Relaxed) / 3)
+        });
+        assert_eq!(left, 0);
+        assert!(asked.load(Ordering::Relaxed) >= 7);
+        // One that never does (a disk that hangs): given up on at the limit.
+        let t = Instant::now();
+        assert_eq!(
+            super::save_running_builds(Duration::from_millis(200), || 1),
+            1
+        );
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(200) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+        // The whole stop stays inside the ceiling that ends the process.
+        assert!(super::SAVE_AT_STOP < super::DRAIN_CEILING);
+    }
+}
+
 // Test scratch paths removed when the test process exits (engine/test-support/test_tmp.rs).
 #[cfg(test)]
 #[path = "../../../test-support/test_tmp.rs"]
@@ -17727,4 +18075,36 @@ pub(crate) fn test_scratch(path: std::path::PathBuf) -> std::path::PathBuf {
     return test_tmp::remove_at_exit(path);
     #[cfg(not(test))]
     path
+}
+
+#[cfg(test)]
+mod icon_unreachable_tests {
+    use super::*;
+
+    /// A console whose helper does not answer is "can't reach it" (503), never "this game has no
+    /// cover" (404): the app then tries again instead of showing the glyph, and nothing is kept.
+    #[tokio::test]
+    async fn an_unreachable_console_is_not_a_missing_cover() {
+        // Nothing listens on port 9 here: every read is refused at once.
+        let addr = "127.0.0.1:9".to_string();
+        for thumb in [None, Some(256)] {
+            let r = serve_cached_icon(
+                addr.clone(),
+                "app",
+                "PPSA99901".into(),
+                app_icon_paths("PPSA99901"),
+                None,
+                thumb,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{thumb:?}");
+            let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["error"], "console_unreachable");
+        }
+        assert!(matches!(
+            icon_cache::get(&addr, "app", "PPSA99901"),
+            icon_cache::Cached::Unknown
+        ));
+    }
 }

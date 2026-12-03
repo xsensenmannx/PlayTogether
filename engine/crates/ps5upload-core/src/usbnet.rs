@@ -30,7 +30,31 @@ pub enum Op {
         mask: String,
         gateway: String,
     },
+    /// Large packets (experimental, off unless turned on), kept on the console: a 9000-byte MTU
+    /// and the chip's receive checksums. The helper starts the adapter again for it.
+    Large(bool),
+    /// Receive tuning (experimental, #986), kept on the console: one of [`TUNE_OPS`] (16K packets
+    /// or 9000, the receive path as before or pipelined, the receive transfer size). The helper
+    /// starts the adapter again for it.
+    Tune(&'static str),
 }
+
+/// The receive tuning ops the helper takes (`payload/include/usbnet.h`), each the whole request.
+/// `rx_kib_0` is automatic (128 KiB on the RTL8157/8159 since 13.0.22), `rx_kib_48` the old size
+/// chosen by hand; `rx_deep` / `rx_normal` is "Maximum speed" (more receive buffers, #986).
+pub const TUNE_OPS: [&str; 11] = [
+    "mtu_16k",
+    "mtu_9000",
+    "rx_classic",
+    "rx_pipelined",
+    "rx_kib_0",
+    "rx_kib_48",
+    "rx_kib_64",
+    "rx_kib_96",
+    "rx_kib_128",
+    "rx_deep",
+    "rx_normal",
+];
 
 /// A dotted IPv4 address the helper takes: four plain numbers, no leading zeros, no spaces
 /// (`usbnet_ipv4_ok` in the helper).
@@ -54,6 +78,8 @@ impl Op {
             "" | "status" => Op::Status,
             "enable" => Op::Enable,
             "disable" => Op::Disable,
+            "large_on" => Op::Large(true),
+            "large_off" => Op::Large(false),
             "address" => {
                 let (ip, mask, gateway) = (ip.trim(), mask.trim(), gateway.trim());
                 if !ip.is_empty() {
@@ -72,7 +98,10 @@ impl Op {
                     gateway: gateway.to_string(),
                 }
             }
-            other => bail!("unknown op {other:?}"),
+            other => match TUNE_OPS.iter().find(|o| **o == other) {
+                Some(o) => Op::Tune(o),
+                None => bail!("unknown op {other:?}"),
+            },
         })
     }
 
@@ -87,6 +116,8 @@ pub fn request_body(op: &Op) -> Value {
         Op::Status => json!({ "op": "status" }),
         Op::Enable => json!({ "op": "enable" }),
         Op::Disable => json!({ "op": "disable" }),
+        Op::Large(on) => json!({ "op": if *on { "large_on" } else { "large_off" } }),
+        Op::Tune(op) => json!({ "op": op }),
         Op::Address { ip, .. } if ip.is_empty() => json!({ "op": "address", "ip": "" }),
         Op::Address { ip, mask, gateway } => {
             let mut b = json!({ "op": "address", "ip": ip });
@@ -179,9 +210,258 @@ pub fn from_status(status: &Value) -> Seen {
     brief_fields(status, "link_mbps", chip).map_or(Seen::NotServing, Seen::Serving)
 }
 
+/// How the adapter's packets are set up and counted (large packets, experimental), as the
+/// helper last said: what a bug report needs to tell the two modes apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Packets {
+    /// The adapter's MTU (1500, or 9000 with large packets; 0 while it does not run).
+    pub mtu: u64,
+    /// The setting (`None`: node.status's brief does not carry it).
+    pub wanted: Option<bool>,
+    /// Large packets are in use.
+    pub active: bool,
+    /// Why they are not in use although asked for ("" otherwise).
+    pub error: String,
+    /// Received frames dropped as too large, frames whose checksum the chip had checked, and
+    /// frames verified in software (`None`: the brief does not carry them).
+    pub counts: Option<[u64; 3]>,
+    /// Where the adapter's last busy stretch spent its time, in the daemon's own figures
+    /// (`payload/usbnet/perf.h`: shares of the receive thread and the forward, USB transfers):
+    /// its numeric members only. `None` before a busy stretch, and from an older helper (#986).
+    pub perf: Option<Value>,
+    /// The receive path (#986): the tuning setting and what the running adapter has (its mode,
+    /// transfer size, buffers, large-frame pool, and why something asked for is not in use).
+    /// `None` from a helper older than receive tuning.
+    pub receive: Option<Value>,
+}
+
+/// The status's receive tuning, by name: the setting's three choices, the adapter's mode and
+/// sizes, and the helper's own fixed reasons. Nothing else of the status reaches a report.
+fn receive_fields(status: &Value) -> Option<Value> {
+    let t = status.get("tuning")?.as_object()?;
+    let b = |k: &str| t.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let n = |k: &str| status.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let text = |k: &str| {
+        status
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect::<String>()
+    };
+    Some(json!({
+        "tuning": {
+            "mtu16k": b("mtu16k"),
+            "classic": b("classic"),
+            "rx_kib": t.get("rx_kib").and_then(Value::as_u64).unwrap_or(0),
+            "deep": b("deep"),
+        },
+        "rx_deep": status.get("rx_deep").and_then(Value::as_bool).unwrap_or(false),
+        "rx_depth": n("rx_depth"),
+        "rx_mode": text("rx_mode"),
+        "rx_kib": n("rx_kib"),
+        "rx_buffers": n("rx_buffers"),
+        "big_buffers": n("big_buffers"),
+        "rx_whole": n("rx_whole"),
+        "rx_chained": n("rx_chained"),
+        "rx_why": text("rx_why"),
+        "mtu_why": text("mtu_why"),
+    }))
+}
+
+/// Whether the adapter's last busy stretch says the PC sent small frames on a large-packet lane
+/// (`perf.small_frames`, #986): its Jumbo Packet setting is likely off.
+pub fn small_frames(p: &Packets) -> bool {
+    p.perf
+        .as_ref()
+        .and_then(|v| v.get("small_frames"))
+        .and_then(Value::as_u64)
+        == Some(1)
+}
+
+/// The status's `perf` object, numbers only: nothing else of it reaches a bug report.
+fn perf_numbers(v: Option<&Value>) -> Option<Value> {
+    let o = v?.as_object()?;
+    let kept: serde_json::Map<String, Value> = o
+        .iter()
+        .filter(|(k, v)| {
+            v.is_number()
+                && k.len() <= 32
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!kept.is_empty()).then_some(Value::Object(kept))
+}
+
+/// The `usbnet` method's answer. `None` from a helper older than large packets (no `mtu`).
+pub fn packets_from_status(status: &Value) -> Option<Packets> {
+    let n = |k: &str| status.get(k).and_then(Value::as_u64).unwrap_or(0);
+    Some(Packets {
+        mtu: status.get("mtu")?.as_u64()?,
+        wanted: status.get("large_packets").and_then(Value::as_bool),
+        active: status.get("large_active").and_then(Value::as_bool) == Some(true),
+        error: status
+            .get("large_error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        counts: Some([n("rx_too_large"), n("rx_csum_chip"), n("rx_csum_soft")]),
+        perf: perf_numbers(status.get("perf")),
+        receive: receive_fields(status),
+    })
+}
+
+/// node.status's brief (`mtu`, `large`), while the adapter serves. `None` otherwise, and from a
+/// helper older than large packets.
+pub fn packets_from_node_status(status: &Value) -> Option<Packets> {
+    let b = status.get("usbnet")?;
+    Some(Packets {
+        mtu: b.get("mtu")?.as_u64()?,
+        active: b.get("large").and_then(Value::as_bool) == Some(true),
+        ..Packets::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_packets_ops_and_what_the_helper_says_of_them() {
+        assert_eq!(Op::parse("large_on", "", "", "").unwrap(), Op::Large(true));
+        assert_eq!(
+            Op::parse("large_off", "", "", "").unwrap(),
+            Op::Large(false)
+        );
+        assert!(Op::Large(false).mutates());
+        assert_eq!(request_body(&Op::Large(true)), json!({ "op": "large_on" }));
+        assert_eq!(
+            request_body(&Op::Large(false)),
+            json!({ "op": "large_off" })
+        );
+        // An older helper says nothing of packets.
+        assert_eq!(
+            packets_from_status(&json!({ "ok": true, "state": "ready" })),
+            None
+        );
+        assert_eq!(
+            packets_from_node_status(&json!({ "usbnet": { "ip": "10.0.0.7" } })),
+            None
+        );
+        assert_eq!(packets_from_node_status(&json!({ "usbnet": null })), None);
+        assert_eq!(
+            packets_from_status(&json!({
+                "mtu": 9000, "large_packets": true, "large_active": true, "large_error": "",
+                "rx_too_large": 2, "rx_csum_chip": 700, "rx_csum_soft": 31,
+            })),
+            Some(Packets {
+                mtu: 9000,
+                wanted: Some(true),
+                active: true,
+                error: String::new(),
+                counts: Some([2, 700, 31]),
+                perf: None,
+                receive: None,
+            })
+        );
+        // Where the last busy stretch's time went: numbers only, whatever else the object holds.
+        let p = packets_from_status(&json!({
+            "mtu": 1500, "perf": { "secs": 60, "rx_mb_s": 221.5, "rx_lwip_pct": 41.0,
+                "where": "/data/x", "nested": { "a": 1 }, "Odd Key": 3 },
+        }))
+        .unwrap();
+        assert_eq!(
+            p.perf,
+            Some(json!({ "secs": 60, "rx_mb_s": 221.5, "rx_lwip_pct": 41.0 }))
+        );
+        for none in [json!(null), json!({}), json!({ "a": "text" }), json!([1])] {
+            let p = packets_from_status(&json!({ "mtu": 1500, "perf": none })).unwrap();
+            assert_eq!(p.perf, None);
+        }
+        // Asked for and not in use: the helper says why, and the MTU is the usual one.
+        let fell_back = packets_from_status(&json!({
+            "mtu": 1500, "large_packets": true, "large_active": false,
+            "large_error": "the adapter did not take the large packet sizes",
+        }))
+        .unwrap();
+        assert_eq!((fell_back.mtu, fell_back.active), (1500, false));
+        assert_eq!(
+            fell_back.error,
+            "the adapter did not take the large packet sizes"
+        );
+        assert_eq!(
+            packets_from_node_status(
+                &json!({ "usbnet": { "ip": "10.0.0.7", "mtu": 9000, "large": true } })
+            ),
+            Some(Packets {
+                mtu: 9000,
+                active: true,
+                ..Packets::default()
+            })
+        );
+    }
+
+    #[test]
+    fn receive_tuning_ops_and_what_the_helper_says_of_them() {
+        for op in TUNE_OPS {
+            let parsed = Op::parse(op, "", "", "").unwrap();
+            assert_eq!(parsed, Op::Tune(op));
+            assert!(parsed.mutates());
+            assert_eq!(request_body(&parsed), json!({ "op": op }));
+        }
+        assert!(Op::parse("rx_kib_100", "", "", "").is_err());
+        assert!(Op::parse("mtu_16000", "", "", "").is_err());
+        // An older helper: no receive tuning in its status.
+        let old = packets_from_status(&json!({ "mtu": 9000 })).unwrap();
+        assert_eq!(old.receive, None);
+        assert!(!small_frames(&old));
+        let p = packets_from_status(&json!({
+            "mtu": 16362, "large_packets": true, "large_active": true,
+            "tuning": { "mtu16k": true, "classic": false, "rx_kib": 128 },
+            "rx_mode": "pipelined", "rx_kib": 48, "rx_buffers": 32, "big_buffers": 254,
+            "rx_whole": 1000, "rx_chained": 3,
+            "rx_why": "the console's USB layer did not take the larger receive transfers", "mtu_why": "",
+            "perf": { "secs": 60, "frame_avg": 1514, "small_frames": 1, "lanes": 3 },
+            "ip": "10.0.0.7",
+        }))
+        .unwrap();
+        let r = p.receive.as_ref().unwrap();
+        assert_eq!(
+            r["tuning"],
+            json!({ "mtu16k": true, "classic": false, "rx_kib": 128, "deep": false })
+        );
+        assert_eq!(
+            (r["rx_deep"].as_bool(), r["rx_depth"].as_u64()),
+            (Some(false), Some(0))
+        );
+        // "Maximum speed" (13.0.22): the setting and whether the adapter runs with it.
+        let deep = packets_from_status(&json!({
+            "mtu": 9000, "tuning": { "mtu16k": false, "classic": false, "rx_kib": 0, "deep": true },
+            "rx_mode": "pipelined", "rx_kib": 128, "rx_buffers": 32, "rx_deep": true, "rx_depth": 16,
+        }))
+        .unwrap();
+        let d = deep.receive.as_ref().unwrap();
+        assert_eq!(d["tuning"]["deep"], true);
+        assert_eq!(
+            (d["rx_deep"].as_bool(), d["rx_depth"].as_u64()),
+            (Some(true), Some(16))
+        );
+        assert!(Op::parse("rx_kib_32", "", "", "").is_err());
+        assert_eq!(r["rx_mode"], "pipelined");
+        assert_eq!(
+            (r["rx_kib"].as_u64(), r["rx_buffers"].as_u64()),
+            (Some(48), Some(32))
+        );
+        assert_eq!(r["big_buffers"], 254);
+        assert!(r["rx_why"].as_str().unwrap().contains("did not take"));
+        // Only the named fields: never the adapter's address.
+        assert!(r.get("ip").is_none());
+        assert!(small_frames(&p));
+        assert_eq!(p.perf.as_ref().unwrap()["lanes"], 3);
+    }
 
     #[test]
     fn ops_parse_and_bodies() {

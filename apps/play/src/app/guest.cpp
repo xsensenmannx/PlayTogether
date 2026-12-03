@@ -3,6 +3,7 @@
 #include "guest.hpp"
 
 #include "../core/json.hpp"
+#include "../core/thread.hpp"
 #include "../core/voice.hpp"
 #include "../net/seal.hpp"
 #include "log.hpp"
@@ -27,7 +28,7 @@ void copy(char *dst, std::size_t cap, const char *src) noexcept
 } // namespace
 
 Guest::Guest(GuestSinks &sinks, std::uint8_t *msg_buf, std::size_t msg_cap) noexcept
-    : sinks_{sinks}, ws_{msg_buf, msg_cap}
+    : sinks_{sinks}, ws_{msg_buf, msg_cap}, msg_cap_{msg_cap}
 {
     pthread_mutex_init(&lock_, nullptr);
     pthread_mutex_init(&route_lock_, nullptr);
@@ -55,17 +56,20 @@ bool Guest::start(const char *addr, std::uint16_t port, const char *code, const 
     stop_ = leave_ = nudge_ = false;
     joined_ = raw_pad_ = false;
     released_ = false;
+    watching_ = may_talk_ = false;
     have_offset_ = false;
     switch_to_ = -1;
     last_skipped_ = -1;
     lost_tries_ = 0;
     bridge_why_[0] = 0;
+    rtc_why_[0] = 0;
     pthread_mutex_lock(&lock_);
     view_ = GuestView{};
     std::snprintf(view_.engine, sizeof view_.engine, "%s:%u", addr, static_cast<unsigned>(port));
+    view_.asked_watch = extras_.viewer && !extras_.no_media && !extras_.group[0] && !extras_.resume[0];
     pthread_mutex_unlock(&lock_);
     running_ = true;
-    if (pthread_create(&thread_, nullptr, entry, this) != 0)
+    if (start_thread(&thread_, entry, this) != 0)
     {
         running_ = false;
         return false;
@@ -107,9 +111,49 @@ void Guest::set_phase(GuestView::Phase p, const char *why) noexcept
     log("guest: phase %d%s%s", static_cast<int>(p), why && *why ? " why " : "", why ? why : "");
 }
 
+// What may go up the socket in this guest's role (core/role.hpp): every sender asks here first.
+bool Guest::may(role::Up what) const noexcept
+{
+    role::State s;
+    s.role = watching_.load() ? role::Role::viewer : role::Role::player;
+    s.talk = may_talk_.load();
+    return role::may_send(s, what);
+}
+
+// The role the engine said (joined, the status, a move by the host, a pause): kept for the
+// screen, and for the senders at once - the controller stops with the message that says "viewer".
+void Guest::take_role(const proto::GuestEvent &e) noexcept
+{
+    role::Said m;
+    m.role = e.role_word;
+    m.player = e.player;
+    m.has_viewer = e.has_viewer;
+    m.paused = e.v_paused;
+    m.why = e.v_why;
+    m.talk = e.v_talk;
+    pthread_mutex_lock(&lock_);
+    const std::uint32_t rev = view_.role.rev;
+    const bool was_viewer = view_.role.viewer();
+    role::apply(view_.role, m);
+    const role::State now = view_.role;
+    if (now.known)
+        view_.player = now.player;
+    // a seat given, or moved to watching: the last ask for a seat is over
+    if (now.viewer() != was_viewer)
+        role::seat_reset(view_.seat);
+    else if (now.viewer() && e.has_asked_seat)
+        role::seat_status(view_.seat, e.v_asked_seat, net::now_us());
+    pthread_mutex_unlock(&lock_);
+    watching_ = now.viewer();
+    may_talk_ = now.viewer() && now.talk;
+    if (now.rev != rev)
+        log("guest: role %s (player %d, paused %d %s, note %d)", now.viewer() ? "viewer" : "player", now.player,
+            now.paused, now.why, static_cast<int>(now.note));
+}
+
 bool Guest::send_pad(const proto::PadState &s) noexcept
 {
-    if (!joined_.load() || released_.load())
+    if (!joined_.load() || released_.load() || !may(role::Up::pad))
         return false;
     std::uint8_t f[proto::kPadFrameMax];
     const std::size_t n = proto::pad_frame(f, sizeof f, pad_seq_.fetch_add(1), s, raw_pad_.load());
@@ -136,13 +180,19 @@ bool Guest::connect_and_hello(bool resume) noexcept
         return false;
     }
     char hello[768];
-    make_hello(hello, sizeof hello, resume, -1);
+    // (a knock over the hub was answered with the token: the hello resumes with it)
+    make_hello(hello, sizeof hello, resume || token_[0], -1);
     if (!ws_.send_text(hello))
     {
         ws_.close();
         return false;
     }
-    log("guest: hello sent (%s, %s)", resume ? "resume" : code_[0] ? "code" : "nearby", addr_);
+    log("guest: hello sent (%s, %s)",
+        resume       ? "resume"
+        : token_[0]  ? "let in" // a knock the host answered: the hello carries its token
+        : code_[0]   ? "code"
+                     : "nearby",
+        addr_);
     return true;
 }
 
@@ -156,7 +206,7 @@ std::size_t Guest::make_hello(char *out, std::size_t cap, bool resume, int way) 
     x.invite = extras_.invite;
     // Play again through this home's PS5Upload: the host's engine takes no pass from an internet
     // room, so the last internet invite's key asks there (the pass still goes with it).
-    if (!extras_.invite[0] && extras_.bridge_invite[0] && route_is_bridge(way))
+    if (!extras_.invite[0] && extras_.bridge_invite[0] && (route_is_bridge(way) || route_is_rtc(way)))
         x.invite = extras_.bridge_invite;
     x.again = extras_.again;
     x.remember = extras_.remember;
@@ -167,6 +217,7 @@ std::size_t Guest::make_hello(char *out, std::size_t cap, bool resume, int way) 
     x.rooms = true;
     x.no_media = extras_.no_media;
     x.group = extras_.group;
+    x.viewer = extras_.viewer;
     if (extras_.no_media)
         x.remember = false, x.inbox_room = x.inbox_hub = nullptr;
     return proto::hello_ex(out, cap, code_, resume ? token_ : nullptr, name_, caps, x);
@@ -193,6 +244,32 @@ void Guest::run() noexcept
             if (!ever_joined)
             {
                 const char *e = ws_.error();
+                if (rtc_why_[0] && route_is_rtc(-1))
+                {
+                    // This app's own way across the internet: on a failure of this network's
+                    // side (a strict router, UDP blocked), this home's PS5Upload when there is one.
+                    char failed_why[24];
+                    std::snprintf(failed_why, sizeof failed_why, "%s", rtc_why_);
+                    if (route_rtc_fallback() >= 0)
+                    {
+                        log("route: the internet from this PS5 failed (%s); trying this home's PS5Upload", failed_why);
+                        continue;
+                    }
+                    if (!std::strncmp(failed_why, "knock_", 6))
+                    {
+                        set_phase(GuestView::refused, failed_why + 6);
+                        break;
+                    }
+                    if (!std::strcmp(failed_why, "password"))
+                    {
+                        set_phase(GuestView::password, "");
+                        break;
+                    }
+                    char why[24];
+                    std::snprintf(why, sizeof why, "rtc_%s", failed_why);
+                    set_phase(GuestView::failed, why);
+                    break;
+                }
                 if (bridge_why_[0] && route_is_bridge(-1))
                 {
                     // A knock from Rooms that the host answered no (or a wrong password): the
@@ -232,6 +309,8 @@ void Guest::run() noexcept
             continue;
         }
         std::uint64_t last_ping = 0;
+        Quiet quiet;
+        quiet.start(ws_.bytes_in(), net::now_us());
         for (;;)
         {
             if (leave_.load())
@@ -262,12 +341,25 @@ void Guest::run() noexcept
                 if (p == GuestView::joined && !ever_joined)
                     ever_joined = true;
             }
-            else if (got == net::WsClient::Got::closed)
+            // In the game and not a byte from the host's engine for a long while (it says something
+            // every second): the computer went away without a word. The same as a socket that
+            // closed: back with the token, on another way when there is one.
+            bool dropped = got == net::WsClient::Got::closed;
+            if (!dropped && quiet.gone(ws_.bytes_in(), net::now_us(), quiet_ms_.load() * 1000ull) && joined_.load())
+            {
+                log("guest: nothing from the host for %u s; coming back", quiet_ms_.load() / 1000);
+                ws_.close();
+                dropped = true;
+            }
+            if (dropped)
             {
                 // A change of way in flight: the engine moved the seat to its socket. Taken over
                 // when it is confirmed; else the resume path below (never the end of the game).
                 if (route_settle())
+                {
+                    quiet.start(ws_.bytes_in(), net::now_us());
                     continue;
+                }
                 break;
             }
             const std::uint64_t now = net::now_us();
@@ -286,7 +378,8 @@ void Guest::run() noexcept
                 std::snprintf(m, sizeof m, "{\"stats\":{%s%s}}", st, rs);
                 ws_.send_text(m);
             }
-            if (joined_.load() && sinks_.wants_keyframe() && key_ask_.take(now))
+            // (a viewer never asks: the engine sends them the next keyframe by itself)
+            if (joined_.load() && may(role::Up::keyframe) && sinks_.wants_keyframe() && key_ask_.take(now))
                 ws_.send_text("{\"keyframe\":true}");
             route_tick(now);
         }
@@ -394,7 +487,7 @@ bool Guest::send_notice(int version) noexcept
 
 bool Guest::release() noexcept
 {
-    if (!joined_.load() || !ws_.send_text("{\"release\":1}"))
+    if (!joined_.load() || !may(role::Up::release) || !ws_.send_text("{\"release\":1}"))
         return false;
     released_ = true;
     return true;
@@ -403,7 +496,19 @@ bool Guest::release() noexcept
 bool Guest::send_ready() noexcept
 {
     // The host's ready check: this player is ready (one who released has no place to answer for).
-    return joined_.load() && !released_.load() && ws_.send_text("{\"ready\":true}");
+    return joined_.load() && !released_.load() && may(role::Up::ready) && ws_.send_text("{\"ready\":true}");
+}
+
+bool Guest::ask_seat() noexcept
+{
+    // Only a viewer asks, and only an engine that named the role takes it (one from before
+    // viewers has no such message). The engine answers {"seat_ask": …} (handle_text).
+    pthread_mutex_lock(&lock_);
+    const bool ok = view_.engine_viewers && view_.role.known && view_.role.viewer();
+    pthread_mutex_unlock(&lock_);
+    char m[24];
+    const std::size_t n = proto::seat_ask(m, sizeof m);
+    return ok && n && joined_.load() && watching_.load() && ws_.send_text(m);
 }
 
 bool Guest::send_flag(int sid) noexcept
@@ -487,14 +592,15 @@ bool Guest::send_text(const char *text) noexcept
 bool Guest::send_mic(const char *state) noexcept
 {
     char m[48];
-    return joined_.load() && voice::mic_message(m, sizeof m, state) && ws_.send_text(m);
+    // (a viewer's mic only when the host lets them talk)
+    return joined_.load() && may(role::Up::mic) && voice::mic_message(m, sizeof m, state) && ws_.send_text(m);
 }
 
 bool Guest::send_voice(std::uint16_t seq, std::uint8_t level, const std::uint8_t *opus, std::size_t len) noexcept
 {
     std::uint8_t f[4 + voice::kMaxOpus];
     const std::size_t n = voice::up_frame(f, sizeof f, seq, level, opus, len);
-    if (!joined_.load() || !n || !ws_.send(ws::kBinary, f, n))
+    if (!joined_.load() || !may(role::Up::voice) || !n || !ws_.send(ws::kBinary, f, n))
         return false;
     pthread_mutex_lock(&lock_);
     ++view_.voice_out;
@@ -592,9 +698,24 @@ void Guest::handle_text(const char *t, std::size_t n) noexcept
         if (e.lobby[0])
             copy(view_.lobby, sizeof view_.lobby, e.lobby);
         copy(view_.token, sizeof view_.token, token_);
+        view_.engine_viewers = e.cap_viewers || e.role_word[0] != 0;
+        const bool watch_unknown = view_.asked_watch && !view_.engine_viewers;
         pthread_mutex_unlock(&lock_);
+        if (watch_unknown)
+        {
+            // Asked to watch (a code, or a hand-off from the phone), and the host's engine is
+            // from before viewers: it gave a player's seat. Leave before the controller could
+            // reach the game, and say why.
+            ws_.send_text("{\"leave\":1}");
+            log("guest: asked to watch, and the host's engine has no viewers: leaving");
+            set_phase(GuestView::refused, "watch_old");
+            break;
+        }
         host_restarting_ = false;
-        log("guest: joined as player %d (hevc %d, engine reads caps %d)", e.player, e.hevc, e.caps_known);
+        // Before the first pad frame could go: a viewer's controller never reaches the game.
+        take_role(e);
+        log("guest: joined as %s %d (hevc %d, engine reads caps %d)", watching_.load() ? "a viewer, player" : "player",
+            e.player, e.hevc, e.caps_known);
         sinks_.begin(e.hevc);
         joined_ = true;
         set_phase(GuestView::joined, "");
@@ -608,10 +729,25 @@ void Guest::handle_text(const char *t, std::size_t n) noexcept
         set_phase(token_[0] && !std::strcmp(e.why, "expired") ? GuestView::ended : GuestView::refused,
                   token_[0] && !std::strcmp(e.why, "expired") ? "lost" : e.why);
         break;
+    case proto::GuestEvent::role:
+    case proto::GuestEvent::viewer:
+        // The host moved this guest between a seat and watching, or a viewer's picture is
+        // paused or back: on this same socket, nothing to reconnect.
+        take_role(e);
+        break;
+    case proto::GuestEvent::seat_ask:
+        // the host's engine answered this viewer's ask for a seat
+        pthread_mutex_lock(&lock_);
+        role::seat_answer(view_.seat, e.sa_ok, e.sa_shown_s, e.sa_why, e.sa_retry_s, net::now_us());
+        pthread_mutex_unlock(&lock_);
+        log("guest: seat ask answered %s (%s, shown %d s, retry %d s)", e.sa_ok ? "ok" : "no", e.sa_why, e.sa_shown_s,
+            e.sa_retry_s);
+        break;
     case proto::GuestEvent::status:
         route_status(t, n);
+        take_role(e); // every second: a move or a pause whose own message was missed
         pthread_mutex_lock(&lock_);
-        view_.player = e.player ? e.player : view_.player;
+        view_.player = e.player || view_.role.viewer() ? e.player : view_.player;
         view_.rtt_ms = e.rtt_ms;
         copy(view_.host, sizeof view_.host, e.host);
         copy(view_.plays_as, sizeof view_.plays_as, e.plays_as);

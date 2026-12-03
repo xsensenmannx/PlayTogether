@@ -1,5 +1,6 @@
 //! Remote Play: `rp_session`, `rp_start`, `rp_stop`, `rp_settings`, `rp_passcode`, `rp_keyboard`,
-//! `rp_frame`, `rp_input`, `rp_input_release`, `rp_controller`, `rp_pair_attempts`. The routes and what they promise are in
+//! `rp_frame`, `rp_input`, `rp_input_release`, `rp_controller`, `rp_pair_attempts` (`rp_sequence`
+//! and `rp_wait` are in rp_auto.rs). The routes and what they promise are in
 //! `AUTOMATION.md`.
 //!
 //! A session id guards every route: the routes refuse a session that is not the one running, so
@@ -273,7 +274,8 @@ pub(super) fn tools() -> Vec<ToolDef> {
             description: "What Remote Play sends the PS5's controller, for the running session \
                           (or the last one, `running` false): each controller's last state \
                           (`page` is the app's, with `from` saying which controllers it reads, \
-                          their mapping and reader, and the inputs in use; `phone N`, `guest`, \
+                          their mapping, reader, how many axes and buttons each reports and any \
+                          axis left out for resting at an end, and the inputs in use; `phone N`, `guest`, \
                           `automation`), buttons by name, `l2`/`r2` 0-255 and sticks, the \
                           trigger peaks since the session started, and `triggers_analog` (false: \
                           only 0 or 255 ever came, the triggers act as buttons). `sent` is all \
@@ -487,6 +489,14 @@ async fn frame(ctx: ToolCtx, args: Args) -> ToolResult {
             answer,
         ));
     };
+    // Kept small, so rp_wait can compare with this picture by its id.
+    let kept = super::rp_auto::Frame {
+        meta: answer,
+        image_base64: image,
+        mime_type: "image/jpeg",
+    };
+    super::rp_auto::remember(session, &kept);
+    let (answer, image) = (kept.meta, kept.image_base64);
     let number = |name: &str| answer.get(name).and_then(Value::as_u64).unwrap_or(0);
     let format = answer
         .get("format")

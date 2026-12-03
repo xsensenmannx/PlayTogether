@@ -15,6 +15,7 @@ fn reset(dir: Option<PathBuf>) {
     *TEST_DIR.lock().unwrap() = dir;
     *HUB.lock().unwrap() = None;
     TEST_KEYS.lock().unwrap().clear();
+    TEST_IN_CONTAINER.store(false, Ordering::Relaxed);
 }
 
 /// The console at `addr` has the AVA1 key `key` (as if this engine pinned it there).
@@ -809,20 +810,20 @@ fn a_grant_is_renewed_while_handed_and_works_once_for_its_console() {
     assert_ne!(g, other);
     // From another console: refused, and used up all the same.
     assert_eq!(
-        h.take_grant(&other, "192.168.1.50", None, t),
+        h.take_grant(&other, Some("192.168.1.50"), None, t),
         Err(GrantErr::WrongConsole)
     );
     assert_eq!(
-        h.take_grant(&other, "192.168.1.60", None, t),
+        h.take_grant(&other, Some("192.168.1.60"), None, t),
         Err(GrantErr::Unknown)
     );
     // Its own console, after the first TTL (it was renewed): works, once.
     assert_eq!(
-        h.take_grant(&g, "192.168.1.50", None, near_end),
+        h.take_grant(&g, Some("192.168.1.50"), None, near_end),
         Ok("192.168.1.50".to_string())
     );
     assert_eq!(
-        h.take_grant(&g, "192.168.1.50", None, near_end),
+        h.take_grant(&g, Some("192.168.1.50"), None, near_end),
         Err(GrantErr::Unknown)
     );
     // Past its time: expired (and gone).
@@ -830,22 +831,22 @@ fn a_grant_is_renewed_while_handed_and_works_once_for_its_console() {
     assert_ne!(g3, g);
     let past = t + GRANT_TTL + Duration::from_secs(1);
     assert_eq!(
-        h.take_grant(&g3, "192.168.1.50", None, past),
+        h.take_grant(&g3, Some("192.168.1.50"), None, past),
         Err(GrantErr::Expired)
     );
     // The same console at another address (its tailnet one: the same AVA1 key) is it.
     let (g4, _) = h.grant_for("192.168.1.50", Some(KEY_A.into()), t).unwrap();
     assert_eq!(
-        h.take_grant(&g4, "100.64.0.9", Some(KEY_A), t),
+        h.take_grant(&g4, Some("100.64.0.9"), Some(KEY_A), t),
         Ok("192.168.1.50".to_string())
     );
     let (g5, _) = h.grant_for("192.168.1.50", Some(KEY_A.into()), t).unwrap();
     assert_eq!(
-        h.take_grant(&g5, "100.64.0.9", Some(KEY_B), t),
+        h.take_grant(&g5, Some("100.64.0.9"), Some(KEY_B), t),
         Err(GrantErr::WrongConsole)
     );
     assert_eq!(
-        h.take_grant("x".repeat(43).as_str(), "192.168.1.50", None, t),
+        h.take_grant("x".repeat(43).as_str(), Some("192.168.1.50"), None, t),
         Err(GrantErr::Unknown)
     );
 }
@@ -918,7 +919,7 @@ fn the_helper_is_handed_a_grant_only_for_a_console_on_the_list() {
     assert!(with_hub(|h| h.grant_due("10.0.0.7", t + GRANT_RENEW)));
     // The app on that console redeems it (from the hub's side).
     assert_eq!(
-        with_hub(|h| h.take_grant(&grant, "10.0.0.7", None, t)),
+        with_hub(|h| h.take_grant(&grant, Some("10.0.0.7"), None, t)),
         Ok("10.0.0.7".into())
     );
     // A helper too old for play.grant: noted, not asked again for a while, and a new session
@@ -972,5 +973,432 @@ async fn an_app_with_its_helpers_grant_is_paired_without_a_code() {
     let mut both = connect_hello(&url, json!({"token": "ab".repeat(32), "grant": g3})).await;
     let first = next_with(&mut both, "paired").await;
     assert!(first["paired"]["token"].is_string());
+    reset(None);
+}
+
+// ── An engine in a container (Docker Desktop: every app looks like loopback) ─────────────────────
+
+#[test]
+fn only_the_containers_own_translated_addresses_hide_the_console() {
+    let gw: Option<IpAddr> = Some("172.17.0.1".parse().unwrap());
+    let hides = |ip: &str| nat_address(ip.parse().unwrap(), gw);
+    // Loopback (Docker Desktop's host networking), its VM, the bridge's gateway, mapped or not.
+    assert!(hides("127.0.0.1"));
+    assert!(hides("::1"));
+    assert!(hides("192.168.65.1"));
+    assert!(hides("192.168.65.254"));
+    assert!(hides("::ffff:192.168.65.3"));
+    assert!(hides("172.17.0.1"));
+    // A console's real LAN address is its own, even in a container.
+    assert!(!hides("192.168.1.50"));
+    assert!(!hides("192.168.66.1"));
+    assert!(!hides("172.17.0.5"));
+    assert!(!hides("10.0.0.7"));
+    assert!(!nat_address("192.168.1.50".parse().unwrap(), None));
+    // Outside a container nothing hides it (this computer's own loopback included).
+    let _turn = TURN.blocking_lock();
+    reset(None);
+    assert!(!container_nat_peer("127.0.0.1".parse().unwrap()));
+    assert!(!container_nat_peer("192.168.65.1".parse().unwrap()));
+}
+
+#[test]
+fn the_containers_gateway_is_read_from_the_route_table() {
+    let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                 eth0\t0011AC00\t00000000\t0001\t0\t0\t0\t0000FFFF\n\
+                 eth0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\n";
+    assert_eq!(default_gateway(table), Some("172.17.0.1".parse().unwrap()));
+    assert_eq!(default_gateway("Iface\tDestination\tGateway\n"), None);
+    assert_eq!(default_gateway("h\neth0\t00000000\t00000000\t0001\n"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_a_container_the_helpers_grant_says_which_console_and_a_claim_does_not() {
+    let _turn = TURN.lock().await;
+    reset(None);
+    TEST_IN_CONTAINER.store(true, Ordering::Relaxed);
+    let url = serve().await;
+    // The PS5 at 192.168.1.50 reaches the engine as 127.0.0.1 (Docker Desktop): its helper's
+    // grant pairs that console, not the address it seems to come from (before: wrong_console).
+    let (g, _) = with_hub(|h| h.grant_for("192.168.1.50", None, Instant::now())).unwrap();
+    let mut app = connect_hello(&url, json!({"grant": g, "app_id": APP_ID})).await;
+    let token = next_with(&mut app, "paired").await["paired"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let d = next_with(&mut app, "doc").await;
+    assert_eq!(d["doc"]["paired"], true);
+    assert_eq!(d["doc"]["console"]["addr"], "192.168.1.50");
+    let a = with_hub(|h| h.store().check(&token).cloned()).unwrap();
+    assert_eq!(a.console, "192.168.1.50");
+    assert!(!with_hub(|h| h
+        .store()
+        .apps
+        .iter()
+        .any(|a| a.console == "127.0.0.1")));
+    // Its token, from the same translated address, acts on its own console.
+    let mut again = connect_hello(&url, json!({"token": token, "app_id": APP_ID})).await;
+    let d = next_with(&mut again, "doc").await;
+    assert_eq!(d["doc"]["paired"], true);
+    assert_eq!(d["doc"]["console"]["addr"], "192.168.1.50");
+
+    // Anything else from there gets nothing: a made-up grant, a made-up token, and a hello that
+    // names a console (the app's word is never taken for which console it is).
+    let mut forged = connect_hello(
+        &url,
+        json!({"grant": "x".repeat(43), "console": "192.168.1.50", "addr": "192.168.1.50"}),
+    )
+    .await;
+    assert_eq!(
+        next_with(&mut forged, "auth").await,
+        json!({"auth": "grant_invalid", "why": "unknown"})
+    );
+    let d = next_with(&mut forged, "doc").await;
+    assert_eq!(d["doc"]["paired"], false);
+    assert_eq!(d["doc"]["address_hidden"], true);
+    assert!(d["doc"].get("console").is_none());
+    let mut bad_token = connect_hello(&url, json!({"token": "ab".repeat(32)})).await;
+    assert_eq!(
+        next_with(&mut bad_token, "auth").await,
+        json!({"auth": "invalid"})
+    );
+    // No code either: it would pair whatever console the address names.
+    send(&mut forged, json!({"pair": {}, "req": 7})).await;
+    assert_eq!(
+        next_with(&mut forged, "done").await,
+        json!({"done": "pair", "ok": false, "error": "address_hidden", "req": 7})
+    );
+    assert!(with_hub(|h| h.pairing.pending.is_empty()));
+    // Still just one pairing, the real one.
+    assert_eq!(with_hub(|h| h.store().apps.len()), 1);
+    // A pairing an older engine made for the translated address itself names no console: its
+    // token stops working, so the app pairs again through its helper.
+    let old = paired_earlier("127.0.0.1", None, None);
+    let mut stale = connect_hello(&url, json!({"token": old})).await;
+    assert_eq!(
+        next_with(&mut stale, "auth").await,
+        json!({"auth": "invalid"})
+    );
+    assert_eq!(next_with(&mut stale, "doc").await["doc"]["paired"], false);
+    reset(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outside_a_container_the_address_still_decides() {
+    let _turn = TURN.lock().await;
+    reset(None);
+    let url = serve().await;
+    // The same grant for 192.168.1.50 from 127.0.0.1 with the engine not in a container: the
+    // app is not on that console, as before.
+    let (g, _) = with_hub(|h| h.grant_for("192.168.1.50", None, Instant::now())).unwrap();
+    let mut app = connect_hello(&url, json!({"grant": g})).await;
+    assert_eq!(
+        next_with(&mut app, "auth").await,
+        json!({"auth": "grant_invalid", "why": "wrong_console"})
+    );
+    let d = next_with(&mut app, "doc").await;
+    assert!(d["doc"].get("address_hidden").is_none());
+    // A token paired on 192.168.1.50 does not act from another address (here: 127.0.0.1).
+    let token = paired_earlier("192.168.1.50", None, None);
+    let mut other = connect_hello(&url, json!({"token": token})).await;
+    assert_eq!(
+        next_with(&mut other, "auth").await,
+        json!({"auth": "other_console"})
+    );
+    // A code still pairs the address it comes from.
+    let (_app, _token) = paired_app(&url).await;
+    reset(None);
+}
+
+// ── Hosting from the couch (`host`) ──────────────────────────────────────────────────────────────
+
+/// A helper that is there and has guest controllers, for `open_party` (nothing else is asked).
+struct HelperHere;
+
+impl crate::join::link::Port for HelperHere {
+    fn open(
+        &self,
+        _host: &str,
+        _slot: u8,
+        _token: &str,
+        _bind: Option<ps5upload_core::vpad::Bind>,
+    ) -> anyhow::Result<Option<ps5upload_core::vpad::Opened>> {
+        Ok(None)
+    }
+    fn states(
+        &self,
+        _host: &str,
+        _items: &[ps5upload_core::vpad::StateItem],
+    ) -> anyhow::Result<Option<ps5upload_core::vpad::Ack>> {
+        Ok(None)
+    }
+    fn hb(
+        &self,
+        _host: &str,
+        _slot: u8,
+        _token: &str,
+        _live: bool,
+    ) -> anyhow::Result<Option<ps5upload_core::vpad::Ack>> {
+        Ok(None)
+    }
+    fn close(
+        &self,
+        _host: &str,
+        _slot: u8,
+        _token: &str,
+    ) -> anyhow::Result<Option<ps5upload_core::vpad::Ack>> {
+        Ok(None)
+    }
+    fn output(
+        &self,
+        _host: &str,
+        _slot: u8,
+    ) -> anyhow::Result<Option<ps5upload_core::vpad::Output>> {
+        Ok(None)
+    }
+    fn status(&self, _host: &str) -> anyhow::Result<Option<Value>> {
+        Ok(Some(json!({"ok": true})))
+    }
+}
+
+fn helper_here(console: &str, on: bool) {
+    let mut g = crate::join::link::TEST_PORTS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if on {
+        m.insert(host_key(console), std::sync::Arc::new(HelperHere));
+    } else {
+        m.remove(&host_key(console));
+    }
+}
+
+/// This console paired for Remote Play here as `name` (with keys good enough to start).
+fn rp_pair(console: &str, name: &str) {
+    crate::consoles_api::remember_pairing(
+        console,
+        &ps5upload_core::rp_regist::PairResult {
+            regist_key: "31613262336334640000000000000000".into(),
+            rp_key: "ffeeddccbbaa99887766554433221100".into(),
+            user_name: name.into(),
+            account_id_b64: "QUFBQUFBQUE=".into(),
+            ..Default::default()
+        },
+    );
+}
+
+/// The answer to intent `req`, skipping the status pushed meanwhile.
+async fn answer(app: &mut App, req: u64) -> Value {
+    loop {
+        let r = next_with(app, "done").await;
+        if r["req"] == req {
+            return r;
+        }
+    }
+}
+
+/// The next `hosting` step for intent `req`.
+async fn hosting(app: &mut App, req: u64) -> Value {
+    loop {
+        let h = next_with(app, "hosting").await;
+        if h["hosting"]["req"] == req {
+            return h["hosting"].clone();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosting_from_the_couch_is_refused_in_plain_words_before_anything_starts() {
+    let _turn = TURN.lock().await;
+    let _live = crate::rp_stream_api::LIVE_TEST_LOCK.lock().await;
+    reset(None);
+    let console = "127.0.0.1";
+    crate::consoles_api::test_forget_keys(console);
+    crate::join::test_close_party(console);
+    let url = serve().await;
+    let (mut app, _token) = paired_app(&url).await;
+    // The status says this engine takes it, and which PS5 users Remote Play is paired as.
+    let d = next_with(&mut app, "doc").await;
+    assert_eq!(d["doc"]["remote_play"]["host"], true, "{d}");
+    assert_eq!(d["doc"]["remote_play"]["users"], json!([]), "{d}");
+
+    // Settings that are not the room's: nothing starts.
+    send(&mut app, json!({"host": {"set": "public"}, "req": 1})).await;
+    assert_eq!(answer(&mut app, 1).await["error"], "set");
+    send(&mut app, json!({"host": {"set": {"size": 900}}, "req": 2})).await;
+    assert_eq!(answer(&mut app, 2).await["error"], "set");
+    send(&mut app, json!({"host": {"user": 5}, "req": 3})).await;
+    assert_eq!(answer(&mut app, 3).await["error"], "user");
+    // Remote Play not paired with this console here: the start route's own word.
+    send(&mut app, json!({"host": {"set": {"viewers": 1}}, "req": 4})).await;
+    let r = answer(&mut app, 4).await;
+    assert_eq!(
+        (&r["ok"], &r["error"]),
+        (&false.into(), &"no_credentials".into()),
+        "{r}"
+    );
+    assert!(crate::rp_stream_api::live_session(console).is_none());
+
+    // Paired now (as Bob): the status lists Bob as the user Start uses.
+    rp_pair(console, "Bob");
+    let mut users = Value::Null;
+    for _ in 0..30 {
+        send(&mut app, json!({"ping": 1})).await;
+        let d = next_with(&mut app, "doc").await;
+        users = d["doc"]["remote_play"]["users"].clone();
+        if users != json!([]) {
+            break;
+        }
+    }
+    assert_eq!(users, json!([{"name": "Bob", "chosen": true}]));
+    // A user this console is not paired as.
+    send(&mut app, json!({"host": {"user": "Carol"}, "req": 5})).await;
+    assert_eq!(answer(&mut app, 5).await["error"], "no_such_user");
+    // Remote Play busy with another console.
+    {
+        let _other = crate::rp_stream_api::test_live::Session::start("10.0.0.50");
+        send(&mut app, json!({"host": {}, "req": 6})).await;
+        assert_eq!(answer(&mut app, 6).await["error"], "busy_other");
+    }
+    // Streaming this console already, as someone else than the user asked for.
+    {
+        let _here = crate::rp_stream_api::test_live::Session::start(console);
+        send(&mut app, json!({"host": {"user": "Bob"}, "req": 7})).await;
+        assert_eq!(answer(&mut app, 7).await["error"], "busy_user");
+    }
+    // Every refusal gave the console back: nothing is left "starting".
+    assert!(with_hub(|h| h.hosting.is_empty()));
+    assert_eq!(crate::join::app_view(console, false)["open"], false);
+    crate::consoles_api::test_forget_keys(console);
+    reset(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosting_from_the_couch_starts_the_stream_and_opens_the_room_with_its_settings() {
+    let _turn = TURN.lock().await;
+    let _live = crate::rp_stream_api::LIVE_TEST_LOCK.lock().await;
+    reset(None);
+    let console = "127.0.0.1";
+    crate::join::test_close_party(console);
+    rp_pair(console, "Bob");
+    helper_here(console, true);
+    let before = crate::join::settings().max_players;
+    let url = serve().await;
+    let (mut app, _token) = paired_app(&url).await;
+    // The session already running here (nothing in a test reaches a console): joined, not
+    // started again, so its picture stays as it was.
+    let s = crate::rp_stream_api::test_live::Session::start(console);
+    send(
+        &mut app,
+        json!({"host": {"set": {"visibility": "private", "size": 3, "viewers": 2,
+            "password": "hunter22"}}, "req": 11}),
+    )
+    .await;
+    let r = answer(&mut app, 11).await;
+    assert_eq!(
+        (&r["ok"], &r["stage"], &r["started"]),
+        (&true.into(), &"starting".into(), &false.into()),
+        "{r}"
+    );
+    assert!(
+        !s.picture_off(),
+        "a session that ran already keeps its picture"
+    );
+    // Only one at a time per console.
+    send(&mut app, json!({"host": {}, "req": 12})).await;
+    assert_eq!(answer(&mut app, 12).await["error"], "starting");
+    // The first picture: the room opens, with an invite and the settings asked for.
+    s.set_playing();
+    assert_eq!(
+        hosting(&mut app, 11).await,
+        json!({"stage": "room", "req": 11})
+    );
+    assert_eq!(
+        hosting(&mut app, 11).await,
+        json!({"stage": "open", "req": 11})
+    );
+    let v = crate::join::app_view(console, true);
+    assert_eq!(v["open"], true, "{v}");
+    assert!(v["invite"]["code"].is_string(), "{v}");
+    assert_eq!(
+        (
+            &v["settings"]["max_players"],
+            &v["viewers_max"],
+            &v["room"]["password"]
+        ),
+        (&2.into(), &2.into(), &true.into()),
+        "{v}"
+    );
+    for _ in 0..50 {
+        if with_hub(|h| h.hosting.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(with_hub(|h| h.hosting.is_empty()));
+
+    // Its settings back as they were, and the room closed.
+    send(
+        &mut app,
+        json!({"room": {"size": before + 1, "viewers": 0, "password": ""}, "req": 13}),
+    )
+    .await;
+    assert_eq!(answer(&mut app, 13).await["ok"], true);
+    crate::join::test_close_party(console);
+    drop(s);
+
+    // A start that ends before its first picture (the console in rest, Remote Play off…): the
+    // TV is told how it ended.
+    let s = crate::rp_stream_api::test_live::Session::start(console);
+    send(&mut app, json!({"host": {}, "req": 14})).await;
+    assert_eq!(answer(&mut app, 14).await["ok"], true);
+    drop(s);
+    let h = hosting(&mut app, 14).await;
+    assert_eq!(h["stage"], "failed", "{h}");
+    assert!(h["error"].is_string(), "{h}");
+    assert_eq!(crate::join::app_view(console, false)["open"], false);
+    for _ in 0..50 {
+        if with_hub(|h| h.hosting.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // And one with no picture in time.
+    let s = crate::rp_stream_api::test_live::Session::start(console);
+    send(&mut app, json!({"host": {}, "req": 15})).await;
+    assert_eq!(answer(&mut app, 15).await["ok"], true);
+    let h = hosting(&mut app, 15).await;
+    assert_eq!(
+        (&h["stage"], &h["error"]),
+        (&"failed".into(), &"timeout".into()),
+        "{h}"
+    );
+    drop(s);
+    for _ in 0..50 {
+        if with_hub(|h| h.hosting.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(with_hub(|h| h.hosting.is_empty()));
+    helper_here(console, false);
+    crate::consoles_api::test_forget_keys(console);
+    reset(None);
+}
+
+#[tokio::test]
+async fn behind_a_container_nobody_is_offered_its_me_for_seeming_local() {
+    let _turn = TURN.lock().await;
+    reset(None);
+    let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let anyone = crate::join::ClientInfo::default();
+    // On the engine's own computer, its own browser is the host's device.
+    assert!(crate::join::own_device(&anyone, local));
+    // In a container (Docker Desktop) every guest arrives as loopback: that proves nothing.
+    TEST_IN_CONTAINER.store(true, Ordering::Relaxed);
+    assert!(!crate::join::own_device(&anyone, local));
+    assert!(!crate::join::own_device(
+        &anyone,
+        "192.168.65.1".parse().unwrap()
+    ));
     reset(None);
 }

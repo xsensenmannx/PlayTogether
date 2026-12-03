@@ -27,7 +27,9 @@ import { useTr } from "../../state/lang";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { NpSignInSection } from "./NpSignInSection";
 import { accountIdToB64, formatAccountId, parseAccountId } from "./accountId";
-import { keepAccountId, sameAccountId } from "./accountIdMemory";
+import { accountIdConfirmMessage } from "./accountInfoWarning";
+import { forgetAccountId, idChangeOutcome, keepAccountId } from "./accountIdMemory";
+import { KeptUserGoneNote, LANGUAGE_CAUSE_EN } from "./KeptUserGoneNote";
 import { UserInfoBackup } from "./UserInfoBackup";
 import { userDeleteRefusal } from "./userDelete";
 import { userSlots } from "./userSlots";
@@ -250,6 +252,7 @@ function AvatarEditor({
     // `pickPath` sends Android to the in-app real-path browser and keeps the
     // native dialog (filters and all) on desktop.
     const sel = await pickPath({
+      purpose: "accounts",
       mode: "file",
       filters: [
         {
@@ -507,6 +510,8 @@ function UsernameSection({
         />
       ) : (
         <div className="card-flow">
+          {/* A user this app set an account ID for that the PS5 no longer lists (#971). */}
+          <KeptUserGoneNote host={hostOf(addr)} knownUids={users.map((u) => u.uid)} />
           {users.map((u) => (
             <UserRow
               key={u.uid}
@@ -680,6 +685,8 @@ function UserRow({
     setError(null);
     try {
       await userDelete(uid, wipeSaves, addr);
+      // Deleted on purpose: not a user the PS5 removed by itself.
+      forgetAccountId(hostOf(addr), uid);
       onChanged();
     } catch (e) {
       const refusal = userDeleteRefusal(e);
@@ -879,17 +886,8 @@ function AccountIdLine({
     const hadId = current !== "—";
     const ok = await confirm({
       title: tr("profile.accountId.confirm_title", undefined, "Change account ID?"),
-      message: hadId
-        ? tr(
-            "profile.accountId.confirm_replace",
-            { slot: String(slot), old: current, next },
-            `Slot ${slot} already has account ID ${current}.\n\nChanging it to ${next} means saves made under ${current} will no longer be recognised as belonging to this profile. They are not deleted — putting ${current} back restores access.\n\nWrite it down before continuing. Change the account ID?`,
-          )
-        : tr(
-            "profile.accountId.confirm_set",
-            { slot: String(slot), next },
-            `Set slot ${slot}'s account ID to ${next}?\n\nThis activates the offline account. Saves made from now on are tied to this ID — if you change it later they will stop being recognised until you set it back.`,
-          ),
+      // #971: the user vanished on a Japan-region console set to another language.
+      message: accountIdConfirmMessage(tr, { slot, current: hadId ? current : null, next }),
       destructive: hadId,
     });
     if (!ok) return;
@@ -907,15 +905,28 @@ function AccountIdLine({
       // With the user, the engine also gives their trophy files the new id (#853).
       const r = await profileActivate(slot, next, addr, uid ?? null);
       setTrophyNote(activationTrophyNote(r.trophies));
-      // The helper reads the slot back after writing: say so when it holds something else, not
-      // "saved" (#971).
-      if (!sameAccountId(r.id, next)) {
+      // The helper reads the slot back after writing, and the users are read once more: say so
+      // when the account holds something else or the user is gone, not "saved" (#971).
+      const after = await profileInfo(addr).catch(() => null);
+      const outcome = idChangeOutcome(next, r.id, { slot, uid }, after);
+      if (outcome.kind === "user_gone") {
+        // Kept all the same: the note above the users names this user from it, and stays after
+        // this row is gone with the user.
+        if (uid) keepAccountId(hostOf(addr), uid, next, name ?? "");
+        setEditingId(false);
+        onChanged();
+        return;
+      }
+      if (outcome.kind === "id_not_kept") {
         setError(
-          tr(
-            "profile.accountId.not_kept",
-            { next, got: formatAccountId(r.id) },
-            `The PS5 did not keep ${next}: the account reads ${formatAccountId(r.id)}. Send the helper again from Connection and try once more.`,
-          ),
+          [
+            tr(
+              "profile.accountId.not_kept",
+              { next, got: formatAccountId(outcome.got) },
+              `The PS5 did not keep ${next}: the account reads ${formatAccountId(outcome.got)}. Send the helper again from Connection and try once more.`,
+            ),
+            tr("profile.accountId.language_cause", undefined, LANGUAGE_CAUSE_EN),
+          ].join(" "),
         );
         onChanged();
         return;

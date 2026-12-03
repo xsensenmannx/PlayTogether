@@ -35,6 +35,8 @@
 //!   for the console it was for, also with Play Together closed while that console is being played
 //!   (opened for the ask, closed again unless the host lets them in); refused `"friend"` (a pass
 //!   this engine doesn't know), `"slow_down"` (asked again within 20 s) or `"not_playing"`.
+//!   `"pass": pass` (13.0.2) only says who this is, beside an invite, a code or a nearby ask: the
+//!   host's ask then shows "Played with you before" (`friend` in the views); never a way in.
 //!   `"inbox": {"room", "hub"}` names the guest app's waiting room on the hub (for the host's
 //!   "Send invite to <friend>'s PS5").
 //! * guest → engine: binary pad frames ([`parse_pad`]), `{"ping": t}` (answered `{"pong": t}`),
@@ -46,6 +48,58 @@
 //!   controller) | "seat_taken" (the host needed the stream's controller back and no pad was
 //!   free)}` (the socket then closes). The engine also sends a
 //!   WebSocket ping every second; the browser's automatic pong gives the guest's round trip.
+//!
+//! **Viewers** (13.0.8): a guest who watches and hears the game with no player's seat. A room
+//! has two limits that never count against each other: players (`max_players`, 1-3 guests) and
+//! viewers (`room.viewers`, 0-4, default 2; saved as `watchers`), so a room full of players still
+//! takes viewers. On the wire (every addition is a new key: an older page or app sends none and
+//! ignores them all):
+//! * the hello may say `"role": "viewer"` (a knock over the hub: `{"knock": {…, "role":
+//!   "viewer"}}`, join_net/lobby.rs). Only that word, only in a new guest's hello; anything else
+//!   is a player. A client sends it only to an engine whose capabilities list `"viewers"`
+//!   (`caps` in the preview, the card, "joined"): an older engine would take it for a player.
+//!   The door is a player's: the invite or code, the room's password, the friends rule, or the
+//!   host's answer (the ask shows `"role": "viewer"`, the TV says "wants to watch"); the lock,
+//!   blocks and visibility apply alike. Refusals carry `"role": "viewer"`; `full` then counts
+//!   the viewers' places (`allowed`, `in`), and `no_viewers` says the room takes none.
+//! * `{"stage": "joined", "role": "viewer", "player": 0, "viewer": {"paused": bool, "why": null
+//!   | "players" | "host", "talk": bool}, …}` (a player's has `"role": "player"`); a knock's
+//!   answer `{"stage": "knocked", "role": "viewer", …}`. A resume keeps the room's role.
+//! * engine → guest: `{"role": {"role": "viewer" | "player", "player": n, "was": n}}` when the
+//!   host moves them between a seat and watching (same socket, no reconnect; with `"viewer": {…}`
+//!   beside it when they now watch); `{"viewer": {"paused", "why", "talk"}}` whenever a pause or
+//!   the host's leave to talk changes (`why`: `"players"` = paused to keep the game smooth,
+//!   `"host"` = the host paused them). The status carries `role` and `viewer` every second, and
+//!   `room.viewers: [{name, id, you, paused}]`, `room.viewers_max` beside `room.players`.
+//! * guest → engine: a viewer's pad frames, `{"keyframe": true}`, `{"ready": …}` and
+//!   `{"release": …}` are dropped here ([`play`], [`Party::input_to`]; counted in
+//!   `viewers[].dropped`). Chat is theirs; their voice is refused (`comms_refused`, `why:
+//!   "viewer"`) unless the host lets them talk (join_comms.rs). No message from a guest changes
+//!   a role: only the host's side does (`POST /api/join/seat`, join_room_api.rs).
+//! * a viewer may ask the host for a seat: `{"seat_ask": true}`, answered on the same socket
+//!   with `{"seat_ask": {"ok": true, "shown_s": 120}}` (the host sees it for that long) or
+//!   `{"seat_ask": {"ok": false, "why": "full" | "slow_down" | "old_client" | "player",
+//!   "retry_s": n}}` (`full`: no player's seat is free; `slow_down`: one ask per
+//!   [`SEAT_ASK_GAP`] per guest, `retry_s` says when; `old_client`: their hello does not list
+//!   `"viewers"`, so the host could not move them; `player`: they have a seat). Nothing else
+//!   happens: the host sees `asks_seat: true` and `asks_seat_s` (seconds since the ask) on that
+//!   viewer's row in `GET /api/join` (and in the PS5 app's view) for [`SEAT_ASK_SHOWN`], and
+//!   answers with the seat move they already have (`POST /api/join/seat {id, to: "seat"}`), or
+//!   with "not now" (`POST /api/join/viewer {id, seat_ask: false}`, [`Party::decline_seat_ask`]:
+//!   the ask stops showing and the viewer is told `{"seat_ask": {"ok": false, "why": "not_now",
+//!   "retry_s": n}}`), or not at all. The viewer's status has `viewer.asked_seat` while it
+//!   shows. A move either way ends the ask.
+//! * they never cost the players anything: one bounded queue per guest that only the stream's
+//!   `try_send` fills (a slow viewer skips to a later keyframe by itself), no keyframe asked of
+//!   the console on a viewer's behalf except one shared ask after
+//!   [`crate::rp_stream_api::VIEWER_KEY_WAIT`] with none, at most one per
+//!   [`crate::rp_stream_api::VIEWER_KEY_GAP`], and they are paused, newest first, while a
+//!   player's link shows trouble ([`Party::tick_viewers`], [`TROUBLE_RTT_MS`]).
+//! * the host's views: `GET /api/join` has `viewers` (never in `guests`), `viewers_in`,
+//!   `viewers_max`, `players_trouble`, and `role` on each of `pending`; the host acts on a
+//!   viewer by `id` (`/api/join/kick`, `/seat`, `/viewer`, `/mute`). An ask to play whose client
+//!   lists `"viewers"` (`pending[].can_watch`) may be answered `allow: "watch"` ("Let them
+//!   watch"): the same door already passed, a viewer's place instead of a seat ([`decide_on`]).
 //!
 //! **Internet guests** ([`crate::join_net`]) carry the same messages over a WebRTC data channel
 //! labelled `"join"` instead of the socket: the guest session ([`guest_session`]) runs over
@@ -155,6 +209,32 @@ const FRONT_USER_EVERY: Duration = Duration::from_secs(30);
 pub(crate) const KIND_PAD: u8 = 0x01;
 /// The optional motion block's tag inside a pad frame.
 const PAD_MOTION: u8 = 0x02;
+/// Viewers pause before players suffer ([`Party::tick_viewers`]). A player is **in trouble**
+/// while they are connected and any of these holds: pictures of theirs were skipped to a
+/// keyframe in the last 5 s (`behind`), their page says its picture stood still for more than
+/// 150 ms since its last report ("stutters" or "poor"), or their round trip is at least
+/// [`TROUBLE_RTT_MS`] and at least twice their own average (a far-away friend's steady 200 ms is
+/// not trouble; a jump to it is).
+///
+/// Trouble for [`VIEWER_PAUSE_AFTER`] without a break pauses the newest viewer still watching;
+/// each further [`VIEWER_PAUSE_STEP`] of it pauses the next. Viewers the room paused come back
+/// oldest first: the first once every player has been fine for the resume wait
+/// ([`VIEWER_RESUME_AFTER`] to begin with), the next after as long again. Trouble that returns
+/// within [`VIEWER_PROBATION`] of a resume doubles that wait (to [`VIEWER_RESUME_MAX`] at most),
+/// so a link that cannot carry the viewers does not flap between the two; the wait goes back to
+/// its start after [`VIEWER_CALM`] with everyone watching. A viewer the host paused stays paused
+/// until the host resumes them.
+const TROUBLE_RTT_MS: u32 = 150;
+const VIEWER_PAUSE_AFTER: Duration = Duration::from_secs(2);
+const VIEWER_PAUSE_STEP: Duration = Duration::from_secs(4);
+const VIEWER_RESUME_AFTER: Duration = Duration::from_secs(10);
+const VIEWER_RESUME_MAX: Duration = Duration::from_secs(120);
+const VIEWER_PROBATION: Duration = Duration::from_secs(30);
+const VIEWER_CALM: Duration = Duration::from_secs(60);
+/// A viewer's ask for a seat (`{"seat_ask": true}`, [`Party::seat_ask`]): one per guest per
+/// [`SEAT_ASK_GAP`], shown to the host on their row for [`SEAT_ASK_SHOWN`].
+const SEAT_ASK_GAP: Duration = Duration::from_secs(30);
+const SEAT_ASK_SHOWN: Duration = Duration::from_secs(120);
 /// Spectator ids for players (pad_link's phones count up from 1).
 const SPECTATOR_BASE: u64 = 1 << 62;
 /// A guest's gyro is held to this (rad/s: a DualSense reads up to 2000 deg/s, 34.9 rad/s).
@@ -165,6 +245,40 @@ const ACCEL_MAX: f32 = 16.0;
 const MOTION_ABSURD: f32 = 1e5;
 
 // ── Guest pad frames ─────────────────────────────────────────────────────────────────────────────
+
+/// One guest's input as far as this engine can follow it, for a bug report. A friend whose presses
+/// do nothing on the TV ("Who's using this controller?" on a PS5 on 4.03) is either sending
+/// nothing pressed (`pressed` 0: their page or app holds the input back), held back here
+/// (`x_held`: ✕ with no move first), refused by the console (`refused`, `err`), or taken by it
+/// (`taken`) and still not acted on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PadTrace {
+    /// Pad states from the guest with a button down (the left stick pushed far counts as the
+    /// d-pad).
+    pressed: u64,
+    /// The buttons (libScePad's bits) of the last such state.
+    last_buttons: u32,
+    /// ✕ presses held back while the TV may offer the host's user.
+    x_held: u64,
+    /// States the helper put on the pad, and those the console refused, with the last refusal's
+    /// errno ([`link::Event::Io`]).
+    taken: u64,
+    refused: u64,
+    err: Option<i32>,
+}
+
+impl PadTrace {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pressed": self.pressed,
+            "last_buttons": format!("{:#x}", self.last_buttons),
+            "x_held": self.x_held,
+            "taken": self.taken,
+            "refused": self.refused,
+            "err": self.err,
+        })
+    }
+}
 
 /// A guest's binary pad frame: `[0x01][u32 LE seq][u32 LE buttons][u8 lx ly rx ry l2 r2]
 /// [u8 ntouch][ntouch × (u8 id, u16 LE x, u16 LE y)]` and optionally `[0x02][6 × f32 LE: gyro
@@ -850,6 +964,14 @@ pub(crate) struct Stats {
     key_asks: AtomicU64,
     /// What the guest's page said last about its picture (`{"stats": …}`, every 2 s at most).
     page: Mutex<Option<PageReport>>,
+    /// Their role as the stream and their socket read it without the lock: a viewer (no seat:
+    /// nothing of theirs reaches the console) and whether their picture and sound are paused.
+    /// Only the host's side sets it ([`Party::admit_viewer`], the seat moves, the pauses): no
+    /// message from a guest does.
+    watch: Arc<crate::rp_stream_api::WatchOnly>,
+    /// What a viewer's socket sent that is a player's to send and was dropped here (pad frames,
+    /// keyframe asks).
+    viewer_dropped: AtomicU64,
 }
 
 /// A guest page's report on its picture: totals since its picture started, kept as numbers only.
@@ -1153,6 +1275,66 @@ impl Stats {
     fn rtt_now(&self) -> Option<u32> {
         Some(self.rtt_ms.load(Ordering::Relaxed)).filter(|&v| v > 0)
     }
+
+    /// This player's link shows trouble now (the rule: [`TROUBLE_RTT_MS`]'s comment).
+    fn trouble(&self, now: Instant) -> bool {
+        if self.behind.load(Ordering::Relaxed) {
+            return true;
+        }
+        if matches!(self.quality(now), Some("stutters" | "poor")) {
+            return true;
+        }
+        let n = self.rtt_n.load(Ordering::Relaxed);
+        let avg = self.rtt_sum.load(Ordering::Relaxed).checked_div(n);
+        match (self.rtt_now(), avg) {
+            // (a first measurement has nothing to be compared with)
+            (Some(rtt), Some(avg)) if n >= 3 => {
+                rtt >= TROUBLE_RTT_MS && u64::from(rtt) >= avg.saturating_mul(2)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Why a viewer's picture and sound are held back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pause {
+    /// A player's link showed trouble: the game comes first. Ends by itself.
+    Players,
+    /// The host paused them: until the host resumes them.
+    Host,
+}
+
+impl Pause {
+    fn word(self) -> &'static str {
+        match self {
+            Pause::Players => "players",
+            Pause::Host => "host",
+        }
+    }
+}
+
+/// The room's watch over its viewers ([`Party::tick_viewers`]).
+#[derive(Debug)]
+struct ViewerGuard {
+    trouble_since: Option<Instant>,
+    fine_since: Option<Instant>,
+    last_pause: Option<Instant>,
+    last_resume: Option<Instant>,
+    /// How long players must be fine before a viewer comes back (grows when a resume did not hold).
+    resume_wait: Duration,
+}
+
+impl Default for ViewerGuard {
+    fn default() -> Self {
+        ViewerGuard {
+            trouble_since: None,
+            fine_since: None,
+            last_pause: None,
+            last_resume: None,
+            resume_wait: VIEWER_RESUME_AFTER,
+        }
+    }
 }
 
 pub(crate) struct Guest {
@@ -1194,6 +1376,9 @@ pub(crate) struct Guest {
     /// limits how fast a guest's page sends pad states.
     ps_log: LogGate,
     cross_log: LogGate,
+    /// For a bug report on "nothing moves on the TV": what of the guest's input reached this
+    /// engine and what the console did with it ([`PadTrace`]).
+    trace: PadTrace,
     /// The PS5 ended the host's stream while they picked a user on the TV: most likely they picked
     /// the host's own ([`Party::blame_pick`]). Their page says so from then on.
     took_host: bool,
@@ -1225,6 +1410,16 @@ pub(crate) struct Guest {
     /// Many controllers: the host let every player from this guest's PS5 in (`allow: "group"`), so
     /// another controller there gets in without asking (still within the room's size).
     group_ok: bool,
+    /// A viewer (`stats.watch.on`): since when they watch (the newest is paused first, the oldest
+    /// comes back first), why they are paused, and whether the host lets them talk (a viewer
+    /// only listens otherwise).
+    watch_since: Option<Instant>,
+    pause: Option<Pause>,
+    may_talk: bool,
+    /// A viewer asked the host for a seat then ([`Party::seat_ask`]).
+    seat_ask: Option<Instant>,
+    /// The host said "not now" to that ask ([`Party::decline_seat_ask`]): it no longer shows.
+    seat_ask_no: bool,
 }
 
 /// Who an ask or a guest is, for the room's rules (crate::join_room): how they came, their
@@ -1253,9 +1448,27 @@ pub(crate) struct Meta {
     /// The id of the friend pass they hold here (join_friends.rs): the one they came with (Play
     /// again) or the one they were given once let in. A remove or block takes it back.
     pub friend: Option<String>,
+    /// They showed a valid friend pass in this hello (join_friends.rs): the only proof that they
+    /// played here before, and what the host's ask shows with it ("Played with you before").
+    /// Never set from a name, a device tag or a word in the hello.
+    pub proof: Option<crate::join_friends::Proof>,
+    /// No proof, and their name reads the same as a friend's of this console (that friend's
+    /// name): the ask says "Not the Sam you played with".
+    pub like_friend: Option<String>,
+    /// Play Together was closed and opened for this ask (Play again): the host answers it,
+    /// whatever "People you've played with get in without asking" says.
+    pub opened_for_ask: bool,
+    /// They asked to watch (`"role": "viewer"`), not to play: the same door, a viewer's place.
+    /// What they are once in is the room's to say ([`Guest::viewer`]), never this.
+    pub viewer: bool,
 }
 
 impl Meta {
+    /// Asked to play, and may be let in to watch instead ("Let them watch"): their page or app
+    /// knows viewers, and they are not another controller of a PS5 already in.
+    fn can_watch(&self) -> bool {
+        !self.viewer && self.group.is_none() && self.caps.iter().any(|c| c == "viewers")
+    }
     fn via(&self) -> crate::join_room::Via {
         self.via.unwrap_or(crate::join_room::Via::Invite)
     }
@@ -1263,6 +1476,14 @@ impl Meta {
     /// the host's profile, PS & Create blocked.
     fn stranger(&self) -> bool {
         self.via().stranger() || self.group_stranger
+    }
+    /// The proof for `console`'s room (a pass is for one console), as the views show it: null
+    /// without one.
+    fn proof_json(&self, console: &str) -> serde_json::Value {
+        match &self.proof {
+            Some(p) if p.console == host_key(console) => p.json(),
+            _ => serde_json::Value::Null,
+        }
     }
 }
 
@@ -1275,6 +1496,10 @@ enum SeatMove {
     Wanted,
     /// A helper pad is being made for them ([`move_off_seat`]).
     Running,
+    /// A viewer the host gives a seat: their player number is held and its pad is being made
+    /// (`room_api::to_seat`). They stay a viewer (nothing of theirs reaches the console) until
+    /// it is theirs.
+    Seating,
 }
 
 impl Guest {
@@ -1401,11 +1626,52 @@ impl Guest {
     fn on_seat(&self) -> bool {
         self.active() && self.player == STREAM_SEAT && self.seat_move == SeatMove::No
     }
+    /// Their role is viewer (also while the host is giving them a seat and its pad is not made).
+    fn viewer(&self) -> bool {
+        self.stats.watch.viewer()
+    }
+    /// Counts as a viewer (takes one of the viewers' places, no player's): not one who is being
+    /// given a seat, whose player number is already held.
+    fn watching(&self) -> bool {
+        self.viewer() && self.seat_move != SeatMove::Seating
+    }
+    /// Their ask for a seat still shows to the host: made while watching as they do now (a move
+    /// to a seat or back to watching ends it), less than [`SEAT_ASK_SHOWN`] ago.
+    fn asks_seat(&self, now: Instant) -> Option<Duration> {
+        let at = self
+            .seat_ask
+            .filter(|_| self.watching() && !self.seat_ask_no)?;
+        if self.watch_since.is_some_and(|w| at < w) {
+            return None;
+        }
+        Some(now.saturating_duration_since(at)).filter(|d| *d < SEAT_ASK_SHOWN)
+    }
+    fn role(&self) -> &'static str {
+        if self.viewer() {
+            "viewer"
+        } else {
+            "player"
+        }
+    }
+    /// What a viewer is told and shown about themselves.
+    fn viewer_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "paused": self.pause.is_some(),
+            "why": self.pause.map(Pause::word),
+            "talk": self.may_talk,
+        })
+    }
     fn state(&self) -> &'static str {
         if self.left.is_some() {
             "left"
         } else if self.conn.is_none() {
             "reconnecting"
+        } else if self.viewer() {
+            if self.pause.is_some() {
+                "paused"
+            } else {
+                "watching"
+            }
         } else if self.playing {
             "playing"
         } else {
@@ -1425,6 +1691,9 @@ pub(crate) enum Decision {
     AllowGroup,
     /// "It's me": the host's own device, let in as Player 1 (the stream's controller) when free.
     Me,
+    /// "Let them watch": someone who asked to play is let in as a viewer instead (no seat). Only
+    /// for a page or app that knows viewers; someone who asked to watch gets it as a plain Allow.
+    Watch,
     Deny,
     /// The host did not answer in time.
     NoAnswer,
@@ -1522,6 +1791,9 @@ pub(crate) enum Effect {
         tag: Option<String>,
         came: &'static str,
         played_s: u64,
+        /// Their friend pass's id and the game the room showed (join_friends.rs `played`).
+        friend: Option<String>,
+        game: Option<String>,
     },
 }
 
@@ -1560,6 +1832,8 @@ pub(crate) struct Party {
     /// checked until the guest is seated or the ask ends, so two asks can't both take one name
     /// ([`NameClaim`]).
     claims: Vec<(u64, String)>,
+    /// Pausing viewers before players suffer.
+    viewers: ViewerGuard,
 }
 
 /// How guests reach this engine.
@@ -1599,6 +1873,7 @@ impl Party {
             restarts: 0,
             owner_seat_kept: false,
             claims: Vec::new(),
+            viewers: ViewerGuard::default(),
         }
     }
 
@@ -1658,8 +1933,215 @@ impl Party {
             .is_some_and(|i| i.until > now && same_key(&i.code, code))
     }
 
+    /// Players in (the guests with a seat). Viewers are counted on their own
+    /// ([`Self::viewers_in`]): neither takes the other's places.
     fn guests_in(&self) -> usize {
-        self.guests.iter().filter(|g| g.active()).count()
+        self.guests
+            .iter()
+            .filter(|g| g.active() && !g.watching())
+            .count()
+    }
+
+    /// Viewers in.
+    fn viewers_in(&self) -> usize {
+        self.guests
+            .iter()
+            .filter(|g| g.active() && g.watching())
+            .count()
+    }
+
+    /// Viewers this room takes (0: none).
+    fn viewers_max(&self) -> u8 {
+        self.settings
+            .room
+            .viewers
+            .min(crate::join_room::VIEWERS_MAX)
+    }
+
+    /// A new viewer: a guest with no player number and no pad, whose socket's input never
+    /// reaches the console ([`Self::input_to`], [`play`]).
+    fn admit_viewer(&mut self, name: &str, now: Instant) -> Option<&mut Guest> {
+        let id = self.admit(name, 0, now)?.id;
+        let g = self.guest_mut(id)?;
+        g.stats.watch.on.store(true, Ordering::Relaxed);
+        g.stats.watch.paused.store(false, Ordering::Relaxed);
+        g.watch_since = Some(now);
+        g.cross_guard = false;
+        // Nothing to pick on the TV: they watch from the start.
+        g.playing = true;
+        Some(g)
+    }
+
+    /// A player the host may move to watching: their page or app knows viewers, and they are not
+    /// one of several controllers of one PS5 ([`room_api::to_viewer`]'s `old_client`, `group`).
+    fn may_watch(&self, g: &Guest) -> bool {
+        !g.viewer() && self.group_of(g).is_none() && g.meta.caps.iter().any(|c| c == "viewers")
+    }
+
+    /// A viewer asks the host for a seat: what they are answered (`{"seat_ask": …}`'s value).
+    /// It changes no role and takes no seat: the host sees it on their row and moves them, or
+    /// does not. Refused when no player's seat is free, and held to one per [`SEAT_ASK_GAP`].
+    fn seat_ask(&mut self, id: u64, now: Instant) -> serde_json::Value {
+        let no = |why: &str| serde_json::json!({"ok": false, "why": why});
+        let free = self.guests_in() < usize::from(self.settings.max_players.clamp(1, MAX_GUESTS));
+        let console = self.console.clone();
+        let Some(g) = self.guest_mut(id).filter(|g| g.active() && g.watching()) else {
+            return no("player");
+        };
+        if !g.meta.caps.iter().any(|c| c == "viewers") {
+            return no("old_client");
+        }
+        if let Some(left) = g
+            .seat_ask
+            .and_then(|t| SEAT_ASK_GAP.checked_sub(now.saturating_duration_since(t)))
+            .filter(|l| !l.is_zero())
+        {
+            let mut v = no("slow_down");
+            v["retry_s"] = left.as_secs().max(1).into();
+            return v;
+        }
+        if !free {
+            return no("full");
+        }
+        g.seat_ask = Some(now);
+        g.seat_ask_no = false;
+        crate::log_at!(
+            Info,
+            "together",
+            "join: viewer {id} on {console} asks for a seat"
+        );
+        serde_json::json!({"ok": true, "shown_s": SEAT_ASK_SHOWN.as_secs()})
+    }
+
+    /// The host says "not now" to viewer `id`'s ask for a seat: it stops showing, and the viewer
+    /// is told `{"seat_ask": {"ok": false, "why": "not_now", "retry_s": n}}` (when they may ask
+    /// again: the ask's own [`SEAT_ASK_GAP`] still holds). Err("no_ask") when no ask of theirs
+    /// shows now.
+    pub(crate) fn decline_seat_ask(
+        &mut self,
+        id: u64,
+        now: Instant,
+    ) -> Result<Vec<Effect>, &'static str> {
+        let console = self.console.clone();
+        let g = self
+            .guest_mut(id)
+            .filter(|g| g.active() && g.asks_seat(now).is_some())
+            .ok_or("no_ask")?;
+        g.seat_ask_no = true;
+        let left = g
+            .seat_ask
+            .and_then(|t| SEAT_ASK_GAP.checked_sub(now.saturating_duration_since(t)))
+            .map_or(0, |l| l.as_secs());
+        let mut fx = vec![Effect::Log(format!(
+            "join: the host said not now to viewer {id}'s ask for a seat on {console}"
+        ))];
+        if let Some(c) = &g.conn {
+            fx.push(Effect::Say(
+                c.tx.clone(),
+                Out::Text(serde_json::json!({"seat_ask": {"ok": false, "why": "not_now", "retry_s": left}})),
+            ));
+        }
+        Ok(fx)
+    }
+
+    /// Pauses a viewer (`Some(why)`) or lets them watch again (None): the stream stops feeding
+    /// them at once ([`crate::rp_stream_api::WatchOnly`]) and they are told.
+    fn set_pause(&mut self, id: u64, pause: Option<Pause>) -> Vec<Effect> {
+        let console = self.console.clone();
+        let Some(g) = self.guest_mut(id).filter(|g| g.active() && g.viewer()) else {
+            return Vec::new();
+        };
+        if g.pause == pause {
+            return Vec::new();
+        }
+        g.pause = pause;
+        g.stats
+            .watch
+            .paused
+            .store(pause.is_some(), Ordering::Relaxed);
+        let mut fx = vec![Effect::Log(match pause {
+            Some(why) => format!(
+                "join: viewer {id} on {console} paused ({})",
+                match why {
+                    Pause::Players => "a player's link shows trouble",
+                    Pause::Host => "the host",
+                }
+            ),
+            None => format!("join: viewer {id} on {console} watches again"),
+        })];
+        if let Some(c) = &g.conn {
+            fx.push(Effect::Say(
+                c.tx.clone(),
+                Out::Text(serde_json::json!({"viewer": g.viewer_json()})),
+            ));
+        }
+        fx
+    }
+
+    /// A connected player's link shows trouble now.
+    fn players_in_trouble(&self, now: Instant) -> bool {
+        self.guests
+            .iter()
+            .any(|g| g.active() && !g.viewer() && g.conn.is_some() && g.stats.trouble(now))
+    }
+
+    /// Viewers pause before players suffer (the rule: [`TROUBLE_RTT_MS`]'s comment).
+    fn tick_viewers(&mut self, now: Instant) -> Vec<Effect> {
+        let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
+        let watching: Vec<(u64, Instant, Option<Pause>)> = self
+            .guests
+            .iter()
+            .filter(|g| g.active() && g.viewer())
+            .map(|g| (g.id, g.watch_since.unwrap_or(g.joined_at), g.pause))
+            .collect();
+        if watching.is_empty() {
+            self.viewers = ViewerGuard::default();
+            return Vec::new();
+        }
+        let trouble = self.players_in_trouble(now);
+        let v = &mut self.viewers;
+        if trouble {
+            v.fine_since = None;
+            let t0 = *v.trouble_since.get_or_insert(now);
+            let long_enough = now.saturating_duration_since(t0) >= VIEWER_PAUSE_AFTER;
+            let stepped = since(v.last_pause).is_none_or(|d| d >= VIEWER_PAUSE_STEP);
+            // The newest viewer still watching goes first.
+            let next = watching
+                .iter()
+                .filter(|(_, _, p)| p.is_none())
+                .max_by_key(|(id, at, _)| (*at, *id))
+                .map(|(id, ..)| *id);
+            if let (true, true, Some(id)) = (long_enough, stepped, next) {
+                v.last_pause = Some(now);
+                // A resume that did not hold: the next one waits longer.
+                if since(v.last_resume).is_some_and(|d| d < VIEWER_PROBATION) {
+                    v.resume_wait = (v.resume_wait * 2).min(VIEWER_RESUME_MAX);
+                }
+                return self.set_pause(id, Some(Pause::Players));
+            }
+            return Vec::new();
+        }
+        v.trouble_since = None;
+        let fine = now.saturating_duration_since(*v.fine_since.get_or_insert(now));
+        // The oldest viewer the room paused comes back first.
+        let next = watching
+            .iter()
+            .filter(|(_, _, p)| *p == Some(Pause::Players))
+            .min_by_key(|(id, at, _)| (*at, *id))
+            .map(|(id, ..)| *id);
+        match next {
+            Some(id) => {
+                let waited = fine >= v.resume_wait;
+                let stepped = since(v.last_resume).is_none_or(|d| d >= v.resume_wait);
+                if waited && stepped {
+                    v.last_resume = Some(now);
+                    return self.set_pause(id, None);
+                }
+            }
+            None if fine >= VIEWER_CALM => v.resume_wait = VIEWER_RESUME_AFTER,
+            None => {}
+        }
+        Vec::new()
     }
 
     /// The lowest free player number, skipping `tried` (slots the helper said are busy).
@@ -1709,13 +2191,13 @@ impl Party {
     /// the group's first player's id (that player's own id when they are the first).
     fn group_by_token(&self, token: &str) -> Option<(String, u64)> {
         let id = self.by_token(token)?;
-        let lead = self
-            .guests
-            .iter()
-            .find(|g| g.id == id)
-            .and_then(|g| g.meta.group)
-            .unwrap_or(id);
-        Some((self.console.clone(), lead))
+        let g = self.guests.iter().find(|g| g.id == id)?;
+        // A viewer's token names no player to play beside: "another controller of a PS5 already
+        // in" is not a way from watching to a seat (nor past the password the Rooms door asks).
+        if g.viewer() {
+            return None;
+        }
+        Some((self.console.clone(), g.meta.group.unwrap_or(id)))
     }
 
     /// Many controllers: a further controller of group `lead`'s PS5 asks. Whether the host let
@@ -1772,6 +2254,7 @@ impl Party {
             cross_open: false,
             ps_log: LogGate::default(),
             cross_log: LogGate::default(),
+            trace: PadTrace::default(),
             took_host: false,
             plays_as: None,
             seat: None,
@@ -1786,6 +2269,11 @@ impl Party {
             codec_warning: None,
             meta: Meta::default(),
             group_ok: false,
+            watch_since: None,
+            pause: None,
+            may_talk: false,
+            seat_ask: None,
+            seat_ask_no: false,
         });
         self.guests.last()
     }
@@ -1883,6 +2371,7 @@ impl Party {
     fn leave(&mut self, id: u64, why: &'static str, now: Instant) -> Vec<Effect> {
         let mut fx = Vec::new();
         self.room.ready_gone(id, now);
+        let game = self.room.game.as_ref().map(|x| x.title.clone());
         let Some(g) = self.guest_mut(id) else {
             return fx;
         };
@@ -1920,13 +2409,21 @@ impl Party {
         }
         g.seat_move = SeatMove::No;
         // Recent players (join_history.rs, the host's only): who played, how long, how they came.
+        // Not someone who only watched.
         let played = now.duration_since(g.joined_at);
-        fx.push(Effect::Played {
-            name: g.name.clone(),
-            tag: g.meta.tag.clone(),
-            came: g.meta.via().word(),
-            played_s: played.as_secs(),
-        });
+        let viewer = g.viewer();
+        if !viewer {
+            fx.push(Effect::Played {
+                name: g.name.clone(),
+                tag: g.meta.tag.clone(),
+                came: g.meta.via().word(),
+                played_s: played.as_secs(),
+                friend: g.meta.friend.clone(),
+                game,
+            });
+        }
+        // Gone: nothing of theirs is held back any more (their record is shown as left).
+        g.pause = None;
         let s = &g.stats;
         let n = s.rtt_n.load(Ordering::Relaxed);
         let avg = s.rtt_sum.load(Ordering::Relaxed).checked_div(n);
@@ -1946,8 +2443,15 @@ impl Party {
             )
         });
         fx.push(Effect::Log(format!(
-            "join: Player {} left ({why}) after {}s: rtt avg {} ms, max {} ms; {} pictures skipped to a keyframe{}; {} pad frames; {}{udp}",
-            g.player,
+            "join: {} left ({why}) after {}s: rtt avg {} ms, max {} ms; {} pictures skipped to a keyframe{}; {} pad frames ({} with a button down, {} ✕ held back; the console took {} states, refused {}{}); {}{udp}",
+            if viewer {
+                format!(
+                    "a viewer ({} of their messages were a player's and dropped)",
+                    s.viewer_dropped.load(Ordering::Relaxed)
+                )
+            } else {
+                format!("Player {}", g.player)
+            },
             now.duration_since(g.joined_at).as_secs(),
             avg.map(|a| a.to_string()).unwrap_or_else(|| "?".into()),
             s.rtt_max.load(Ordering::Relaxed),
@@ -1958,6 +2462,14 @@ impl Party {
                 )
             }),
             s.pad_frames.load(Ordering::Relaxed),
+            g.trace.pressed,
+            g.trace.x_held,
+            g.trace.taken,
+            g.trace.refused,
+            g.trace
+                .err
+                .map(|e| format!(", last errno {e}"))
+                .unwrap_or_default(),
             s.page_line(),
         )));
         fx
@@ -2006,6 +2518,9 @@ impl Party {
     /// token (the link takes a state only for the pad that token owns).
     fn input_to(&self, id: u64) -> Option<(u8, u32, &str)> {
         let g = self.guests.iter().find(|g| g.id == id && g.active())?;
+        if g.viewer() {
+            return None; // a viewer has no pad and no seat: nothing of theirs goes anywhere
+        }
         if g.seat_move != SeatMove::No {
             return None; // between the stream's controller and their pad: nowhere to go yet
         }
@@ -2040,7 +2555,14 @@ impl Party {
     /// that does it.
     fn saw_input(&mut self, id: u64, buttons: u32, now: Instant) -> Option<String> {
         let block = self.settings.block_system_buttons;
-        let g = self.guests.iter_mut().find(|g| g.id == id && g.active())?;
+        let g = self
+            .guests
+            .iter_mut()
+            .find(|g| g.id == id && g.active() && !g.viewer())?;
+        if buttons != 0 {
+            g.trace.pressed += 1;
+            g.trace.last_buttons = buttons;
+        }
         let ps = buttons & vpad::button::PS != 0;
         let new_ps = ps && !g.ps_down;
         g.ps_down = ps;
@@ -2105,6 +2627,7 @@ impl Party {
             ));
         }
         if new_press {
+            g.trace.x_held += 1;
             return g.cross_log.pass(now).map(|skipped| {
                 format!(
                     "join: Player {player}'s ✕ held back: no move since the TV offered a user (the host's own comes first){}",
@@ -2330,6 +2853,9 @@ impl Party {
         for id in gone {
             fx.extend(self.leave(id, "timeout", now));
         }
+        if live.is_some() && self.host_gone.is_none() {
+            fx.extend(self.tick_viewers(now));
+        }
         self.guests.retain(|g| {
             g.left
                 .is_none_or(|(t, _)| now.duration_since(t) < LEFT_SHOWN)
@@ -2339,66 +2865,108 @@ impl Party {
 
     /// What the host's page shows.
     fn snapshot(&self, now: Instant, invite: serde_json::Value) -> serde_json::Value {
+        let row = |g: &Guest| {
+            serde_json::json!({
+                "id": g.id,
+                // "player", or "viewer" (then in `viewers`, never in `guests`).
+                "role": g.role(),
+                "player": g.player,
+                "name": g.name,
+                "state": g.state(),
+                "connected": g.conn.is_some(),
+                "reconnect_left_s": g.away_since.filter(|_| self.host_gone.is_none()).map(|t| RESUME_WINDOW.saturating_sub(now.duration_since(t)).as_secs()),
+                "rtt_ms": g.stats.rtt_now(),
+                "queue": g.stats.queue.load(Ordering::Relaxed),
+                "skipped": g.stats.skipped.load(Ordering::Relaxed),
+                "behind": g.stats.behind.load(Ordering::Relaxed),
+                "since_s": now.duration_since(g.joined_at).as_secs(),
+                "why": g.left.map(|(_, w)| w),
+                // On the stream's own controller: plays as the host's PS5 user.
+                "stream_seat": g.on_seat(),
+                // Seated in the profile the host chose ({id, name}), or null (the TV asks).
+                "plays_as": g.plays_as.as_ref().map(|(id, name)| serde_json::json!({"id": id, "name": name})),
+                // A chosen profile not given to their pad: why (the TV asks them instead).
+                "seat_note": g.seat_note,
+                // "lan", or "internet" with the connection's path ("direct", "failed", …)
+                // and ICE's own round trip.
+                "via": if g.net.is_some() { "internet" } else { "lan" },
+                // The way the guest plays over ("lan", "tailscale", "internet") and how good it is
+                // ("excellent", "good", "playable", "poor"; `tier_from`: "guest" when its app measured
+                // it, "engine" from the round trip), join_route.rs.
+                "route": g.route_tier(now).0,
+                "tier": g.route_tier(now).1,
+                "tier_from": g.route_tier(now).2,
+                "path": g.net.as_ref().map(|n| n.path()),
+                "ice_rtt_ms": g.net.as_ref().and_then(|n| n.rtt_ms()),
+                // An internet guest's connection now (round trip, rate, what waits to go).
+                "link": g.link_json(),
+                "key_asks": g.stats.key_asks.load(Ordering::Relaxed),
+                // What the guest's page says about its picture, and in a word ("smooth",
+                // "stutters", "poor"; null before its first report or from an older page).
+                "page": g.stats.page_json(now),
+                "quality": g.stats.quality(now),
+                // Their app ("ps5" / "play" / its version), when it said; and a picture it
+                // said it cannot show ("hevc", "main10").
+                "client_kind": g.client.kind,
+                "client_app": g.client.app,
+                "client_v": g.client.v,
+                "codec_warning": g.codec_warning,
+                // Play Rooms: how they came, their device tag, the host's mutes, a stranger
+                // from the public list, their rooms protocol.
+                "came": g.meta.via().word(),
+                "tag": g.meta.tag,
+                "from_rooms": g.meta.stranger(),
+                // Proven by a friend pass in their hello ({since_unix, last_unix, game}), else
+                // null; and the friend whose name theirs reads like, without that proof.
+                "friend": g.meta.proof_json(&self.console),
+                "like_friend": g.meta.like_friend,
+                "proto": g.meta.proto,
+                "caps": g.meta.caps,
+                // The host may move this player to watching (`POST /api/join/seat {to: "watch"}`
+                // is not refused `old_client` or `group` for them).
+                "can_watch": self.may_watch(g),
+                // Many controllers: the first player's id for everyone from one PS5.
+                "group": self.group_of(g),
+                "own": g.meta.own,
+                // Said ready in the ready check now shown.
+                "ready": self.room.is_ready(g.id, now),
+            })
+        };
+        // Players only: a host view from before viewers lists everyone here as "Player N".
         let guests: Vec<_> = self
             .guests
             .iter()
+            .filter(|g| !g.viewer())
+            .map(row)
+            .collect();
+        // Viewers, oldest first: the same row, with what a viewer adds. `state`: "watching",
+        // "paused" (`pause`: "players" = to keep the game smooth, "host"), "reconnecting", "left".
+        let mut watching: Vec<&Guest> = self.guests.iter().filter(|g| g.viewer()).collect();
+        watching.sort_by_key(|g| (g.watch_since.unwrap_or(g.joined_at), g.id));
+        let viewers: Vec<_> = watching
+            .into_iter()
             .map(|g| {
-                serde_json::json!({
-                    "id": g.id,
-                    "player": g.player,
-                    "name": g.name,
-                    "state": g.state(),
-                    "connected": g.conn.is_some(),
-                    "reconnect_left_s": g.away_since.filter(|_| self.host_gone.is_none()).map(|t| RESUME_WINDOW.saturating_sub(now.duration_since(t)).as_secs()),
-                    "rtt_ms": g.stats.rtt_now(),
-                    "queue": g.stats.queue.load(Ordering::Relaxed),
-                    "skipped": g.stats.skipped.load(Ordering::Relaxed),
-                    "behind": g.stats.behind.load(Ordering::Relaxed),
-                    "since_s": now.duration_since(g.joined_at).as_secs(),
-                    "why": g.left.map(|(_, w)| w),
-                    // On the stream's own controller: plays as the host's PS5 user.
-                    "stream_seat": g.on_seat(),
-                    // Seated in the profile the host chose ({id, name}), or null (the TV asks).
-                    "plays_as": g.plays_as.as_ref().map(|(id, name)| serde_json::json!({"id": id, "name": name})),
-                    // A chosen profile not given to their pad: why (the TV asks them instead).
-                    "seat_note": g.seat_note,
-                    // "lan", or "internet" with the connection's path ("direct", "failed", …)
-                    // and ICE's own round trip.
-                    "via": if g.net.is_some() { "internet" } else { "lan" },
-                    // The way the guest plays over ("lan", "tailscale", "internet") and how good it is
-                    // ("excellent", "good", "playable", "poor"; `tier_from`: "guest" when its app measured
-                    // it, "engine" from the round trip), join_route.rs.
-                    "route": g.route_tier(now).0,
-                    "tier": g.route_tier(now).1,
-                    "tier_from": g.route_tier(now).2,
-                    "path": g.net.as_ref().map(|n| n.path()),
-                    "ice_rtt_ms": g.net.as_ref().and_then(|n| n.rtt_ms()),
-                    // An internet guest's connection now (round trip, rate, what waits to go).
-                    "link": g.link_json(),
-                    "key_asks": g.stats.key_asks.load(Ordering::Relaxed),
-                    // What the guest's page says about its picture, and in a word ("smooth",
-                    // "stutters", "poor"; null before its first report or from an older page).
-                    "page": g.stats.page_json(now),
-                    "quality": g.stats.quality(now),
-                    // Their app ("ps5" / "play" / its version), when it said; and a picture it
-                    // said it cannot show ("hevc", "main10").
-                    "client_kind": g.client.kind,
-                    "client_app": g.client.app,
-                    "client_v": g.client.v,
-                    "codec_warning": g.codec_warning,
-                    // Play Rooms: how they came, their device tag, the host's mutes, a stranger
-                    // from the public list, their rooms protocol.
-                    "came": g.meta.via().word(),
-                    "tag": g.meta.tag,
-                    "from_rooms": g.meta.stranger(),
-                    "proto": g.meta.proto,
-                    "caps": g.meta.caps,
-                    // Many controllers: the first player's id for everyone from one PS5.
-                    "group": self.group_of(g),
-                    "own": g.meta.own,
-                    // Said ready in the ready check now shown.
-                    "ready": self.room.is_ready(g.id, now),
-                })
+                let mut v = row(g);
+                v["paused"] = g.pause.is_some().into();
+                v["pause"] = g.pause.map(Pause::word).into();
+                v["talk"] = g.may_talk.into();
+                v["watching_s"] = now
+                    .saturating_duration_since(g.watch_since.unwrap_or(g.joined_at))
+                    .as_secs()
+                    .into();
+                // The host is giving them a seat and its controller is being made.
+                v["seating"] = (g.seat_move == SeatMove::Seating).into();
+                // What their socket sent as a player would (pad frames, keyframe asks): dropped.
+                v["dropped"] = g.stats.viewer_dropped.load(Ordering::Relaxed).into();
+                // The host can give them a seat without a reconnect only when their page or
+                // app knows roles (`role` in what the engine tells it).
+                v["can_play"] = g.meta.caps.iter().any(|c| c == "viewers").into();
+                // They asked for a seat (`{"seat_ask": true}`) less than SEAT_ASK_SHOWN ago:
+                // the host answers with the seat move, or leaves it.
+                let asks = g.asks_seat(now);
+                v["asks_seat"] = asks.is_some().into();
+                v["asks_seat_s"] = asks.map(|d| d.as_secs()).into();
+                v
             })
             .collect();
         serde_json::json!({
@@ -2409,10 +2977,20 @@ impl Party {
             "invite": invite,
             "players_in": self.guests_in(),
             "guests": guests,
+            "viewers": viewers,
+            "viewers_in": self.viewers_in(),
+            "viewers_max": self.viewers_max(),
+            // A player's link shows trouble now: viewers are being paused, newest first.
+            "players_trouble": self.players_in_trouble(now),
+            "viewers_resume_wait_s": self.viewers.resume_wait.as_secs(),
             "pending": self.pending.iter().map(|a| serde_json::json!({
                 "id": a.id,
                 "name": a.name,
                 "state": "asking",
+                // "viewer": they ask to watch ("wants to watch"), not to play.
+                "role": if a.meta.viewer { "viewer" } else { "player" },
+                // They asked to play and may be let in to watch instead (`allow: "watch"`).
+                "can_watch": a.meta.can_watch(),
                 "client_kind": a.client.kind,
                 "client_app": a.client.app,
                 "client_v": a.client.v,
@@ -2422,6 +3000,11 @@ impl Party {
                 "password_ok": a.meta.password_ok,
                 "rtt_hint": a.meta.rtt_hint,
                 "from_rooms": a.meta.stranger(),
+                // "Played with you before": only a valid friend pass in the hello makes it
+                // ({since_unix, last_unix, game}); null for everyone else, whatever they say.
+                "friend": a.meta.proof_json(&self.console),
+                // No pass, and the name reads like a friend's: "Not the Sam you played with".
+                "like_friend": a.meta.like_friend,
                 // Another controller of a PS5 already in: its group, and everyone from that PS5
                 // (the host's "Let all from that PS5 in" is `allow: "group"`).
                 "group": a.meta.group,
@@ -2468,6 +3051,15 @@ impl Party {
             "skipped": g.stats.skipped.load(Ordering::Relaxed),
             // The session's picture may not show on their app ("hevc", "main10").
             "codec_warning": g.codec_warning,
+            // "player" or "viewer"; for a viewer `player` is 0 and `viewer` says whether they are
+            // paused (`why`: "players" to keep the game smooth, "host") and may talk.
+            "role": g.role(),
+            // `asked_seat`: their ask for a seat still shows to the host.
+            "viewer": g.viewer().then(|| {
+                let mut v = g.viewer_json();
+                v["asked_seat"] = g.asks_seat(Instant::now()).is_some().into();
+                v
+            }),
         }, "room": room_api::guest_room(self, id, Instant::now())}))
     }
 
@@ -2482,6 +3074,9 @@ impl Party {
                 let n = s.rtt_n.load(Ordering::Relaxed);
                 serde_json::json!({
                     "player": g.player,
+                    "role": g.role(),
+                    "pause": g.pause.map(Pause::word),
+                    "viewer_dropped": s.viewer_dropped.load(Ordering::Relaxed),
                     "state": g.state(),
                     "why": g.left.map(|(_, w)| w),
                     // The host's stream ended while they picked a user on the TV.
@@ -2509,6 +3104,8 @@ impl Party {
                     // Seated in a chosen profile (never its name or id), or why not.
                     "seated": g.plays_as.is_some(),
                     "seat_note": g.seat_note,
+                    // What of their input got here, and what the console did with it.
+                    "pad": g.trace.json(),
                 })
             })
             .collect();
@@ -2712,7 +3309,12 @@ fn apply(console: &str, fx: Vec<Effect>) {
                 tag,
                 came,
                 played_s,
+                friend,
+                game,
             } => {
+                if let Some(f) = friend {
+                    crate::join_friends::played(&f, game.as_deref());
+                }
                 let at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -3034,6 +3636,43 @@ fn on_link_event(console: &str, ev: link::Event) {
                     ))]
                 }
                 _ => Vec::new(),
+            }
+        }
+        link::Event::Io {
+            slot,
+            taken,
+            refused,
+            err,
+        } => {
+            let Some(g) = p
+                .guests
+                .iter_mut()
+                .find(|g| g.active() && g.player == slot)
+            else {
+                return Vec::new();
+            };
+            let first_refusal = refused > 0 && g.trace.refused == 0;
+            let first_taken = taken > 0 && g.trace.taken == 0 && refused == 0;
+            g.trace.taken = taken;
+            g.trace.refused = refused;
+            if err.is_some() {
+                g.trace.err = err;
+            }
+            let errno = err.map(|e| format!(" (errno {e})")).unwrap_or_default();
+            if first_refusal {
+                vec![Effect::Log(format!(
+                    "join: the PS5 refused Player {slot}'s controller input{errno}: their presses do nothing on the TV ({taken} states taken, {refused} refused)"
+                ))]
+            } else if first_taken {
+                vec![Effect::Log(format!(
+                    "join: the PS5 took Player {slot}'s first controller input"
+                ))]
+            } else if refused > 0 {
+                vec![Effect::Log(format!(
+                    "join: Player {slot}'s controller input: {taken} states taken, {refused} refused by the PS5{errno}"
+                ))]
+            } else {
+                Vec::new()
             }
         }
         link::Event::Lost { slot } => {
@@ -3569,6 +4208,11 @@ struct Hello {
     /// A friend pass: asks to play again (join_friends.rs), also with Play Together closed.
     #[serde(default)]
     again: Option<String>,
+    /// A friend pass shown only to say who this is (13.0.2): beside an invite, a code or a
+    /// nearby ask. Never a way in and never a reason to refuse; the host's ask then says
+    /// "Played with you before".
+    #[serde(default)]
+    pass: Option<String>,
     /// The guest app's waiting room on the hub, `{"room", "hub"}` (join_friends.rs).
     #[serde(default)]
     inbox: Option<serde_json::Value>,
@@ -3594,6 +4238,12 @@ struct Hello {
     /// PS5's players in (`decide` `allow: "group"`).
     #[serde(default)]
     group: Option<String>,
+    /// `"viewer"`: asks to watch, not to play (13.0.8). The same door as a player's (the invite,
+    /// the password, the friends rule, the host's answer), a viewer's place. Anything else, or
+    /// none (every older page and app): a player. Read only from a new guest's hello: a resume
+    /// keeps the role the room gave, and no later message changes it.
+    #[serde(default)]
+    role: Option<String>,
 }
 
 impl Hello {
@@ -3645,7 +4295,8 @@ fn clean_name(n: Option<&str>) -> String {
     let n: String = n
         .unwrap_or("")
         .chars()
-        .filter(|c| !c.is_control())
+        // No hidden direction marks either: a name must read as it is typed (not as the host's).
+        .filter(|c| !c.is_control() && !crate::join_chat::invisible(*c))
         .take(32)
         .collect();
     n.trim().to_string()
@@ -3782,6 +4433,27 @@ enum Admit {
 /// address or the name it gave: a bug report is posted in public).
 static GUEST_SOCKETS: AtomicU64 = AtomicU64::new(1);
 
+/// Whether a `{"leave": …}` is among the messages a closing socket had already delivered. Reads
+/// at most 64 of them and waits at most 100 ms in all.
+async fn said_leave<S: GuestSocket>(socket: &mut S) -> bool {
+    let until = tokio::time::Instant::now() + Duration::from_millis(100);
+    for _ in 0..64 {
+        match tokio::time::timeout_at(until, socket.recv()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let leaves = serde_json::from_str::<serde_json::Value>(t.as_str())
+                    .ok()
+                    .is_some_and(|v| v.get("leave").is_some_and(|l| !l.is_null()));
+                if leaves {
+                    return true;
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
     let Some(hello) = read_hello(&mut socket).await else {
         let _ = socket.send(refused("hello")).await;
@@ -3807,6 +4479,12 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
         own: socket.net().is_none() && own_device(&client, ip),
         me: false,
         friend: None,
+        proof: None,
+        like_friend: None,
+        opened_for_ask: false,
+        // (Another controller of a PS5 already in is a player: `group` is about controllers.)
+        viewer: hello.role.as_deref() == Some("viewer")
+            && hello.group.as_deref().is_none_or(str::is_empty),
     };
     // Many controllers: this socket carries no picture or sound (the first player's does).
     let media = hello.media != Some(false);
@@ -3896,6 +4574,20 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
         .again
         .as_deref()
         .filter(|p| !p.is_empty() && admit.is_none());
+    // A pass shown to say who this is (`pass`, or `again` beside an invite or a code, which is
+    // then the way in): the host is asked as for anyone coming that way, and the ask says they
+    // played here before. Not counted as an ask, never a refusal, and no second pass is made.
+    let with_invite = hello.invite.as_deref().is_some_and(|k| !k.is_empty())
+        || hello.code.as_deref().is_some_and(|c| !c.trim().is_empty());
+    let shown = hello
+        .pass
+        .as_deref()
+        .or(again.filter(|_| with_invite))
+        .filter(|p| !p.is_empty() && admit.is_none() && hello.group.is_none());
+    if let Some(k) = shown.and_then(crate::join_friends::identify) {
+        meta.friend = Some(k.id);
+        meta.proof = Some(k.proof);
+    }
     let mut name = name;
     let mut again_refused = None;
     // Many controllers: another player of a PS5 already in, proven by that player's token.
@@ -3921,6 +4613,7 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
                     name = k.name;
                 }
                 meta.friend = Some(k.id);
+                meta.proof = Some(k.proof);
                 Some(Entry::Again(k.console))
             }
             Err(crate::join_friends::AgainErr::SlowDown) => {
@@ -3965,6 +4658,7 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
                     );
                 }
                 meta.via = Some(crate::join_room::Via::Again);
+                meta.opened_for_ask = opened;
                 let r = ask(
                     &mut socket,
                     Entry::Again(console.clone()),
@@ -3978,7 +4672,7 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
                 if opened
                     && !matches!(r, Some(Admit::New(..)))
                     && with_party(&host_key(&console), |p| {
-                        p.guests_in() == 0 && p.pending.is_empty()
+                        p.guests_in() + p.viewers_in() == 0 && p.pending.is_empty()
                     })
                     .unwrap_or(false)
                 {
@@ -4026,13 +4720,17 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
     };
     let ms = t0.elapsed().as_millis();
     let (console, id) = match admit {
-        Admit::RefusedWith(v) => {
+        Admit::RefusedWith(mut v) => {
             crate::log_at!(
                 Debug,
                 "together",
                 "join: guest socket {sock} refused: {} after {ms} ms",
                 v["why"].as_str().unwrap_or("?")
             );
+            // Asked to watch: the refusal says so (`full` then counts the viewers' places).
+            if meta.viewer {
+                v["role"] = "viewer".into();
+            }
             let _ = socket.send(say(v)).await;
             return;
         }
@@ -4042,7 +4740,12 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
                 "together",
                 "join: guest socket {sock} refused: {why} after {ms} ms"
             );
-            let _ = socket.send(refused(why)).await;
+            let m = if meta.viewer {
+                say(serde_json::json!({"stage": "refused", "why": why, "role": "viewer"}))
+            } else {
+                refused(why)
+            };
+            let _ = socket.send(m).await;
             return;
         }
         Admit::Resume(c, id) => {
@@ -4066,24 +4769,30 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
     // never a stranger from the public Rooms list (or one playing beside one), whom the host let
     // in for this game only. The pass's id stays on the guest: a remove or block takes it back.
     let key = host_key(&console);
-    let stranger = with_party(&key, |p| {
+    // (stranger, already holds a pass for this console's room: the one they showed, a viewer)
+    let (stranger, holds, viewer) = with_party(&key, |p| {
         p.guests
             .iter()
             .find(|g| g.id == id)
-            .is_none_or(|g| g.meta.stranger())
+            .map_or((true, false, false), |g| {
+                (g.meta.stranger(), g.meta.friend.is_some(), g.viewer())
+            })
     })
-    .unwrap_or(true);
-    let friend = (hello.remember && !by_again && hello.resume.is_none() && !stranger)
-        .then(|| crate::join_friends::issue(&console, &name, inbox))
-        .flatten()
-        .map(|(fid, pass)| {
-            with_party(&key, |p| {
-                if let Some(g) = p.guest_mut(id) {
-                    g.meta.friend = Some(fid);
-                }
+    .unwrap_or((true, false, false));
+    // Never for someone let in to watch: a pass says "played here before" and, with "People
+    // you've played with get in without asking", would seat them as a player next time.
+    let friend =
+        (hello.remember && !by_again && !holds && hello.resume.is_none() && !stranger && !viewer)
+            .then(|| crate::join_friends::issue(&console, &name, inbox))
+            .flatten()
+            .map(|(fid, pass)| {
+                with_party(&key, |p| {
+                    if let Some(g) = p.guest_mut(id) {
+                        g.meta.friend = Some(fid);
+                    }
+                });
+                pass
             });
-            pass
-        });
     if friend.is_some() {
         crate::join_net::lobby::changed();
     }
@@ -4094,11 +4803,18 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
             p.guests
                 .iter()
                 .find(|g| g.id == id && g.active())
-                .map(|g| g.token.clone())
+                .map(|g| (g.token.clone(), g.viewer()))
         })
         .flatten();
         let v = match token {
-            Some(t) => serde_json::json!({"stage": "knocked", "token": t, "friend": friend}),
+            Some((t, viewer)) => {
+                let mut v = serde_json::json!({"stage": "knocked", "token": t, "friend": friend});
+                // Let in to watch (only then: older apps read a knock's answer without it).
+                if viewer {
+                    v["role"] = "viewer".into();
+                }
+                v
+            }
             None => serde_json::json!({"stage": "refused", "why": "closed"}),
         };
         let _ = socket.send(say(v)).await;
@@ -4109,8 +4825,10 @@ pub(crate) async fn guest_session<S: GuestSocket>(mut socket: S, ip: IpAddr) {
 
 /// The host's own device: this computer itself, or a PS5 whose PS5Upload Play is paired with this
 /// engine (the same owner's). Its ask may be answered "It's me" (Player 1).
-fn own_device(client: &ClientInfo, ip: IpAddr) -> bool {
-    ip.is_loopback()
+pub(crate) fn own_device(client: &ClientInfo, ip: IpAddr) -> bool {
+    // Behind a container's address rewriting (Docker Desktop: every guest arrives as loopback or
+    // 192.168.65.x) loopback says nothing about who asks, so nobody is offered "It's me" by it.
+    (ip.is_loopback() && !crate::play_app::container_nat_peer(ip))
         || (client.kind.as_deref() == Some("ps5")
             && crate::play_app::is_paired(&crate::play_app::console_of(ip)))
 }
@@ -4242,7 +4960,8 @@ async fn resume<S: GuestSocket>(socket: &mut S, token: &str) -> Option<Admit> {
                 (
                     g.player,
                     g.pad_token.clone(),
-                    g.slot_open || g.seat_move != SeatMove::No,
+                    // (A viewer has no pad to make again: they come back as they were.)
+                    g.slot_open || g.seat_move != SeatMove::No || g.viewer(),
                     g.slot_open && g.seat_move == SeatMove::No,
                     g.seat.clone(),
                 )
@@ -4320,6 +5039,11 @@ async fn open_slot(
     token: &str,
     seat: Option<&SeatProfile>,
 ) -> link::OpenResult {
+    // Only a player's number has a pad (a viewer's 0 and the stream's own controller have none):
+    // whatever asked, nothing is made on the console for any other.
+    if !(vpad::FIRST_SLOT..=vpad::LAST_SLOT).contains(&slot) {
+        return link::OpenResult::Failed("slot".into());
+    }
     let (tx, rx) = oneshot::channel();
     let bind = seat.map(seat_bind_of);
     link::send(
@@ -4409,10 +5133,14 @@ impl NoticeLimit {
 static NOTICES: Mutex<Option<NoticeLimit>> = Mutex::new(None);
 
 /// The notice's words: who asks, and where to answer. A guest who gave no name is "A friend".
-fn ask_notice_text(name: &str) -> (String, String) {
+fn ask_notice_text(name: &str, viewer: bool) -> (String, String) {
     let who = if name.is_empty() { "A friend" } else { name };
     (
-        format!("{who} wants to join Play Together"),
+        if viewer {
+            format!("{who} wants to watch Play Together")
+        } else {
+            format!("{who} wants to join Play Together")
+        },
         "Answer in PS5Upload or PS5Upload Play".to_string(),
     )
 }
@@ -4420,9 +5148,43 @@ fn ask_notice_text(name: &str) -> (String, String) {
 /// A guest asks to play on `console`: a notification on the console's screen too (the host may
 /// be in a game, with PS5Upload out of sight). Once per ask, within [`NoticeLimit`]; best effort:
 /// it never holds up or fails the ask.
-fn notice_ask(console: &str, name: &str, ip: IpAddr) {
+fn notice_ask(console: &str, name: &str, ip: IpAddr, viewer: bool) {
+    let (title, body) = ask_notice_text(name, viewer);
+    send_notice(&NOTICES, console, ip, title, body);
+}
+
+/// Viewers' asks for a seat, noticed within limits of their own (an ask to get in a moment
+/// before does not hold back the ask for a seat that follows it).
+static SEAT_NOTICES: Mutex<Option<NoticeLimit>> = Mutex::new(None);
+
+/// The words for a viewer's ask for a seat on the TV.
+fn seat_notice_text(name: &str) -> (String, String) {
+    let who = if name.is_empty() { "A friend" } else { name };
+    (
+        format!("{who} is watching and asks for a seat"),
+        "Answer in PS5Upload or PS5Upload Play".to_string(),
+    )
+}
+
+/// A viewer asks the host for a seat ([`Party::seat_ask`] said yes): a notification on the
+/// console's screen too, as for an ask to get in ([`notice_ask`]): the host may be in the game.
+/// Once per ask, within the same kind of limits; best effort.
+fn notice_seat_ask(console: &str, name: &str, ip: IpAddr) {
+    let (title, body) = seat_notice_text(name);
+    send_notice(&SEAT_NOTICES, console, ip, title, body);
+}
+
+/// One notice on `console`'s screen through its helper (`toast.send`), unless `limits` say too
+/// many. Never holds anything up.
+fn send_notice(
+    limits: &Mutex<Option<NoticeLimit>>,
+    console: &str,
+    ip: IpAddr,
+    title: String,
+    body: String,
+) {
     let now = Instant::now();
-    let ok = NOTICES
+    let ok = limits
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(NoticeLimit::default)
@@ -4435,7 +5197,6 @@ fn notice_ask(console: &str, name: &str, ip: IpAddr) {
         );
         return;
     }
-    let (title, body) = ask_notice_text(name);
     let c = console.to_string();
     let Ok(h) = tokio::runtime::Handle::try_current() else {
         return;
@@ -4573,7 +5334,9 @@ async fn ask<S: GuestSocket>(
     if matches!(entry, Entry::Code(_)) && !code_tries_left(ip, now) {
         return Some(Admit::Refused("slow_down"));
     }
-    let friend = matches!(entry, Entry::Again(_));
+    // Gets in without the host's answer only with a valid pass (Entry::Again is made from nothing
+    // else) for a room that was already open: one opened for this ask always asks.
+    let friend = matches!(entry, Entry::Again(_)) && !meta.opened_for_ask;
     let found = with_parties(|m| {
         if let Entry::Group(console, _) = &entry {
             return m
@@ -4647,15 +5410,19 @@ async fn ask<S: GuestSocket>(
     if !playing || session_of(&console).is_none() {
         return Some(Admit::Refused("not_playing"));
     }
-    let c = console.clone();
-    match tokio::task::spawn_blocking(move || helper_has_vpad(&c)).await {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return Some(Admit::Refused("old_helper")),
-        _ => return Some(Admit::Refused("unreachable")),
+    // A viewer needs no pad: nothing is asked of the helper for them.
+    if !meta.viewer {
+        let c = console.clone();
+        match tokio::task::spawn_blocking(move || helper_has_vpad(&c)).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Some(Admit::Refused("old_helper")),
+            _ => return Some(Admit::Refused("unreachable")),
+        }
     }
     // Many controllers: beside a player still in; the host may have let that PS5's players in.
     let mut group_ok = false;
     if let Entry::Group(_, leader) = &entry {
+        meta.viewer = false;
         // The first player, or (after they left with `release`) whoever of that PS5 still plays.
         let found = with_party(&key, |p| p.group_answer(*leader)).flatten();
         let Some((ok, stranger)) = found else {
@@ -4714,6 +5481,26 @@ async fn ask<S: GuestSocket>(
     };
     let household = household_ps5(client, ip);
     let away = host_device_away(&console);
+    // A pass is for one console's room: no proof in another's, and it is not this guest's pass
+    // here (a remove takes back only a pass of this room; a new one may be given).
+    if meta.proof.as_ref().is_some_and(|p| p.console != key) {
+        meta.proof = None;
+        meta.friend = None;
+    }
+    // No proof, and a name that reads like a friend's, from a way in where anyone can type a
+    // name (Rooms, Friends, Nearby): the host is told. Not for an invite (the host handed it to
+    // someone), the host's own device, or another controller of a PS5 already in.
+    if meta.proof.is_none()
+        && !meta.own
+        && matches!(
+            via,
+            crate::join_room::Via::Rooms
+                | crate::join_room::Via::Friends
+                | crate::join_room::Via::Nearby
+        )
+    {
+        meta.like_friend = crate::join_friends::named_like(&console, &name);
+    }
     let id = next_id();
     let (tx, rx) = oneshot::channel();
     let queued = with_party(&key, |p| {
@@ -4739,8 +5526,18 @@ async fn ask<S: GuestSocket>(
             locked: p.room.locked,
             approval: cfg.approval,
             password_set: crate::join_room::has_password(),
-            allowed: p.settings.max_players.clamp(1, MAX_GUESTS),
-            guests_in: p.guests_in() as u8,
+            // Someone who asks to watch is counted against the viewers' places, a player against
+            // the seats: a room full of players still takes viewers, and the other way round.
+            allowed: if meta.viewer {
+                p.viewers_max()
+            } else {
+                p.settings.max_players.clamp(1, MAX_GUESTS)
+            },
+            guests_in: if meta.viewer {
+                p.viewers_in() as u8
+            } else {
+                p.guests_in() as u8
+            },
             pending: p.pending.len(),
             host_away: away,
         };
@@ -4751,6 +5548,7 @@ async fn ask<S: GuestSocket>(
             friend,
             household,
             proto: meta.proto,
+            viewer: meta.viewer,
         };
         let r = match crate::join_room::gate(&now_room, &asker) {
             // The host let every player from that PS5 in: nobody has to answer, so neither the
@@ -4811,15 +5609,17 @@ async fn ask<S: GuestSocket>(
         crate::log_at!(
             Info,
             "together",
-            "join: ask {id}: a guest asks to play on {console} ({})",
+            "join: ask {id}: a guest asks to {} on {console} ({})",
+            if meta.viewer { "watch" } else { "play" },
             via.word()
         );
-        wait_for_host(socket, &key, &console, id, &name, ip, rx, now).await
+        wait_for_host(socket, &key, &console, id, &name, ip, rx, now, meta.viewer).await
     } else {
         crate::log_at!(
             Info,
             "together",
-            "join: a guest on {console} gets in without asking ({}{})",
+            "join: a guest on {console} gets in{} without asking ({}{})",
+            if meta.viewer { " to watch" } else { "" },
             via.word(),
             if meta.password_ok == Some(true) {
                 ", password"
@@ -4832,6 +5632,28 @@ async fn ask<S: GuestSocket>(
     match asked {
         Asked::Gone => None,
         Asked::Refused(v) => Some(Admit::RefusedWith(v)),
+        // Let in to watch: a viewer's place, whatever the answer's flavour ("It's me" and "all
+        // from that PS5" are about seats and controllers).
+        Asked::In(_) if meta.viewer => Some(seat_viewer(&key, &console, &name, meta).await),
+        // "Let them watch": they asked to play and the host gave them a viewer's place. Their
+        // "joined" says `role: "viewer"` (the room's role, never the hello's), so their page
+        // shows no controller; `decide_on` checked that it knows viewers.
+        Asked::In(Decision::Watch) => {
+            meta.viewer = true;
+            crate::log_at!(
+                Info,
+                "together",
+                "join: ask {id} on {console}: asked to play, let in to watch"
+            );
+            Some(match seat_viewer(&key, &console, &name, meta).await {
+                // No place left after all (two answers at once): told as a viewer's refusal.
+                Admit::RefusedWith(mut v) => {
+                    v["role"] = "viewer".into();
+                    Admit::RefusedWith(v)
+                }
+                a => a,
+            })
+        }
         Asked::In(d) => {
             let me = d == Decision::Me && meta.own;
             let leader = meta.group;
@@ -4865,6 +5687,7 @@ async fn wait_for_host<S: GuestSocket>(
     ip: IpAddr,
     rx: oneshot::Receiver<Decision>,
     now: Instant,
+    viewer: bool,
 ) -> Asked {
     if socket
         .send(say(serde_json::json!({"stage": "asking"})))
@@ -4874,7 +5697,7 @@ async fn wait_for_host<S: GuestSocket>(
         with_party(key, |p| p.pending.retain(|a| a.id != id));
         return Asked::Gone;
     }
-    notice_ask(console, name, ip);
+    notice_ask(console, name, ip, viewer);
     let mut gave_up = false;
     let d = tokio::select! {
         // Err: Play Together closed and the asks were dropped with it
@@ -4903,9 +5726,61 @@ async fn wait_for_host<S: GuestSocket>(
         Some(Decision::NoAnswer) => "no_answer",
         Some(Decision::HostStopped) => "not_playing",
         Some(Decision::Closed) => "closed",
-        Some(d @ (Decision::Allow | Decision::AllowGroup | Decision::Me)) => return Asked::In(d),
+        Some(d @ (Decision::Allow | Decision::AllowGroup | Decision::Me | Decision::Watch)) => {
+            return Asked::In(d)
+        }
     };
     Asked::Refused(serde_json::json!({"stage": "refused", "why": why}))
+}
+
+/// Someone let in to watch gets a viewer's place: no player number, no pad, nothing asked of
+/// the helper. The room's limit is checked again here, under the lock that seats them (two asks
+/// answered at once cannot both take the last place).
+async fn seat_viewer(key: &str, console: &str, name: &str, meta: Meta) -> Admit {
+    let now = Instant::now();
+    // The same device's place still in its resume window: this new place replaces it.
+    let device = meta.who.tag_sha256.clone();
+    let mut old_fx = Vec::new();
+    let r = with_party(key, |p| {
+        let old: Vec<u64> = p
+            .guests
+            .iter()
+            .filter(|g| g.active() && returning_from(g, device.as_ref()))
+            .map(|g| g.id)
+            .collect();
+        for o in old {
+            old_fx.extend(p.leave(o, "left", now));
+        }
+        let (max, n) = (p.viewers_max(), p.viewers_in() as u8);
+        if max == 0 {
+            return Err(crate::join_room::Refusal::NoViewers.json());
+        }
+        if n >= max {
+            return Err(crate::join_room::Refusal::Full {
+                allowed: max,
+                in_: n,
+            }
+            .json());
+        }
+        let g = p
+            .admit_viewer(name, now)
+            .ok_or_else(|| serde_json::json!({"stage": "refused", "why": "closed"}))?;
+        g.meta = meta;
+        Ok(g.id)
+    })
+    .unwrap_or_else(|| Err(serde_json::json!({"stage": "refused", "why": "closed"})));
+    apply(console, old_fx);
+    match r {
+        Ok(gid) => {
+            crate::log_at!(
+                Info,
+                "together",
+                "join: guest {gid} watches on {console} (a viewer: no seat, no controller)"
+            );
+            Admit::New(console.to_string(), gid)
+        }
+        Err(v) => Admit::RefusedWith(v),
+    }
 }
 
 /// A guest let in gets a player number and the helper's pad for it (a slot another engine holds
@@ -5257,7 +6132,7 @@ async fn play<S: GuestSocket>(
     let net = socket.net();
     let internet = net.is_some();
     let warning = client.codec_warning(live_codec(&console));
-    let Some((fx, player, token, stats, name)) = with_party(&key, |p| {
+    let Some((fx, player, token, stats, name, may_talk, viewer_now)) = with_party(&key, |p| {
         let fx = p.attach(id, gen, tx);
         let g = p.guest_mut(id)?;
         g.ip = Some(ip);
@@ -5270,6 +6145,8 @@ async fn play<S: GuestSocket>(
             g.token.clone(),
             g.stats.clone(),
             g.name.clone(),
+            g.may_talk,
+            g.viewer().then(|| g.viewer_json()),
         ))
     })
     .flatten() else {
@@ -5278,15 +6155,37 @@ async fn play<S: GuestSocket>(
     };
     apply(&console, fx);
     let spect = SPECTATOR_BASE | gen;
+    // Their role: the room's (never the hello's). The stream and this socket read it as it is
+    // now, so the host's seat moves take effect without a reconnect.
+    let watch = stats.watch.clone();
+    if let Some(info) = socket.net() {
+        // An internet guest's datagrams: a viewer's go after the players' (join_net/rtc.rs).
+        info.set_role(watch.clone());
+    }
+    let viewer = watch.viewer();
+    let who = if viewer {
+        "A viewer".to_string()
+    } else {
+        format!("Player {player}")
+    };
     // Many controllers: only the first player's socket of a PS5 carries the picture and sound.
+    // (A viewer's always does: it is what they came for.)
+    let media = media || viewer;
+    // One feed for both roles (rp_stream_api `add_player`): each guest's pictures wait in a queue
+    // of their own that only the stream's `try_send` fills, and this task alone empties it. A
+    // viewer whose connection stalls fills its own queue and is skipped to a later keyframe;
+    // nothing a player's pictures or the console's link pass through ever waits for it.
     let feed = if media {
         crate::rp_stream_api::add_player(
             spect,
             &console,
+            // A player's depth; while they only watch the same queue takes a viewer's
+            // (rp_stream_api `VIEWER_QUEUE`), whichever they are when a picture comes.
             PLAYER_QUEUE,
             stats.skipped.clone(),
             internet,
             client.timing,
+            watch.clone(),
         )
     } else {
         None
@@ -5304,7 +6203,7 @@ async fn play<S: GuestSocket>(
     crate::log_at!(
         Info,
         "together",
-        "join: Player {player} on {console} connected (socket {gen}): picture {}, hevc {hevc}",
+        "join: {who} on {console} connected (socket {gen}): picture {}, hevc {hevc}",
         match (&feed, track) {
             (None, _) if !media => "none (another controller of a PS5 already in)",
             (None, _) => "none (no session)",
@@ -5326,7 +6225,14 @@ async fn play<S: GuestSocket>(
         // Their app said it cannot show this session's picture ("hevc", "main10"): it may
         // stay dark. Nobody is refused for it.
         "codec_warning": warning,
+        // "player" or "viewer" (13.0.8). A viewer has no seat (`player` 0): their page shows no
+        // controller, and anything it sent as one would be dropped here.
+        "role": if viewer { "viewer" } else { "player" },
     });
+    // A viewer: whether they are paused now (and why), and whether the host lets them talk.
+    if let Some(v) = viewer_now {
+        joined["viewer"] = v;
+    }
     // The friend pass the hello asked for ("remember"): their app's "Play again" next time.
     if let Some(f) = friend {
         joined["friend"] = serde_json::Value::String(f);
@@ -5338,7 +6244,10 @@ async fn play<S: GuestSocket>(
     joined["caps"] = crate::join_room::caps().into();
     let ended = socket.send(say(joined)).await.is_err();
     // Play Rooms chat and voice (join_comms.rs): after the joined message, on this socket.
-    let mut comms = crate::join_comms::attach(&console, id, &name, Some(player), false);
+    let mut comms =
+        crate::join_comms::attach(&console, id, &name, (!viewer).then_some(player), false);
+    // A viewer listens and may chat; their voice goes only when the host lets them talk.
+    crate::join_comms::set_role(&console, id, viewer, may_talk, (!viewer).then_some(player));
     let mut tick = tokio::time::interval(STATUS_EVERY);
     let mut left = false;
     let mut pacer = PadPacer::new(Instant::now());
@@ -5381,6 +6290,10 @@ async fn play<S: GuestSocket>(
                 Some(Ok(Message::Binary(b))) => {
                     if comms.on_binary(&b) {
                         // a voice frame (join_voice.rs)
+                    } else if watch.viewer() {
+                        // A viewer's socket: no controller. Whatever it sends as one is dropped
+                        // here, unparsed (the page not showing a pad is not what stops it).
+                        stats.viewer_dropped.fetch_add(1, Ordering::Relaxed);
                     } else if let Some((_seq, st)) = parse_pad(&b, client.raw_pad) {
                         stats.pad_frames.fetch_add(1, Ordering::Relaxed);
                         if let Some(st) = pacer.offer(Instant::now(), st) {
@@ -5403,13 +6316,15 @@ async fn play<S: GuestSocket>(
                         #[serde(default)] release: Option<serde_json::Value>,
                         /// The room's ready check: "Ready?" answered.
                         #[serde(default)] ready: Option<bool>,
+                        /// A viewer asks the host for a seat ([`Party::seat_ask`]).
+                        #[serde(default)] seat_ask: Option<bool>,
                     }
                     if let Ok(m) = serde_json::from_str::<In>(t.as_str()) {
                         if m.leave.is_some() {
                             left = true;
                             break;
                         }
-                        if m.release.is_some() && !released {
+                        if m.release.is_some() && !released && !watch.viewer() {
                             let now = Instant::now();
                             match with_party(&key, |p| p.release(id, now)).flatten() {
                                 Some(fx) => {
@@ -5430,8 +6345,22 @@ async fn play<S: GuestSocket>(
                                 }
                             }
                         }
-                        if m.ready == Some(true) && !released {
+                        if m.ready == Some(true) && !released && !watch.viewer() {
                             with_party(&key, |p| p.room.ready_answer(id, Instant::now()));
+                        }
+                        if m.seat_ask == Some(true) {
+                            if let Some((a, who)) = with_party(&key, |p| {
+                                let a = p.seat_ask(id, Instant::now());
+                                (a, p.guest_mut(id).map(|g| g.name.clone()).unwrap_or_default())
+                            }) {
+                                // The host may be in the game: their PS5 shows the ask too.
+                                if a["ok"] == true {
+                                    notice_seat_ask(&console, &who, ip);
+                                }
+                                if socket.send(say(serde_json::json!({"seat_ask": a}))).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                         // The guest's picture waits for a keyframe (#648): ask the console, at
                         // most once a KEY_ASK_GAP so a guest can't flood the host's stream.
@@ -5450,7 +6379,11 @@ async fn play<S: GuestSocket>(
                                 }
                             }
                         }
-                        if m.keyframe {
+                        if m.keyframe && watch.viewer() {
+                            // A viewer never asks the console for a keyframe: they wait for
+                            // the next one (rp_stream_api `viewer_wait`).
+                            stats.viewer_dropped.fetch_add(1, Ordering::Relaxed);
+                        } else if m.keyframe {
                             if key_ask.take(Instant::now()) {
                                 stats.key_asks.fetch_add(1, Ordering::Relaxed);
                                 crate::log_at!(Debug, "together",
@@ -5551,9 +6484,9 @@ async fn play<S: GuestSocket>(
                 });
                 let now = Instant::now();
                 if let Some((n, tier)) = with_party(&key, |p| {
-                    p.guests.iter().find(|g| g.id == id).map(|g| (g.player, g.route_tier(now).1))
+                    p.guests.iter().find(|g| g.id == id).map(|g| ((!g.viewer()).then_some(g.player), g.route_tier(now).1))
                 }).flatten() {
-                    comms.tick(tier, Some(n));
+                    comms.tick(tier, n);
                 }
                 match status.flatten() {
                     Some(v) => if socket.send(say(v)).await.is_err() { break },
@@ -5574,9 +6507,15 @@ async fn play<S: GuestSocket>(
             },
         }
     }
+    // A page says "leave" and closes at once. A send of ours that fails on the closed socket can
+    // end the loop before that message is read: look at what had already arrived, so a guest who
+    // left is not kept as "reconnecting" in their seat for a minute.
+    if !left {
+        left = said_leave(&mut socket).await;
+    }
     crate::rp_stream_api::remove_spectator(spect);
     crate::log_at!(Debug, "together", 
-        "join: Player {player} on {console} socket {gen} closed ({}): rtt now {:?} ms, {} pictures skipped, {} pad frames",
+        "join: {who} on {console} socket {gen} closed ({}): rtt now {:?} ms, {} pictures skipped, {} pad frames",
         if left { "left" } else { "disconnected" },
         stats.rtt_now(),
         stats.skipped.load(Ordering::Relaxed),
@@ -5597,8 +6536,8 @@ async fn play<S: GuestSocket>(
 #[path = "join_room_api.rs"]
 pub(crate) mod room_api;
 pub use room_api::{
-    close, kick, preview, ready, room, rooms_preview_proxy, rooms_proxy, rooms_status_proxy, seat,
-    unblock,
+    close, kick, preview, ready, room, rooms_art_proxy, rooms_preview_proxy, rooms_proxy,
+    rooms_status_proxy, seat, unblock, viewer_set,
 };
 #[cfg(test)]
 use room_api::{CloseBody, KickBody};
@@ -5625,7 +6564,7 @@ fn guard(peer: &std::net::SocketAddr, headers: &HeaderMap) -> Option<Response> {
         headers,
         crate::pkg_install::parse_allow_ips_env(),
     ))
-    .then(crate::vinput_api::host_not_local)
+    .then(|| crate::host_guard::not_admitted(headers))
 }
 
 /// What the host's request says about how guests reach this engine.
@@ -5778,6 +6717,7 @@ fn state_json(console: &str) -> serde_json::Value {
                 .into();
             // Play Rooms chat and voice under `room` (join_comms.rs); last, it adds to what is there.
             crate::join_comms::extend_state(&c, &mut v);
+            v["room_saved"] = room_api::saved_view(&settings());
             v
         }
         None => serde_json::json!({
@@ -5787,8 +6727,13 @@ fn state_json(console: &str) -> serde_json::Value {
             "invite": null,
             "players_in": 0,
             "guests": [],
+            "viewers": [],
+            "viewers_in": 0,
+            "viewers_max": settings().room.viewers.min(crate::join_room::VIEWERS_MAX),
             "pending": [],
             "settings": settings_view(&settings()),
+            // What the next room opens with (kept): "Create a Play Room" shows it.
+            "room_saved": room_api::saved_view(&settings()),
             "max_guests": MAX_GUESTS,
             "guest_profiles": seat_profiles(console),
         }),
@@ -5863,6 +6808,7 @@ pub(crate) fn app_view(console: &str, secrets: bool) -> serde_json::Value {
                 serde_json::json!({
                     "id": a.id,
                     "name": a.name,
+                    "role": if a.meta.viewer { "viewer" } else { "player" },
                     "client_kind": a.client.kind,
                     "codec_warning": a.client.codec_warning(codec),
                     // Play Rooms (as GET /api/join): how they came, their device tag, the
@@ -5873,39 +6819,66 @@ pub(crate) fn app_view(console: &str, secrets: bool) -> serde_json::Value {
                     "password_ok": a.meta.password_ok,
                     "rtt_hint": a.meta.rtt_hint,
                     "from_rooms": a.meta.stranger(),
+                    "friend": a.meta.proof_json(&p.console),
+                    "like_friend": a.meta.like_friend,
                     "group": a.meta.group,
                     "players": p.ask_players(a),
                     "own": a.meta.own,
                 })
             })
             .collect();
+        let row = |g: &Guest| {
+            serde_json::json!({
+                "id": g.id,
+                "role": g.role(),
+                "player": g.player,
+                "name": g.name,
+                "state": g.state(),
+                "rtt_ms": g.stats.rtt_now(),
+                "via": if g.net.is_some() { "internet" } else { "lan" },
+                // The way the guest plays over ("lan", "tailscale", "internet") and how good it is
+                // ("excellent", "good", "playable", "poor"; `tier_from`: "guest" when its app measured
+                // it, "engine" from the round trip), join_route.rs.
+                "route": g.route_tier(now).0,
+                "tier": g.route_tier(now).1,
+                "tier_from": g.route_tier(now).2,
+                "client_kind": g.client.kind,
+                "client_app": g.client.app,
+                "codec_warning": g.codec_warning,
+                "came": g.meta.via().word(),
+                "tag": g.meta.tag,
+                "from_rooms": g.meta.stranger(),
+                "friend": g.meta.proof_json(&p.console),
+                "like_friend": g.meta.like_friend,
+                "group": p.group_of(g),
+                "own": g.meta.own,
+                // The host may move this player to watching (as GET /api/join's `can_watch`).
+                "can_watch": p.may_watch(g),
+            })
+        };
         let guests: Vec<_> = p
             .guests
             .iter()
-            .filter(|g| g.active())
+            .filter(|g| g.active() && !g.viewer())
+            .map(row)
+            .collect();
+        // Viewers (as GET /api/join's `viewers`, the fields My room shows).
+        let viewers: Vec<_> = p
+            .guests
+            .iter()
+            .filter(|g| g.active() && g.viewer())
             .map(|g| {
-                serde_json::json!({
-                    "id": g.id,
-                    "player": g.player,
-                    "name": g.name,
-                    "state": g.state(),
-                    "rtt_ms": g.stats.rtt_now(),
-                    "via": if g.net.is_some() { "internet" } else { "lan" },
-                    // The way the guest plays over ("lan", "tailscale", "internet") and how good it is
-                    // ("excellent", "good", "playable", "poor"; `tier_from`: "guest" when its app measured
-                    // it, "engine" from the round trip), join_route.rs.
-                    "route": g.route_tier(now).0,
-                    "tier": g.route_tier(now).1,
-                    "tier_from": g.route_tier(now).2,
-                    "client_kind": g.client.kind,
-                    "client_app": g.client.app,
-                    "codec_warning": g.codec_warning,
-                    "came": g.meta.via().word(),
-                    "tag": g.meta.tag,
-                    "from_rooms": g.meta.stranger(),
-                    "group": p.group_of(g),
-                    "own": g.meta.own,
-                })
+                let mut v = row(g);
+                v["paused"] = g.pause.is_some().into();
+                v["pause"] = g.pause.map(Pause::word).into();
+                v["talk"] = g.may_talk.into();
+                v["can_play"] = g.meta.caps.iter().any(|c| c == "viewers").into();
+                // They asked for a seat (`{"seat_ask": true}`) less than SEAT_ASK_SHOWN ago:
+                // the host answers with the seat move, or leaves it.
+                let asks = g.asks_seat(now);
+                v["asks_seat"] = asks.is_some().into();
+                v["asks_seat_s"] = asks.map(|d| d.as_secs()).into();
+                v
             })
             .collect();
         (
@@ -5916,9 +6889,11 @@ pub(crate) fn app_view(console: &str, secrets: bool) -> serde_json::Value {
             p.host_gone.is_none(),
             pending,
             guests,
+            viewers,
+            p.viewers_max(),
         )
     });
-    let Some((c, reach, inv, net, playing, pending, guests)) = party else {
+    let Some((c, reach, inv, net, playing, pending, guests, viewers, viewers_max)) = party else {
         return serde_json::json!({
             "open": false,
             "settings": settings,
@@ -5955,6 +6930,8 @@ pub(crate) fn app_view(console: &str, secrets: bool) -> serde_json::Value {
         "invite": invite,
         "pending": pending,
         "guests": guests,
+        "viewers": viewers,
+        "viewers_max": viewers_max,
         "settings": settings,
         "max_guests": MAX_GUESTS,
         "room": room,
@@ -6009,6 +6986,42 @@ pub async fn routes(
 pub struct AddrBody {
     #[serde(alias = "console", alias = "host")]
     addr: String,
+    /// `POST /api/join/open` only: "Create a Play Room"'s choices (other routes ignore it).
+    #[serde(default)]
+    room: Option<serde_json::Value>,
+}
+
+/// The room choices of an open, as a room change for `addr` (None: none sent). A `room` that is
+/// not a room change is 400 `bad`, as `/api/join/room` answers it.
+#[allow(clippy::result_large_err)]
+fn open_choices(b: &AddrBody) -> Result<Option<room_api::RoomBody>, Response> {
+    let Some(serde_json::Value::Object(o)) = &b.room else {
+        return match &b.room {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(_) => Err(bad(StatusCode::BAD_REQUEST, "bad")),
+        };
+    };
+    let mut o = o.clone();
+    o.insert("addr".into(), b.addr.clone().into());
+    serde_json::from_value(serde_json::Value::Object(o))
+        .map(Some)
+        .map_err(|_| bad(StatusCode::BAD_REQUEST, "bad"))
+}
+
+/// The choices that need the room open (`game`, `lock`), applied once it is.
+fn open_only_choices(b: &AddrBody) -> Option<room_api::RoomBody> {
+    let o = b.room.as_ref()?.as_object()?;
+    let mut only = serde_json::Map::new();
+    for k in ["game", "lock"] {
+        if let Some(v) = o.get(k) {
+            only.insert(k.into(), v.clone());
+        }
+    }
+    if only.is_empty() {
+        return None;
+    }
+    only.insert("addr".into(), b.addr.clone().into());
+    serde_json::from_value(serde_json::Value::Object(only)).ok()
 }
 
 /// The host's request: how guests reach this engine now.
@@ -6056,7 +7069,7 @@ fn not_playing(asked: &str) -> Response {
     (StatusCode::CONFLICT, Json(v)).into_response()
 }
 
-/// `POST /api/join/open {addr}`: open Play Together for the session being played on `addr`,
+/// `POST /api/join/open {addr, room?}`: open Play Together for the session being played on `addr`,
 /// with an invite ready (409 `not_playing` when none runs, with what the engine found instead:
 /// `asked`, `streaming` (the console it is streaming, or null) and `stopping`; 409 `old_helper`
 /// when the helper has
@@ -6066,6 +7079,12 @@ fn not_playing(asked: &str) -> Response {
 /// so the panel opened again before the new session is up gets that party, not `not_playing`.
 /// (Nearby apps learn of it from the host app's mesh presence, which the app publishes from
 /// `GET /api/join`.)
+///
+/// `room` (13.0.12): the choices of "Create a Play Room", as `POST /api/join/room` takes them
+/// (`addr` is this body's). They are checked and kept before the room opens, so a room made
+/// Public opens Public; a refusal answers as `/api/join/room` would and opens nothing. Before,
+/// they were dropped: every new room opened with the last room's settings (Private by default),
+/// and a room the host made Public never reached the Rooms list.
 pub async fn open(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
@@ -6074,9 +7093,26 @@ pub async fn open(
     if let Some(r) = guard(&peer, &headers) {
         return r;
     }
+    let choices = match open_choices(&b) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    // Only once a stream runs: until then the answer is not_playing, and the client asks again.
+    let playing = session_of(&b.addr).is_some() || with_party(&host_key(&b.addr), |_| ()).is_some();
+    if let (Some(c), true) = (choices, playing) {
+        match tokio::task::spawn_blocking(move || room_api::apply_room(&c)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(resp)) => return *resp,
+            Err(_) => return bad(StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+        }
+    }
     match open_party(&b.addr).await {
         Ok(()) => {
             touch_reach(&b.addr, &headers);
+            // What belongs to the open room only (the game picked before playing, the lock).
+            if let Some(only) = open_only_choices(&b) {
+                let _ = tokio::task::spawn_blocking(move || room_api::apply_room(&only)).await;
+            }
             Json(state_json(&b.addr)).into_response()
         }
         Err(OpenErr::NotPlaying) => not_playing(&b.addr),
@@ -6124,7 +7160,8 @@ pub(crate) async fn open_party(addr: &str) -> Result<(), OpenErr> {
             }
         }
     }
-    let host_name = crate::mesh_api::device_name();
+    // The host's name in rooms: theirs, never the machine's (join_room.rs `host_player`).
+    let host_name = crate::join_room::host_player_now(&settings().room);
     let created = with_parties(|m| {
         if m.contains_key(&key) {
             return false;
@@ -6271,23 +7308,27 @@ pub(crate) fn internet_wanted(key: &str) -> bool {
 #[derive(serde::Deserialize)]
 pub struct DecideBody {
     id: u64,
-    /// true, false, "group" (let every player from that PS5 in) or "me" (the host's own device:
-    /// Player 1).
+    /// true, false, "group" (let every player from that PS5 in), "me" (the host's own device:
+    /// Player 1) or "watch" (they asked to play: let them in as a viewer instead).
     allow: serde_json::Value,
 }
 
-/// The host's answer as `decide` takes it: true / false, "group", "me".
+/// The host's answer as `decide` takes it: true / false, "group", "me", "watch".
 pub(crate) fn decision_from(v: &serde_json::Value) -> Option<Decision> {
     match v {
         serde_json::Value::Bool(true) => Some(Decision::Allow),
         serde_json::Value::Bool(false) => Some(Decision::Deny),
         serde_json::Value::String(s) if s == "group" => Some(Decision::AllowGroup),
         serde_json::Value::String(s) if s == "me" => Some(Decision::Me),
+        serde_json::Value::String(s) if s == "watch" => Some(Decision::Watch),
         _ => None,
     }
 }
 
-/// `POST /api/join/decide {id, allow}`: answer a guest who asks.
+/// `POST /api/join/decide {id, allow}`: answer a guest who asks. `allow: "watch"` lets someone
+/// who asked to play in as a viewer instead: 409 `old_client` (their page or app is from before
+/// viewers and would show a controller), `group` (another controller of a PS5 already in),
+/// `no_viewers` (the room takes none), `viewers_full`.
 pub async fn decide(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
@@ -6307,7 +7348,9 @@ pub async fn decide(
     let ok = match found {
         Some(console) => match decide_on(&console, b.id, d) {
             Ok(()) => true,
-            Err("not_own") => return bad(StatusCode::CONFLICT, "not_own"),
+            Err(e @ ("not_own" | "old_client" | "group" | "no_viewers" | "viewers_full")) => {
+                return bad(StatusCode::CONFLICT, e)
+            }
             Err(_) => false,
         },
         None => false,
@@ -6326,12 +7369,33 @@ pub struct PlayerBody {
 /// first answer wins: Err("already_answered") when the ask is no longer waiting (answered from
 /// PS5Upload or another app, given up, timed out).
 /// `d`: Allow, AllowGroup ("let all from that PS5 in"), Me ("It's me": only an ask from the
-/// host's own device, Err("not_own") otherwise) or Deny.
+/// host's own device, Err("not_own") otherwise), Watch ("Let them watch": Err("old_client"),
+/// "group", "no_viewers", "viewers_full" when that cannot be) or Deny.
 pub(crate) fn decide_on(addr: &str, id: u64, d: Decision) -> Result<(), &'static str> {
     let found = with_party(&host_key(addr), |p| {
         let i = p.pending.iter().position(|a| a.id == id)?;
         if d == Decision::Me && !p.pending[i].meta.own {
             return Some(Err("not_own"));
+        }
+        // "Let them watch" for someone who asked to play: only a page or app that knows viewers
+        // (an older one would be told "joined" and show a controller that does nothing), never
+        // another controller of a PS5 already in, and only while a viewer's place is free. The
+        // ask stays waiting when refused: the host can still say yes or no.
+        if d == Decision::Watch && !p.pending[i].meta.viewer {
+            let m = &p.pending[i].meta;
+            if m.group.is_some() {
+                return Some(Err("group"));
+            }
+            if !m.caps.iter().any(|c| c == "viewers") {
+                return Some(Err("old_client"));
+            }
+            let (max, n) = (p.viewers_max(), p.viewers_in() as u8);
+            if max == 0 {
+                return Some(Err("no_viewers"));
+            }
+            if n >= max {
+                return Some(Err("viewers_full"));
+            }
         }
         Some(Ok(p.pending.remove(i)))
     })
@@ -6358,7 +7422,7 @@ pub async fn playing(
     let ok = with_party(&host_key(&b.addr), |p| {
         p.guests
             .iter_mut()
-            .find(|g| g.active() && g.player == b.player)
+            .find(|g| g.active() && !g.viewer() && g.player == b.player)
             .map(|g| g.playing = true)
             .is_some()
     })
@@ -6724,6 +7788,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>() -> axum::Router<S> {
         .route("/api/join/room", post(room))
         .route("/api/join/unblock", post(unblock))
         .route("/api/join/seat", post(seat))
+        .route("/api/join/viewer", post(viewer_set))
         .route("/api/join/ready", post(room_api::ready))
         .route("/api/join/history", get(crate::join_history::get))
         .route(
@@ -6733,6 +7798,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>() -> axum::Router<S> {
         .route("/api/join/preview", get(preview))
         .route("/api/join/rooms", get(rooms_proxy))
         .route("/api/join/rooms/status", get(rooms_status_proxy))
+        .route("/api/join/rooms/art", get(rooms_art_proxy))
         .route("/api/join/rooms/{id}/preview", get(rooms_preview_proxy))
         .route("/api/join/playing", post(playing))
         .route("/api/join/settings", post(set_settings))
@@ -7011,7 +8077,21 @@ pub(crate) mod link {
         /// The helper read who sits in Player `slot`'s pad (13.0 helpers, `vpad.hb`): a user other
         /// than the one it was made for (a pick), once per change.
         Owner { slot: u8, user: Option<u32> },
+        /// What the console did with Player `slot`'s states so far: put on the pad (`taken`) or
+        /// refused (`refused`, `err` the last refusal's errno when the helper said it). Told on
+        /// the first state taken, on every refusal at most every [`IO_TELL_EVERY`], and that
+        /// often while the counts change.
+        Io {
+            slot: u8,
+            taken: u64,
+            refused: u64,
+            err: Option<i32>,
+        },
     }
+
+    /// How often [`Event::Io`] is told at most while the counts change (the first state taken
+    /// and the first refusal are told at once).
+    pub(crate) const IO_TELL_EVERY: Duration = Duration::from_secs(10);
 
     pub(crate) type EventFn = Arc<dyn Fn(Event) + Send + Sync>;
 
@@ -7138,6 +8218,12 @@ pub(crate) mod link {
         owner_seen: Option<bool>,
         out_due: Instant,
         out_fast_until: Instant,
+        /// States the console took and refused (the last refusal's errno), and when they were
+        /// last told ([`Event::Io`]) and as what.
+        taken: u64,
+        refused: u64,
+        err: Option<i32>,
+        io_told: Option<(Instant, u64, u64)>,
     }
 
     impl Slot {
@@ -7164,7 +8250,34 @@ pub(crate) mod link {
                 owner_seen: None,
                 out_due: now,
                 out_fast_until: now,
+                taken: 0,
+                refused: 0,
+                err: None,
+                io_told: None,
             }
+        }
+
+        /// [`Event::Io`] when due: the first state taken, the first refusal, else at most every
+        /// [`IO_TELL_EVERY`] while the counts change.
+        fn io_due(&mut self, slot: u8, now: Instant) -> Option<Event> {
+            let due = match self.io_told {
+                None => true,
+                Some((_, _, 0)) if self.refused > 0 => true,
+                Some((at, t, r)) => {
+                    (t, r) != (self.taken, self.refused)
+                        && now.saturating_duration_since(at) >= IO_TELL_EVERY
+                }
+            };
+            if !due {
+                return None;
+            }
+            self.io_told = Some((now, self.taken, self.refused));
+            Some(Event::Io {
+                slot,
+                taken: self.taken,
+                refused: self.refused,
+                err: self.err,
+            })
         }
 
         /// What an open of this pad answers.
@@ -7467,7 +8580,12 @@ pub(crate) mod link {
                         self.ok();
                         for it in items {
                             let err = a.failed.iter().find(|f| f.slot == it.slot);
-                            self.sent(it, err.map(|f| f.err.as_str()), now);
+                            self.sent(
+                                it,
+                                err.map(|f| f.err.as_str()),
+                                err.and_then(|f| f.code),
+                                now,
+                            );
                         }
                     }
                     Ok(Some(a)) if a.err.as_deref() == Some(ERR_BAD_REQUEST) => {
@@ -7480,11 +8598,16 @@ pub(crate) mod link {
                             return;
                         }
                     }
-                    Ok(Some(a)) if items.len() == 1 && slot_refusal(a.err.as_deref()) => {
-                        // one state (`vpad.state`) refused for its pad alone
+                    Ok(Some(a))
+                        if items.len() == 1
+                            && (slot_refusal(a.err.as_deref())
+                                || a.err.as_deref() == Some(vpad::ERR_FAILED)) =>
+                    {
+                        // one state (`vpad.state`) refused for its pad alone (the console's
+                        // insert failing is about that pad too, not the helper)
                         self.ok();
                         if let Some(it) = items.into_iter().next() {
-                            self.sent(it, a.err.as_deref(), now);
+                            self.sent(it, a.err.as_deref(), a.code, now);
                         }
                     }
                     Ok(Some(_)) | Ok(None) => {
@@ -7581,8 +8704,10 @@ pub(crate) mod link {
         }
 
         /// The helper's answer for one state: `err` its refusal of that item (None: taken).
-        fn sent(&mut self, it: StateItem, err: Option<&str>, now: Instant) {
-            let Some(s) = self.slots.get_mut(&it.slot) else {
+        /// `code`: the errno of a `vpad_failed` refusal, when the helper said it.
+        fn sent(&mut self, it: StateItem, err: Option<&str>, code: Option<i32>, now: Instant) {
+            let slot = it.slot;
+            let Some(s) = self.slots.get_mut(&slot) else {
                 return;
             };
             match err {
@@ -7590,6 +8715,20 @@ pub(crate) mod link {
                     s.seq = it.seq;
                     s.io.commit(it.state, now);
                     s.last_call = now;
+                    s.taken += 1;
+                }
+                Some(vpad::ERR_FAILED) => {
+                    // The pad is there but the console would not take this state (its insert
+                    // failed). Opening it again only resumes the same pad and fails the same way
+                    // (each refusal was a reopen before, and nothing said why): counted and told
+                    // instead, and let go like an unreadable one (the guest's next change goes).
+                    s.seq = it.seq;
+                    s.io.commit(it.state, now);
+                    s.last_call = now;
+                    s.refused += 1;
+                    if code.is_some() {
+                        s.err = code;
+                    }
                 }
                 Some(e) if e == ERR_BAD_REQUEST => {
                     // a state it cannot read is let go (the guest's next change goes) rather
@@ -7603,6 +8742,9 @@ pub(crate) mod link {
                     s.opened = false;
                     s.bind_again();
                 }
+            }
+            if let Some(ev) = s.io_due(slot, now) {
+                (self.events)(ev);
             }
         }
 
@@ -7618,19 +8760,20 @@ pub(crate) mod link {
                     match self.port.states(&self.host, std::slice::from_ref(&it)) {
                         Ok(Some(a)) if a.ok => {
                             let err = a.failed.iter().find(|f| f.slot == it.slot);
+                            let code = err.and_then(|f| f.code);
                             let err = err.map(|f| f.err.clone());
-                            self.sent(it, err.as_deref(), now);
+                            self.sent(it, err.as_deref(), code, now);
                         }
                         Ok(Some(a)) if a.err.as_deref() == Some(ERR_BAD_REQUEST) => {
                             if tries == 1 && it.state.motion.is_some() {
                                 it.state.motion = None;
                                 continue;
                             }
-                            self.sent(it, Some(ERR_BAD_REQUEST), now);
+                            self.sent(it, Some(ERR_BAD_REQUEST), None, now);
                         }
                         Ok(Some(a)) => {
                             let err = a.err.unwrap_or_else(|| "refused".into());
-                            self.sent(it, Some(&err), now);
+                            self.sent(it, Some(&err), a.code, now);
                         }
                         Ok(None) | Err(_) => return false,
                     }
@@ -8210,12 +9353,25 @@ mod tests {
 
     #[test]
     fn the_tv_notice_names_the_guest_and_where_to_answer() {
-        let (title, body) = ask_notice_text("Sam");
+        let (title, body) = ask_notice_text("Sam", false);
         assert_eq!(title, "Sam wants to join Play Together");
         assert_eq!(body, "Answer in PS5Upload or PS5Upload Play");
         assert_eq!(
-            ask_notice_text("").0,
+            ask_notice_text("", false).0,
             "A friend wants to join Play Together"
+        );
+        // Someone who asks to watch: the TV says so.
+        assert_eq!(
+            ask_notice_text("Sam", true).0,
+            "Sam wants to watch Play Together"
+        );
+        // A viewer's ask for a seat (the host may be in the game).
+        let (title, body) = seat_notice_text("Vic");
+        assert_eq!(title, "Vic is watching and asks for a seat");
+        assert_eq!(body, "Answer in PS5Upload or PS5Upload Play");
+        assert_eq!(
+            seat_notice_text("").0,
+            "A friend is watching and asks for a seat"
         );
     }
 
@@ -9776,6 +10932,8 @@ mod tests {
         busy: Mutex<Vec<u8>>,
         /// states answer this slot as not open
         not_open: Mutex<Option<u8>>,
+        /// the console refuses this slot's states (its insert fails with this errno)
+        insert_fails: Mutex<Option<(u8, i32)>>,
         /// states refuse a whole batch holding this slot (an item it cannot read)
         unreadable: Mutex<Option<u8>>,
         /// opens are refused with this (the helper says no, for a pad it had)
@@ -9936,6 +11094,18 @@ mod tests {
                     failed.push(SlotFailure {
                         slot: it.slot,
                         err: "vpad_not_open".into(),
+                        code: None,
+                    });
+                } else if let Some((_, code)) = self
+                    .insert_fails
+                    .lock()
+                    .unwrap()
+                    .filter(|(s, _)| *s == it.slot)
+                {
+                    failed.push(SlotFailure {
+                        slot: it.slot,
+                        err: vpad::ERR_FAILED.into(),
+                        code: Some(code),
                     });
                 } else {
                     self.states.lock().unwrap().push(it.clone());
@@ -10345,6 +11515,79 @@ mod tests {
         // the new pad gets the latest state, its seq from 1 again
         let last = f.states().last().unwrap().clone();
         assert_eq!((last.state.buttons, last.seq), (0x40, 1));
+    }
+
+    /// A console that will not take a pad's states (reported on 4.03: nothing a friend presses
+    /// moves "Who's using this controller?"): the pad is not opened again for each refusal (that
+    /// only resumed the same pad, with nothing said), the refusals are counted with the errno and
+    /// told, and a state the console takes again counts as taken.
+    #[test]
+    fn a_state_the_console_refuses_is_counted_not_reopened() {
+        let f = Arc::new(FakeHelper::default());
+        let (mut st, ev) = link_with(&f);
+        let t = Instant::now();
+        open_slot_t(&mut st, 2, "a", t);
+        let opens = |f: &FakeHelper| f.log().iter().filter(|l| l.starts_with("open")).count();
+        let before = opens(&f);
+        *f.insert_fails.lock().unwrap() = Some((2, -22));
+        for (i, b) in [0x10u32, 0, 0x4000].into_iter().enumerate() {
+            let at = t + Duration::from_millis(100 * i as u64);
+            st.on_cmd(
+                Cmd::State {
+                    slot: 2,
+                    token: "a".into(),
+                    state: st_(b),
+                },
+                at,
+            );
+            st.tick(at);
+        }
+        let at = t + Duration::from_secs(1);
+        st.tick(at);
+        assert_eq!(opens(&f), before, "no reopen for a refused state");
+        assert_eq!(reopens(&ev), 0);
+        let io: Vec<(u64, u64, Option<i32>)> = ev
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Io {
+                    taken,
+                    refused,
+                    err,
+                    ..
+                } => Some((*taken, *refused, *err)),
+                _ => None,
+            })
+            .collect();
+        // the first refusal is told at once, then no more than every IO_TELL_EVERY
+        assert_eq!(io, vec![(0, 1, Some(-22))]);
+        // the console takes them again: the next state counts, told once the gap has passed
+        *f.insert_fails.lock().unwrap() = None;
+        let later = t + link::IO_TELL_EVERY + Duration::from_secs(1);
+        st.on_cmd(
+            Cmd::State {
+                slot: 2,
+                token: "a".into(),
+                state: st_(0x20),
+            },
+            later,
+        );
+        st.tick(later);
+        assert_eq!(f.states().last().unwrap().state.buttons, 0x20);
+        let last = match ev.lock().unwrap().last() {
+            Some(Event::Io {
+                taken,
+                refused,
+                err,
+                ..
+            }) => Some((*taken, *refused, *err)),
+            _ => None,
+        };
+        assert!(
+            matches!(last, Some((1, refused, Some(-22))) if refused >= 2),
+            "{last:?}"
+        );
     }
 
     // ── "Guests play as" (the host's chosen profile per player) ──
@@ -11109,13 +12352,15 @@ mod tests {
         .await
     }
 
+    /// The engine's join routes on a loopback port, accepting as the engine does (TCP_NODELAY:
+    /// `crate::no_delay`).
     async fn serve() -> String {
         let app = router::<()>();
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(
-                l,
+                crate::no_delay(l),
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .await
@@ -11124,8 +12369,15 @@ mod tests {
         format!("ws://{addr}/api/join/ws")
     }
 
+    /// A guest's socket, sending each message at once as the guests' pages and the Play app do
+    /// (TCP_NODELAY). Without it a small write waits for the ack of the last one, and the
+    /// engine's side, sending voice back, holds that ack until its next 20 ms voice bundle: a
+    /// pad frame written after a voice frame reached the helper ~21 ms late at p90 (CI, Linux),
+    /// the test's socket's doing, not the engine's.
     async fn guest(url: &str, hello: serde_json::Value) -> Guest_ {
-        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
+            .await
+            .unwrap();
         ws.send(TMsg::Text(hello.to_string().into())).await.unwrap();
         ws
     }
@@ -11219,6 +12471,7 @@ mod tests {
             h,
             Json(AddrBody {
                 addr: console.into(),
+                room: None,
             }),
         )
         .await;
@@ -11231,6 +12484,7 @@ mod tests {
                 h,
                 Json(AddrBody {
                     addr: console.into(),
+                    room: None,
                 }),
             )
             .await,
@@ -11418,6 +12672,7 @@ mod tests {
             h,
             Json(AddrBody {
                 addr: console.into(),
+                room: None,
             }),
         )
         .await;
@@ -11456,7 +12711,8 @@ mod tests {
                 h,
                 Json(KickBody {
                     addr: console.into(),
-                    player: 2,
+                    player: Some(2),
+                    id: None,
                     block: None,
                 }),
             )
@@ -11536,6 +12792,7 @@ mod tests {
                 h,
                 Json(AddrBody {
                     addr: console.into(),
+                    room: None,
                 }),
             )
             .await,
@@ -11623,6 +12880,7 @@ mod tests {
                 h,
                 Json(AddrBody {
                     addr: console.into(),
+                    room: None,
                 }),
             )
             .await,
@@ -11727,6 +12985,7 @@ mod tests {
             h,
             Json(AddrBody {
                 addr: console.into(),
+                room: None,
             }),
         )
         .await;
@@ -11741,6 +13000,7 @@ mod tests {
                 h,
                 Json(AddrBody {
                     addr: console.into(),
+                    room: None,
                 }),
             )
             .await,
@@ -11778,6 +13038,7 @@ mod tests {
             h,
             Json(AddrBody {
                 addr: "10.77.0.250:9295".into(),
+                room: None,
             }),
         )
         .await;
@@ -11995,6 +13256,7 @@ mod tests {
                 h,
                 Json(AddrBody {
                     addr: console.into(),
+                    room: None,
                 }),
             )
             .await,
@@ -12131,6 +13393,7 @@ mod tests {
                 h,
                 Json(AddrBody {
                     addr: console.into(),
+                    room: None,
                 }),
             )
             .await,
@@ -12221,6 +13484,13 @@ mod tests {
         include!("join_room_tests.rs");
     }
 
+    // Viewers in Play Rooms: people who watch with no seat.
+    mod viewers {
+        include!("join_viewers_tests.rs");
+        include!("join_viewers_bench.rs");
+        include!("join_test_guest_tests.rs");
+    }
+
     // The real engine with PS5Upload Play's own network code (apps/play play-cli).
     mod play_cli {
         include!("play_cli_e2e_tests.rs");
@@ -12249,6 +13519,7 @@ mod tests {
                     h,
                     Json(AddrBody {
                         addr: console.into(),
+                        room: None,
                     }),
                 )
                 .await,
@@ -12274,13 +13545,27 @@ mod tests {
         sam.send(TMsg::Text(r#"{"leave":1}"#.into())).await.unwrap();
         drop(sam);
 
-        // Without asking for one: none.
+        // The first ask the host sees, once it is there.
+        let first_ask = || async {
+            for _ in 0..200 {
+                let s = host_state(console).await;
+                if let Some(a) = s["pending"].as_array().and_then(|a| a.first()) {
+                    return a.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("no ask in time");
+        };
+
+        // Without asking for one: none. And nothing says Kim played here before.
         let mut kim = guest(
             &url,
             serde_json::json!({"hello": {"invite": key, "name": "Kim"}}),
         )
         .await;
         assert_eq!(next(&mut kim).await["stage"], "asking");
+        let a = first_ask().await;
+        assert!(a["friend"].is_null(), "no pass, no proof: {a}");
         allow_next(console, true).await;
         let j = next(&mut kim).await;
         assert_eq!(j["stage"], "joined", "{j}");
@@ -12288,17 +13573,69 @@ mod tests {
         kim.send(TMsg::Text(r#"{"leave":1}"#.into())).await.unwrap();
         drop(kim);
 
-        // The host closes Play Together; Sam asks again with the pass and no name: it opens for
-        // the ask and, people you've played with getting in without asking (Play Rooms' default,
-        // scenario audit), lets them straight in by Sam's name.
-        close_party(console);
-        assert_eq!(open_playing_count(), 0);
+        // Sam comes back with a new invite and shows the pass with it: the invite asks the host
+        // as always, the ask says Sam played here before, and no second pass is made.
+        let mut sam = guest(
+            &url,
+            serde_json::json!({"hello": {"invite": key, "name": "Sam", "remember": true, "again": pass}}),
+        )
+        .await;
+        assert_eq!(next(&mut sam).await["stage"], "asking");
+        let a = first_ask().await;
+        assert_eq!(a["came"], "invite", "{a}");
+        assert!(a["friend"]["since_unix"].as_u64().is_some(), "{a}");
+        allow_next(console, true).await;
+        let j = next(&mut sam).await;
+        assert_eq!(j["stage"], "joined", "{j}");
+        assert!(j.get("friend").is_none(), "a pass is not given again: {j}");
+        sam.send(TMsg::Text(r#"{"leave":1}"#.into())).await.unwrap();
+        drop(sam);
+        // Somebody else's made-up pass beside the invite proves nothing.
+        let mut eve = guest(
+            &url,
+            serde_json::json!({"hello": {"invite": key, "name": "Sam", "pass": "B".repeat(43)}}),
+        )
+        .await;
+        assert_eq!(next(&mut eve).await["stage"], "asking");
+        let a = first_ask().await;
+        assert!(a["friend"].is_null(), "{a}");
+        allow_next(console, false).await;
+        assert_eq!(next(&mut eve).await["why"], "denied");
+        drop(eve);
+
+        // The room is open and people you've played with get in without asking (Play Rooms'
+        // default): Sam's pass, with no name, lets them straight in by Sam's name.
+        tokio::time::sleep(crate::join_friends::AGAIN_GAP).await;
         let mut sam = guest(&url, serde_json::json!({"hello": {"again": pass}})).await;
         let j = next(&mut sam).await;
         let s = host_state(console).await;
-        assert_eq!(s["guests"][0]["name"], "Sam", "{s}");
+        // The guest who is in now: one who just left may still be listed ahead of them.
+        let here = s["guests"]
+            .as_array()
+            .and_then(|g| g.iter().find(|g| g["connected"] == true))
+            .unwrap_or_else(|| panic!("nobody is in: {s}"));
+        assert_eq!(here["name"], "Sam", "{s}");
+        assert!(here["friend"].is_object(), "{s}");
         assert_eq!(j["stage"], "joined", "{j}");
         assert!(j.get("friend").is_none(), "a pass is not given again: {j}");
+        sam.send(TMsg::Text(r#"{"leave":1}"#.into())).await.unwrap();
+        drop(sam);
+
+        // The host closes Play Together; Sam asks again: it opens for the ask, and the host is
+        // asked whatever the switch says (nobody walks into a room that was closed). The ask
+        // says who it is.
+        close_party(console);
+        assert_eq!(open_playing_count(), 0);
+        tokio::time::sleep(crate::join_friends::AGAIN_GAP).await;
+        let mut sam = guest(&url, serde_json::json!({"hello": {"again": pass}})).await;
+        assert_eq!(next(&mut sam).await["stage"], "asking");
+        let a = first_ask().await;
+        assert_eq!(a["came"], "again", "{a}");
+        assert_eq!(a["name"], "Sam", "{a}");
+        assert!(a["friend"].is_object(), "{a}");
+        allow_next(console, true).await;
+        let j = next(&mut sam).await;
+        assert_eq!(j["stage"], "joined", "{j}");
         sam.send(TMsg::Text(r#"{"leave":1}"#.into())).await.unwrap();
         drop(sam);
 

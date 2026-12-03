@@ -77,6 +77,13 @@ pub trait Router: Send + Sync {
     fn usb(&self, _host: &str) -> Option<UsbLink> {
         None
     }
+    /// The console did not answer at its home address just now (`what` names the attempt:
+    /// "discovery", "pairing", "helper"). Look again now instead of waiting for the next probe:
+    /// true when the console is now reached another way, so the caller dials again (#1055: a
+    /// phone that had just left Wi-Fi kept dialling the home address).
+    fn home_failed(&self, _host: &str, _what: &str) -> bool {
+        false
+    }
 }
 
 static ROUTER: RwLock<Option<Arc<dyn Router>>> = RwLock::new(None);
@@ -107,6 +114,12 @@ pub fn dialed(host: &str, port: u16, to: &str, ok: bool) {
     r.dialed(host, port, to, ok);
 }
 
+/// `host` (no port) did not answer at its home address for `what`: true when the router now
+/// sends it another way (dial again with [`dial`]).
+pub fn home_failed(host: &str, what: &str) -> bool {
+    current().is_some_and(|r| r.home_failed(host, what))
+}
+
 /// The console's USB adapter, once it has reported one.
 pub fn usb(host: &str) -> Option<UsbLink> {
     current()?.usb(host)
@@ -122,6 +135,49 @@ pub fn link_of(host: &str, dialed: &str) -> Option<Link> {
     })
 }
 
+type ChangeHook = Arc<dyn Fn(&str) + Send + Sync>;
+static ON_CHANGE: RwLock<Vec<ChangeHook>> = RwLock::new(Vec::new());
+
+/// Told (with the console's host, no port) each time the router starts sending a console
+/// another way: home to Tailscale or back. What a connection remembered about the old way (the
+/// AVA1 pool's "it does not answer", a session dialled there) is let go then (#1055).
+pub fn on_change(f: impl Fn(&str) + Send + Sync + 'static) {
+    ON_CHANGE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arc::new(f));
+}
+
+/// The router sends `host` another way now: tells every [`on_change`] listener.
+pub fn changed(host: &str) {
+    let hooks = ON_CHANGE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in hooks {
+        f(host);
+    }
+}
+
+/// Which way a connection to `host` that dialled `dialed` ("ip:port") went, for a log line: the
+/// home network, the console's USB adapter, or Tailscale (this app's own node, or the Tailscale
+/// app). Addresses only, never names or keys.
+pub fn way(host: &str, dialed: &str) -> &'static str {
+    let to = dialed.parse::<SocketAddr>().ok();
+    let own = host.parse::<std::net::IpAddr>().ok();
+    if to.is_some_and(|t| Some(t.ip()) == own) || to.is_none() {
+        return "the home network";
+    }
+    if link_of(host, dialed).is_some_and(|l| matches!(l, Link::Usb { .. })) {
+        return "its USB adapter";
+    }
+    match via(host) {
+        Via::TailnetDirect { .. } => "Tailscale (this app's own, direct)",
+        Via::TailnetRelayed => "Tailscale (this app's own, relayed)",
+        Via::System => "Tailscale (the Tailscale app)",
+        // Routed, yet the router says home now: it changed its mind since the dial.
+        Via::Lan if to.is_some_and(|t| t.ip().is_loopback()) => "Tailscale (this app's own)",
+        Via::Lan => "another address",
+    }
+}
+
 /// `host:port` for a dial, through the router when it says so: the AVA1 pool's form.
 pub fn dial_str(addr: &str, port: u16) -> String {
     let host = crate::events::console_host(addr);
@@ -132,11 +188,39 @@ pub fn dial_str(addr: &str, port: u16) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
 
-    struct Fake;
+    /// Consoles that leave home once a use reports home silent ([`away_after_home_fails`]):
+    /// host -> (where the router sends them then, has home failed yet).
+    type Away = HashMap<String, (SocketAddr, bool)>;
+    static AWAY: Mutex<Option<Away>> = Mutex::new(None);
+
+    /// Test seam for the dial-time fallback (#1055): `host` is dialled at home (None) until a use
+    /// calls [`home_failed`] for it; from then on every port goes to `to`. Installs the shared
+    /// test router (every test in this crate installs the same one, so they do not race).
+    pub(crate) fn away_after_home_fails(host: &str, to: SocketAddr) {
+        AWAY.lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(host.to_string(), (to, false));
+        install(Arc::new(Fake));
+    }
+
+    pub(crate) struct Fake;
     impl Router for Fake {
+        fn home_failed(&self, host: &str, _what: &str) -> bool {
+            let mut g = AWAY.lock().unwrap();
+            match g.as_mut().and_then(|m| m.get_mut(host)) {
+                Some(e) => {
+                    e.1 = true;
+                    true
+                }
+                None => false,
+            }
+        }
         fn usb(&self, host: &str) -> Option<UsbLink> {
             (host == "192.0.2.252").then(|| UsbLink {
                 addr: Some("198.51.100.9:9120".parse().unwrap()),
@@ -145,6 +229,14 @@ mod tests {
             })
         }
         fn dial(&self, host: &str, port: u16, udp: bool) -> Option<SocketAddr> {
+            if let Some((to, true)) = AWAY
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(host).copied())
+            {
+                return Some(to);
+            }
             (host == "192.0.2.250")
                 .then(|| SocketAddr::from(([127, 0, 0, 1], port + if udp { 1000 } else { 0 })))
         }
@@ -183,5 +275,44 @@ mod tests {
             Some(Link::Console)
         );
         assert!(!via("192.0.2.252").is_tailnet());
+    }
+
+    #[test]
+    fn the_log_names_the_way_each_connection_went() {
+        install(Arc::new(Fake));
+        assert_eq!(
+            way("192.0.2.250", "127.0.0.1:41000"),
+            "Tailscale (this app's own, relayed)"
+        );
+        assert_eq!(way("192.0.2.250", "192.0.2.250:9120"), "the home network");
+        assert_eq!(way("192.0.2.252", "198.51.100.9:9120"), "its USB adapter");
+        assert_eq!(way("192.0.2.251", "192.0.2.251:9120"), "the home network");
+    }
+
+    #[test]
+    fn a_way_change_reaches_every_listener() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        on_change(|h| {
+            if h == "192.0.2.240" {
+                SEEN.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        changed("192.0.2.240");
+        changed("192.0.2.241");
+        assert_eq!(SEEN.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_use_that_finds_home_silent_asks_the_router_again() {
+        let to: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        away_after_home_fails("192.0.2.249", to);
+        // At home until something says home is silent.
+        assert_eq!(dial("192.0.2.249", 9302, true), None);
+        assert!(home_failed("192.0.2.249", "discovery"));
+        assert_eq!(dial("192.0.2.249", 9302, true), Some(to));
+        // A console the router has no other way to: still home, and the caller gives up.
+        assert!(!home_failed("192.0.2.251", "discovery"));
+        assert_eq!(dial("192.0.2.251", 9302, true), None);
     }
 }

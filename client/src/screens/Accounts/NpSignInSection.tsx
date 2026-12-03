@@ -3,9 +3,11 @@ import { useNavigate } from "react-router";
 import { ExternalLink, KeyRound, LogIn, Undo2 } from "lucide-react";
 
 import {
+  klogChunk,
   profileNpBackup,
   profileNpRestore,
   profileNpState,
+  remoteplayReadiness,
   sendPayloadChecked,
   type NpState,
   type ProfileInfo,
@@ -13,11 +15,12 @@ import {
 import { payloadSendRefusalText } from "../../lib/payloadSendRefusal";
 import { Button, Card, ErrorCard, SuccessCard } from "../../components";
 import { useConfirm } from "../../components/ConfirmDialog";
-import { hostOf } from "../../lib/addr";
+import { hostOf, transferAddr } from "../../lib/addr";
 import { openExternalUrl } from "../../lib/openExternalUrl";
 import { usePayloadCopy } from "../../lib/payloadCopy";
 import { isTauriEnv } from "../../lib/tauriEnv";
 import { useTr } from "../../state/lang";
+import { log } from "../../state/logs";
 import {
   NP_FAKE_SIGNIN_ID,
   NP_FAKE_SIGNIN_PAGE,
@@ -26,6 +29,16 @@ import {
   npUndo,
 } from "./npSignIn";
 import { humanizeCaught } from "../../lib/humanizeError";
+import { clearSignInMark, keepSignInMark, npSignedIn, signInFacts } from "./signInMark";
+import { crashWords, newPayloadCrash } from "./payloadCrash";
+import { npSignInConfirmMessage } from "./accountInfoWarning";
+
+/** How long np-fake-signin's files and settings are waited for after it is sent, and how often
+ *  the console is asked: it writes them within a second or two of starting. */
+const READ_BACK_TRIES = 6;
+const READ_BACK_EVERY_MS = 1500;
+/** The most the helper hands out of the console's kernel log in one read. */
+const KLOG_READ_BYTES = 64 * 1024;
 
 /** "Sign in to PlayStation Network (offline)": earthonion's np-fake-signin, run from here.
  *
@@ -37,9 +50,12 @@ import { humanizeCaught } from "../../lib/humanizeError";
 export function NpSignInSection({
   addr,
   info,
+  onChanged,
 }: {
   addr: string;
   info: ProfileInfo | null;
+  /** A sign-in was run or undone: the screen around this may read the console again. */
+  onChanged?: () => void;
 }) {
   const tr = useTr();
   const navigate = useNavigate();
@@ -54,6 +70,18 @@ export function NpSignInSection({
   // (Sign out) can be greyed out. So the helper keeps a copy of everything it overwrites
   // before it runs, and Undo puts that copy back.
   const target = npBackupTarget(info);
+  // np-fake-signin writes its sign-in settings onto account 1 as well, whatever account the
+  // user is in. On the one console this was reported from (#971), a user in account 2 was gone
+  // from the PS5 at the restart after each run, while the same console's first user stayed.
+  const otherSlot = readiness.kind === "ready" && readiness.slot > 1 ? readiness.slot : 0;
+  const firstName = otherSlot ? ((info?.slots ?? []).find((x) => x.slot === 1)?.name ?? "").trim() : "";
+  const slotWarn = otherSlot
+    ? tr(
+        "profile.np.slot_warn",
+        { user: readiness.kind === "ready" ? readiness.username : "", slot: otherSlot, first: firstName || "1" },
+        "{user} is account {slot}, not this PS5's first account. The sign-in tool also writes its settings onto account 1 ({first}), and on a PS5 where this was tried, {user} was gone after the restart. Safer: play as the PS5's first user and set that one up instead. A copy of both accounts' settings is kept first, so Undo sign-in puts them back.",
+      )
+    : null;
   // The library's copy, else one the user picks.
   const { copy, choose } = usePayloadCopy(NP_FAKE_SIGNIN_ID, {
     title: tr("profile.np.pick_title", undefined, "Choose the np-fake-signin file"),
@@ -108,13 +136,37 @@ export function NpSignInSection({
           "Put back ({count} settings and files). Restart the PS5 to finish.",
         ),
       );
+      clearSignInMark(hostOf(addr));
+      log.info("np-signin", `undo: ${r.written} settings and files put back for uid 0x${(target.uid >>> 0).toString(16)}`);
       await refreshNpState();
+      onChanged?.();
     } catch (e) {
       setError(humanizeCaught(e));
     } finally {
       setBusy(null);
     }
   }
+
+  /** What np-fake-signin left for the account, asked until its online ID and auth file are both
+   *  there or the tries run out. The last answer either way; null when it can't be read.
+   *  `eachTry` runs after every ask that did not find the sign-in. */
+  async function readBackSignIn(
+    slot: number,
+    uid: number,
+    eachTry?: () => Promise<void>,
+  ): Promise<NpState | null> {
+    let last: NpState | null = null;
+    for (let i = 0; i < READ_BACK_TRIES; i++) {
+      if (i > 0) await new Promise((r) => setTimeout(r, READ_BACK_EVERY_MS));
+      last = await profileNpState(slot, uid, addr).catch(() => last);
+      if (npSignedIn(last)) break;
+      await eachTry?.();
+    }
+    return last;
+  }
+
+  /** The console's kernel log since it was last read ("" when it can't be read). */
+  const readKlog = () => klogChunk(addr, KLOG_READ_BYTES).catch(() => "");
 
   /** The np-fake-signin file to send: the copy shown, else one the user picks (null: cancelled). */
   async function signInFile(): Promise<string | null> {
@@ -134,19 +186,9 @@ export function NpSignInSection({
     if (!file) return;
     const ok = await confirm({
       title: tr("profile.np.confirm_title", undefined, "Sign this account in?"),
-      message: tr(
-        "profile.np.confirm_body_v2",
-        { user: readiness.username },
-        "np-fake-signin writes PlayStation Network sign-in files and settings for {user} on the PS5. Nothing is sent to Sony. Restart the PS5 afterwards.",
-      )
-        .concat("\n\n")
-        .concat(
-          tr(
-            "profile.np.side_effect",
-            undefined,
-            'Known side effect: afterwards some consoles ask to "Temporarily Disable PS5 Console Restrictions" before any game opens, and Settings > Users and Accounts > Other > Sign out can stay greyed out. The app first keeps a copy of everything np-fake-signin changes on the PS5, so Undo sign-in here puts it back.',
-          ),
-        ),
+      // #971: the sign-in writes the account's PSN settings, which is changing account
+      // information, so the region-lock language warning goes here too.
+      message: npSignInConfirmMessage(tr, { user: readiness.username, slotWarn }),
       confirmLabel: tr("profile.np.sign_in", undefined, "Sign in"),
     });
     if (!ok) return;
@@ -178,16 +220,70 @@ export function NpSignInSection({
         (wrapped as Error & { cause?: unknown }).cause = e;
         throw wrapped;
       }
+      // When the console booted, before the run: the sign-in is only in use after a restart,
+      // and Play's checklist tells one by this changing.
+      const before = await remoteplayReadiness(transferAddr(hostOf(addr))).catch(() => null);
+      // The console's kernel log as it is now: a crash of the payload is told by what is new
+      // in it after the send (#990).
+      const klogBefore = await readKlog();
       setBusy(tr("profile.np.sending", undefined, "Sending it to the PS5…"));
       await sendPayloadChecked(hostOf(addr), file);
+      // Sent is not run: read back what it leaves. One that stopped on the console (its own
+      // check failed, or this firmware) must not look like a sign-in done (#990). The kernel log
+      // is read on every try: it is a small ring that other lines push the crash out of.
+      let klogAfter = "";
+      const after = await readBackSignIn(target.slot, target.uid, async () => {
+        klogAfter += await readKlog();
+      });
+      const facts = signInFacts(after, before);
+      setNpState(after);
+      if (after && !npSignedIn(after)) {
+        const crash = newPayloadCrash(klogBefore, klogAfter);
+        if (crash) {
+          const what = crashWords(crash);
+          log.warn("np-signin", `the payload crashed on the console (${what}); ${facts}`);
+          setError(
+            tr(
+              "profile.np.payload_crashed",
+              { what },
+              "The sign-in payload (np-fake-signin) crashed on this PS5 ({what}), so nothing was signed in. Make sure the file is the latest PS5 build from its project page (not the PS4 build or an older copy), then restart the PS5, run your jailbreak and try again. If it crashes again, save a report on the Bug Report page.",
+            ),
+          );
+          onChanged?.();
+          return;
+        }
+        log.warn("np-signin", `sent, but its sign-in data is not on the console: ${facts}`);
+        setError(
+          tr(
+            "profile.np.sent_unverified",
+            { user: target.username, facts },
+            "np-fake-signin was sent, but its sign-in data did not appear on the PS5 ({facts}). It may have stopped: look for its message on the PS5's screen, make sure {user} is the user signed in there, and try once more. If it is the same again, save a report on the Bug Report page.",
+          ),
+        );
+        onChanged?.();
+        return;
+      }
+      log.info("np-signin", `ran for slot ${target.slot}: ${facts}`);
+      keepSignInMark(hostOf(addr), {
+        uid: target.uid,
+        slot: target.slot,
+        name: target.username,
+        bootSec: before?.boot_time_sec && before.boot_time_sec > 0 ? before.boot_time_sec : null,
+      });
       setDone(
-        tr(
-          "profile.np.sent_file",
-          undefined,
-          "np-fake-signin ran on the PS5. Restart the PS5 to finish; the account then shows as signed in, and Settings > System > Remote Play can be turned on.",
-        ),
+        after
+          ? tr(
+              "profile.np.sent_verified",
+              undefined,
+              "np-fake-signin ran, and its sign-in data is on the PS5 (read back). Restart the PS5 now: the PS5 only uses it after a restart. Then run your jailbreak and send the helper again.",
+            )
+          : tr(
+              "profile.np.sent_file",
+              undefined,
+              "np-fake-signin ran on the PS5. Restart the PS5 to finish; the account then shows as signed in, and Settings > System > Remote Play can be turned on.",
+            ),
       );
-      await refreshNpState();
+      onChanged?.();
     } catch (e) {
       setError(payloadSendRefusalText(e));
     } finally {
@@ -276,6 +372,15 @@ export function NpSignInSection({
             "Ready: {user} (account {slot}) is activated.",
           )}
       </div>
+
+      {slotWarn && (
+        <div
+          className="mb-3 rounded-[var(--radius-field)] border border-[var(--color-warn)]/40 px-3 py-2 text-xs"
+          data-testid="profile-np-slot-warn"
+        >
+          {slotWarn}
+        </div>
+      )}
 
       {undo === "no_backup" && (
         <div

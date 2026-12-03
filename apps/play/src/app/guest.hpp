@@ -5,9 +5,17 @@
 #pragma once
 #include "../core/chat.hpp"
 #include "../core/proto.hpp"
+#include "../core/quiet.hpp"
+#include "../core/role.hpp"
 #include "../core/rooms.hpp"
 #include "../net/net.hpp"
 #include "../net/route.hpp"
+
+namespace play::json
+{
+class Doc;
+class Writer;
+} // namespace play::json
 
 #include <atomic>
 #include <cstdint>
@@ -97,6 +105,12 @@ struct GuestView
     char chat_note[12] = {};   // the engine's last chat note ("slow", "off", "muted")
     std::uint64_t chat_note_us = 0;
     unsigned voice_in = 0, voice_out = 0; // frames heard / sent
+    // Viewers (13.0.8; core/role.hpp): this join asked to watch; the role the host's engine says
+    // (and its last change, for the words on the TV); the engine knows viewers at all.
+    bool asked_watch = false;
+    role::State role;
+    bool engine_viewers = false;
+    role::SeatAsk seat; // the last answer to ask_seat() (13.0.10)
 };
 
 // How a join goes beyond the code (docs/EASY_JOIN.md): an invite link's key, a friend pass, asking
@@ -127,6 +141,12 @@ struct JoinExtras
     char group[80] = {};
     // Coming back to a game after this app was closed (a host restart, a crash): the resume token.
     char resume[80] = {};
+    // Asks to watch, not to play (13.0.8). Set only for a room whose engine lists "viewers" (its
+    // card or its preview said so): an older engine would seat the asker as a player.
+    bool viewer = false;
+    // The hub this app's own way across the internet signals through (Way::rtc, docs/ROUTES.md):
+    // the waiting room's hub, ws:// or wss://. "" = none.
+    char hub[128] = {};
 };
 
 class Guest
@@ -150,7 +170,8 @@ class Guest
         return running_.load();
     }
     GuestView view() noexcept;
-    // From the pad thread while joined; false when it could not go (not joined, socket gone).
+    // From the pad thread while joined; false when it could not go (not joined, socket gone, or
+    // this guest watches: a viewer's controller never reaches the game, core/role.hpp).
     bool send_pad(const proto::PadState &s) noexcept;
     // The console came back to the front after its sockets were let go: reconnect now.
     void nudge() noexcept
@@ -163,6 +184,16 @@ class Guest
     // The way in use now (false: no ways were set, or none picked yet): "Back to game" goes back
     // the same way.
     bool route_in_use(route::Candidate &out) noexcept;
+    // While in a game the host's engine says something every second (the status, its pings, the
+    // answers to this app's pings). Nothing at all for this long: the computer is off, asleep or
+    // unplugged, and the session comes back with its token (or ends as lost) instead of holding
+    // a still picture for as long as the system keeps the dead socket.
+    static constexpr unsigned kQuietMs = 12000;
+    // Tests: a shorter wait.
+    void set_quiet_ms(unsigned ms) noexcept
+    {
+        quiet_ms_.store(ms);
+    }
     // Testing: let the socket go as a suspend does (the session then comes back with its token).
     void drop_socket() noexcept
     {
@@ -183,6 +214,9 @@ class Guest
     bool release() noexcept;
     bool send_flag(int sid) noexcept;
     bool send_ready() noexcept; // {"ready": true} in the host's ready check
+    // {"seat_ask": true}: a viewer asks the host for a seat (13.0.10). False unless this guest
+    // watches in a room whose engine named the role. The answer lands in view().seat.
+    bool ask_seat() noexcept;
     // A copy of the chat (the guest thread adds to it).
     void chat_copy(chat::Log &out) noexcept;
     void chat_read() noexcept;
@@ -199,6 +233,20 @@ class Guest
     // guest_route.cpp: the ways (docs/ROUTES.md)
     bool route_open(net::WsClient &ws, int way, int *status) noexcept;
     bool route_is_bridge(int way) noexcept; // -1: the one in use
+    // guest_rtc.cpp: this app's own way across the internet (the hub, the knock, the channel)
+    bool route_open_rtc(net::WsClient &ws, const route::Candidate &c, int way) noexcept;
+    bool route_is_rtc(int way) noexcept; // -1: the one in use
+    // A failed join on the app's own internet way: the bridge to try next, -1 none (or the
+    // failure was one the bridge would meet too).
+    int route_rtc_fallback() noexcept;
+    // The knock this app makes on a room's lobby (PROTOCOL.md "Knocks"), for the rtc way and the
+    // bridge's v2 ask: its JSON object into w.
+    void knock_json(json::Writer &w) noexcept;
+    // One knock answer from the host (data.knock): 0 keep going, 1 let in (token kept), -1 refused
+    // (why set). A challenge is sealed with `gid` and sent with send(); "wait" sets asking.
+    using KnockSend = bool (*)(void *arg, const char *json);
+    int knock_answer(const json::Doc &d, int obj, const char *gid, KnockSend send, void *arg, char *why,
+                     std::size_t why_cap, bool *extend) noexcept;
     void route_pick() noexcept;
     void route_tick(std::uint64_t now) noexcept;
     void route_switch_step() noexcept; // the route thread's half of a change of way
@@ -275,6 +323,11 @@ class Guest
     // "old" (no /api/join/bridge there: older than 13.0.0) or "unreachable"
     char bridge_why_[16] = {};
     char bridge_at_[64] = {};
+    // why the last try over this app's own internet way failed ("" none): rtc's own reason
+    // (`hub`, `no_room`, `room_full`, `mismatch`, `offer`, `no_direct`, `udp`, `knock_<why>`,
+    // `password`)
+    char rtc_why_[24] = {};
+    std::size_t msg_cap_ = 0;
     // Play Rooms
     chat::Log chat_;
     chat::Rate chat_rate_;
@@ -282,6 +335,12 @@ class Guest
     char room_pk_[100] = {};
     bool host_restarting_ = false; // the engine said "waiting": its session restarts (a longer window)
     std::atomic<bool> released_{false};
+    std::atomic<unsigned> quiet_ms_{kQuietMs};
+    // The role as the senders read it (any thread): watching, and let to talk. view_.role has
+    // the whole of it.
+    std::atomic<bool> watching_{false}, may_talk_{false};
+    bool may(role::Up what) const noexcept;
+    void take_role(const proto::GuestEvent &e) noexcept;
     void handle_room_text(const char *t, std::size_t n) noexcept;
     bool seal_and_send(const char *pw) noexcept;
 };

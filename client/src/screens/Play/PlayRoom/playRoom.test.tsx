@@ -9,11 +9,16 @@ import { RoomChatBox } from "../../../components/RoomChatBox";
 import { PingBars } from "../../../components/PingBars";
 import { KnockForm } from "../../../components/RoomsBrowserCore";
 import { readJoinState } from "../playTogetherState";
-import { playerActions } from "./PlayerMenu";
+import { playerActions, stillThatPlayer } from "./PlayerMenu";
 import { closeQuestion, listedText, RoomHeader } from "./RoomHeader";
-import { ApprovalFields, createBody } from "./CreateRoom";
+import { ApprovalFields, createBody, CreateRoomFields, draftProblem } from "./CreateRoom";
+import { JoinAsks } from "../PlayTogether";
+import { VisibilityPicker } from "./roomControls";
+import { readRoomAsk, readSavedRoom } from "../../../lib/room/room";
+import { useRoomDraft } from "../../../state/roomDraft";
 import { refusalText } from "./useRoomActions";
 import type { RoomCard } from "../../../lib/room/rooms";
+import { artImage } from "../../../lib/room/roomArt";
 
 const html = (el: ReactElement) => renderToStaticMarkup(<MemoryRouter>{el}</MemoryRouter>);
 const tr = ((_k: string, _v: Record<string, unknown> | undefined, f: string) => f) as never;
@@ -36,6 +41,10 @@ const card: RoomCard = {
   estMs: 70,
   ageS: 0,
   pk: null,
+  art: null,
+  viewersIn: 0,
+  viewersMax: 0,
+  net: "unknown",
 };
 
 describe("Play Room screens", () => {
@@ -52,6 +61,25 @@ describe("Play Room screens", () => {
     expect(full).toMatch(/disabled=""[^>]*data-testid="room-card-action"/);
     const old = html(<RoomCardView card={{ ...card, proto: 5 }} expected={null} action="update" onAction={() => {}} />);
     expect(old).toContain("Update to join (needs PS5Upload 16.0.0 or newer)");
+  });
+
+  it("a room card's cover: this device's own, else the host's blur, else a letter", () => {
+    const props = { card, expected: null, action: "ask" as const, onAction: () => {} };
+    const letter = html(<RoomCardView {...props} />);
+    expect(letter).toContain(">I</span>");
+    expect(letter).not.toContain("room-card-art");
+    // The blur: a picture made on this device from the host's code, and no letter over it.
+    const blur = artImage("AUmQpiLXZ4yXd2abdpmZKHKIiH6J6IiJ")!;
+    const withArt = html(<RoomCardView {...props} art={blur} />);
+    expect(withArt).toContain('data-testid="room-card-art"');
+    expect(withArt).toContain(`src="${blur}"`);
+    expect(withArt).not.toContain(">I</span>");
+    // The viewer's own sharp cover wins.
+    const own = html(<RoomCardView {...props} art={blur} cover={<b data-testid="own-cover" />} />);
+    expect(own).toContain("own-cover");
+    expect(own).not.toContain("room-card-art");
+    // A code that is no code gives no picture: the letter.
+    expect(html(<RoomCardView {...props} art={artImage("<img src=x>")} />)).toContain(">I</span>");
   });
 
   it("ping bars: bars, word and ms; hollow for an estimate", () => {
@@ -102,7 +130,7 @@ describe("Play Room screens", () => {
   });
 
   it("player menu: free seats, Player 1 never for strangers, mutes, remove", () => {
-    const g = { player: 2, status: "playing" as const, streamSeat: false, room: { source: "rooms" as const, tag: null, muted: { voice: false, chat: true }, fromRooms: true, speaking: false, ready: false, joinedAt: null, client: null } };
+    const g = { player: 2, status: "playing" as const, streamSeat: false, room: { source: "rooms" as const, tag: null, muted: { voice: false, chat: true }, fromRooms: true, friend: null, speaking: false, ready: false, joinedAt: null, client: null } };
     const o = { size: 4, taken: [2, 3], streamSeatAllowed: true, pictureHere: false, voice: true, chat: true };
     expect(playerActions(g, o)).toEqual([{ kind: "move", to: 4 }, { kind: "mute_voice", on: true }, { kind: "mute_chat", on: false }, { kind: "remove" }]);
     const friend = { ...g, room: { ...g.room, fromRooms: false, source: "invite" as const } };
@@ -110,6 +138,16 @@ describe("Play Room screens", () => {
     expect(playerActions(friend, { ...o, pictureHere: true }).some((a) => a.kind === "give1")).toBe(false);
     expect(playerActions({ ...friend, player: 1, streamSeat: true }, o).some((a) => a.kind === "take1")).toBe(true);
     expect(playerActions({ ...g, status: "left" as const }, o)).toEqual([]);
+  });
+
+  it("Remove acts only on the person it asked about, not whoever has the seat by then", () => {
+    const asked = { id: 7, player: 2 };
+    expect(stillThatPlayer(asked, { id: 7, player: 2, status: "playing" })).toBe(true);
+    // They left and someone else took Player 2 while the question was up.
+    expect(stillThatPlayer(asked, { id: 9, player: 2, status: "playing" })).toBe(false);
+    expect(stillThatPlayer(asked, { id: 7, player: 3, status: "playing" })).toBe(false);
+    expect(stillThatPlayer(asked, { id: 7, player: 2, status: "left" })).toBe(false);
+    expect(stillThatPlayer(asked, null)).toBe(false);
   });
 
   it("create sends only what was set, the password only when long enough", () => {
@@ -128,6 +166,85 @@ describe("Play Room screens", () => {
       household: true,
     });
     expect(refusalText(tr, "size_below_players", 3)).toBe("3 people are in; remove someone first.");
+  });
+
+  it("create starts from the last room's settings and sends only what changed", () => {
+    installWindowStub();
+    const saved = readSavedRoom({
+      name: "Couch chaos",
+      name_default: "Alex's room",
+      player: "Alex",
+      player_default: "Alex",
+      visibility: "friends",
+      size: 3,
+      password: true,
+      approval: { friends: false, password: true },
+      chat: "quick",
+      watchers: 0,
+      nearby: false,
+    })!;
+    useRoomDraft.getState().clear();
+    const out = html(<CreateRoomFields invites="anywhere" savedSize={4} defaultName="PS5's room" saved={saved} />);
+    expect(out).toContain('data-testid="room-saved-note"');
+    expect(out).toMatch(/value="Alex"[^>]*data-testid="room-player-name"|data-testid="room-player-name"[^>]*value="Alex"/);
+    expect(out).toMatch(/value="Couch chaos"/);
+    expect(out).toContain("Your room still has the password from last time.");
+    expect(out).toContain('data-testid="room-password-remove"');
+    // Friends is the one picked, with how friends work under it.
+    expect(out).toMatch(/data-testid="room-vis-friends"><input[^>]*checked=""/);
+    expect(out).toContain('data-testid="room-friends-how"');
+    // Nothing changed: nothing sent, the engine opens the same room.
+    expect(createBody({}, saved)).toEqual({});
+    expect(createBody({ name: "Couch chaos", player: " Alex " }, saved)).toEqual({});
+    // A name emptied goes back to its default; a new one is sent; so is "Your name".
+    expect(createBody({ name: "  " }, saved)).toEqual({ name: "" });
+    expect(createBody({ name: "Movie night", player: "Sam" }, saved)).toEqual({ name: "Movie night", player: "Sam" });
+    // The kept password: left alone, removed, or replaced; "the password lets people in" needs one.
+    expect(createBody({ approval: { friends: true, password: true } }, saved).approval).toEqual({ friends: true, password: true });
+    expect(createBody({ password_remove: true, approval: { friends: true, password: true } }, saved)).toEqual({
+      password: "",
+      approval: { friends: true, password: false },
+    });
+    expect(createBody({ password_remove: true, password: "newpass" }, saved)).toEqual({ password: "newpass" });
+    expect(createBody({ password_remove: true })).toEqual({});
+    // A first room: no note, an empty name with the default as its placeholder.
+    const fresh = readSavedRoom({ name_default: "Sunny Otter's room", player_default: "Sunny Otter" });
+    const first = html(<CreateRoomFields invites="anywhere" savedSize={4} defaultName="PS5's room" saved={fresh} />);
+    expect(first).not.toContain('data-testid="room-saved-note"');
+    expect(first).toContain('placeholder="Sunny Otter"');
+    expect(first).toContain("Sunny Otter&#x27;s room");
+    expect(first).not.toContain('data-testid="room-friends-how"');
+    // A name or password that can't be used holds the start.
+    expect(draftProblem({ password: "abc" })).toBe(true);
+    expect(draftProblem({ player: "www.example.com" })).toBe(true);
+    expect(draftProblem({ name: "Couch chaos", player: "Alex", password: "abcd" })).toBe(false);
+    expect(draftProblem({})).toBe(false);
+  });
+
+  it("how friends work is said where Friends or Public is picked", () => {
+    const friends = html(<VisibilityPicker value="friends" onPick={() => {}} publicWhy={null} />);
+    expect(friends).toContain("How friends work:");
+    expect(html(<VisibilityPicker value="private" onPick={() => {}} publicWhy={null} />)).not.toContain("How friends work:");
+  });
+
+  it("an ask says who it is only as far as it was checked", () => {
+    const ask = (o: Record<string, unknown>) => [{ id: 1, name: "Sam", room: readRoomAsk(o) }];
+    // Proven by the friend pass: the mark, when they last played and what.
+    const friend = html(<JoinAsks addr="c" asks={ask({ came: "again", friend: { since_unix: 1_700_000_000, last_unix: 1_700_000_000, game: "ASTRO BOT" } })} />);
+    expect(friend).toContain('data-testid="pt-ask-friend"');
+    expect(friend).toContain("Played with you before");
+    expect(friend).toContain("ASTRO BOT");
+    expect(friend).not.toContain('data-testid="pt-ask-new"');
+    // Says "friends", shows nothing: new here.
+    const says = html(<JoinAsks addr="c" asks={ask({ came: "friends" })} />);
+    expect(says).toContain('data-testid="pt-ask-new"');
+    expect(says).not.toContain("Played with you before");
+    // A friend's name without the pass.
+    const fake = html(<JoinAsks addr="c" asks={ask({ came: "rooms", like_friend: "Sam" })} />);
+    expect(fake).toContain("Not the Sam you played with");
+    expect(fake).not.toContain("Played with you before");
+    // An invite the host handed out: no note.
+    expect(html(<JoinAsks addr="c" asks={ask({ came: "invite" })} />)).not.toContain("pt-ask-overlay-trust");
   });
 
   it("approvals offer the household switch (engine approval.household)", () => {

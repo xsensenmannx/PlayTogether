@@ -233,13 +233,37 @@ pub(crate) async fn connect(url: &str) -> Result<Ws, String> {
         } else {
             Box::new(tcp)
         };
-        let (ws, _) = tokio_tungstenite::client_async_with_config(url, io, Some(config))
+        let (ws, _) = tokio_tungstenite::client_async_with_config(request(url)?, io, Some(config))
             .await
             .map_err(|e| format!("WebSocket: {e}"))?;
         Ok(ws)
     })
     .await
     .map_err(|_| "timed out".to_string())?
+}
+
+/// The upgrade request to the hub at `url`, naming this engine in the client header (the hub's
+/// client gate, `ps5upload_hub::client`): every engine socket to a hub (hosting, the bridge for
+/// PS5Upload Play, a share, the friends lookup) goes through [`connect`].
+pub(crate) fn request(
+    url: &str,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = url
+        .into_client_request()
+        .map_err(|_| "bad hub address".to_string())?;
+    req.headers_mut().insert(
+        ps5upload_hub::client::CLIENT_HEADER,
+        client_id()
+            .parse()
+            .map_err(|_| "bad client id".to_string())?,
+    );
+    Ok(req)
+}
+
+/// This engine as the hub's client header names it (`engine/13.0.17`).
+pub(crate) fn client_id() -> String {
+    ps5upload_hub::client::client_id(ps5upload_hub::client::ENGINE, env!("CARGO_PKG_VERSION"))
 }
 
 fn frame(v: serde_json::Value) -> WsMsg {
@@ -413,12 +437,22 @@ async fn session(
                         }
                         match field("type").as_str() {
                             "offer" => {
+                                let net = field("net");
                                 let _ = cmd.send(Cmd::Offer {
                                     room: room.clone(),
-                                    gid,
+                                    gid: gid.clone(),
                                     sdp: field("sdp"),
                                     signal: sig_tx.clone(),
                                 });
+                                // The guest's own word for its network (netcheck's letter), when
+                                // its offer carries one.
+                                if !net.is_empty() && net.len() <= 2 {
+                                    let _ = cmd.send(Cmd::PeerNet {
+                                        room: room.clone(),
+                                        gid,
+                                        net,
+                                    });
+                                }
                             }
                             "candidate" => {
                                 let _ = cmd.send(Cmd::Remote {

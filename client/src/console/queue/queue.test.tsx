@@ -8,9 +8,10 @@ vi.mock("../api", async (importOriginal) => {
 
 import { call } from "../api";
 import { t } from "../strings";
-import { addToQueue, cancelQueued, itemFor, linePosition, moveToTop, parseQueue, setPaused, type Queue, type QueueItem } from "./queue";
-import { itemLine, QueueView } from "./QueueList";
-import { sheetActions, smbSheetActions } from "../files/Files";
+import { addToQueue, cancelQueued, itemFor, linePosition, moveToTop, parseQueue, queueChanged, queueNow, setPaused, watchQueue, type Queue, type QueueItem } from "./queue";
+import { itemLine, queueActionError, QueueView } from "./QueueList";
+import { ApiError } from "../api";
+import { shareQueueKey, sheetActions, smbSheetActions } from "../files/Files";
 
 const mockCall = vi.mocked(call);
 
@@ -106,6 +107,19 @@ describe("the console's queue (#982)", () => {
     expect(smbSheetActions()).toContain("queue");
   });
 
+  it("#1001: Files offers Install for a package on a share, and for nothing else there", () => {
+    const pkg = { name: "update.pkg", kind: "file" as const, size: 10, mtime: 0 };
+    const entries = [pkg, { ...pkg, name: "notes.txt" }, { ...pkg, name: "folder.pkg", kind: "dir" as const }] as never;
+    expect(smbSheetActions(["update.pkg"], entries)).toEqual(["install", "clipcopy", "copy", "queue"]);
+    expect(smbSheetActions(["notes.txt"], entries)).toEqual(["clipcopy", "copy", "queue"]);
+    expect(smbSheetActions(["folder.pkg"], entries)).not.toContain("install");
+    // a selection of several is copied, never installed in one press
+    expect(smbSheetActions(["update.pkg", "notes.txt"], entries)).not.toContain("install");
+    // the queue item carries the key Games gives that package, so its page shows this install
+    expect(shareQueueKey("smb://3fa2c1d0/Games/PS5/backport (5.xx to 10.xx)/update.pkg")).toBe("3fa2c1d0:Games/PS5/backport (5.xx to 10.xx)/update.pkg");
+    expect(shareQueueKey("/data/update.pkg")).toBeUndefined();
+  });
+
   it("calls the helper's routes", async () => {
     mockCall.mockResolvedValue({ id: 9 });
     await expect(addToQueue({ kind: "install", src: "/data/a.pkg", name: "a" })).resolves.toBe(9);
@@ -115,5 +129,53 @@ describe("the console's queue (#982)", () => {
     await moveToTop(9);
     await setPaused(true);
     expect(mockCall.mock.calls.map((c) => c[0])).toEqual(["/api/queue/add", "/api/queue/cancel", "/api/queue/top", "/api/queue/pause"]);
+  });
+
+  it("a read that answers late never puts the old queue back after Cancel", async () => {
+    // the page hidden: no timers, only the reads this test asks for
+    vi.stubGlobal("document", { hidden: true, addEventListener: () => {}, removeEventListener: () => {} });
+    const answers: Array<(v: unknown) => void> = [];
+    mockCall.mockImplementation(((path: string) =>
+      path === "/api/queue" ? new Promise((res) => answers.push(res)) : Promise.resolve({})) as never);
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+    const running = { items: [{ id: 1, kind: "copy", state: "running", src: "smb://nas/A" }] };
+    let changes = 0;
+    const stop = watchQueue(() => changes++);
+    try {
+      answers[0](running);
+      await flush();
+      expect(queueNow().items.map((i) => i.id)).toEqual([1]);
+      queueChanged(); // the poll's read, still on its way...
+      await cancelQueued(1); // ...when Cancel reads again
+      expect(answers).toHaveLength(3);
+      answers[2]({ items: [] }); // the read after Cancel answers first
+      await flush();
+      expect(queueNow().items).toHaveLength(0);
+      const seen = changes;
+      answers[1](running); // the older read answers last: dropped
+      await flush();
+      expect(queueNow().items).toHaveLength(0);
+      expect(changes).toBe(seen);
+      queueChanged(); // the next read is shown as usual
+      answers[3](running);
+      await flush();
+      expect(queueNow().items.map((i) => i.id)).toEqual([1]);
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("queue action errors", () => {
+  it("says nothing when the item ended or started before the press arrived, and clears with the next action", () => {
+    // Remove pressed twice: the second finds it ended. Move to top on one that just started.
+    expect(queueActionError(new ApiError(409, "ended"))).toBeNull();
+    expect(queueActionError(new ApiError(409, "not_pending"))).toBeNull();
+    expect(queueActionError(new ApiError(404, "unknown_item"))).toBeNull();
+    // the next action starts with no line
+    expect(queueActionError(null)).toBeNull();
+    // a real failure is still said
+    expect(queueActionError(new ApiError(500, "io_error"))).toBeTruthy();
   });
 });

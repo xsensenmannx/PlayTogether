@@ -14,6 +14,7 @@ async fn open_room(console: &str) -> serde_json::Value {
             h,
             Json(AddrBody {
                 addr: console.into(),
+                room: None,
             }),
         )
         .await,
@@ -39,6 +40,165 @@ fn fresh_settings() {
     });
     let _ = jr::set_password(None);
     jr::test_clear_blocks();
+}
+
+/// "Room settings should stay": what the host set is there for the next room (and shown before
+/// it opens, `room_saved`), with the room closed too; a lock is one room's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_settings_stay_for_the_next_room() {
+    let _turn = PARTY_TESTS.lock().await;
+    fresh_settings();
+    let console = "10.77.0.147";
+    let f = Arc::new(FakeHelper::default());
+    set_helper(console, f.clone());
+    set_live(console, 1);
+
+    // Nothing set yet: the defaults, and a default name that is a person's, not a machine's.
+    let s = host_state(console).await;
+    assert_eq!(s["open"], false);
+    let saved = &s["room_saved"];
+    assert_eq!(saved["visibility"], "private", "{s}");
+    assert_eq!(saved["size"], 4);
+    assert_eq!(saved["password"], false);
+    assert!(saved["name"].is_null() && saved["player"].is_null(), "{s}");
+    let nick = saved["player_default"].as_str().unwrap().to_string();
+    assert_eq!(nick, jr::host_player_now(&jr::RoomCfg::default()));
+    assert_eq!(saved["name_default"], format!("{nick}'s room"));
+
+    // Set with the room closed (the host's name refused when it breaks the rules).
+    let (code, v) = set_room(console, serde_json::json!({"player": "www.example.com"})).await;
+    assert_eq!(
+        (code, v["error"].as_str(), v["field"].as_str()),
+        (StatusCode::CONFLICT, Some("name"), Some("player")),
+        "{v}"
+    );
+    let (code, v) = set_room(
+        console,
+        serde_json::json!({"name": "Couch chaos", "player": "Alex", "visibility": "friends",
+            "size": 3, "password": "hunter22", "approval": {"friends": false}, "chat": "quick",
+            "watchers": 0, "nearby": false}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let saved = &v["room_saved"];
+    assert_eq!(
+        (
+            &saved["name"],
+            &saved["player"],
+            &saved["visibility"],
+            &saved["size"],
+            &saved["password"],
+            &saved["approval"]["friends"],
+            &saved["chat"],
+            &saved["voice"],
+            &saved["watchers"],
+            &saved["nearby"],
+        ),
+        (
+            &"Couch chaos".into(),
+            &"Alex".into(),
+            &"friends".into(),
+            &3.into(),
+            &true.into(),
+            &false.into(),
+            &"quick".into(),
+            &serde_json::Value::Null,
+            &0.into(),
+            &false.into(),
+        ),
+        "{v}"
+    );
+
+    // The room opens as it was left, with nothing sent.
+    let s = open_room(console).await;
+    let r = &s["room"];
+    assert_eq!(r["name"], "Couch chaos", "{s}");
+    assert_eq!((&r["player"], &r["player_custom"]), (&"Alex".into(), &true.into()));
+    assert_eq!((&r["visibility"], &r["size"], &r["password"]), (&"friends".into(), &3.into(), &true.into()));
+    assert_eq!(r["approval"]["friends"], false);
+    assert_eq!(s["room_saved"]["name"], "Couch chaos");
+    // Locked, closed and opened again: the lock was that room's; the rest stays.
+    let (_, v) = set_room(console, serde_json::json!({"lock": true})).await;
+    assert_eq!(v["room"]["lock"], true);
+    close_party(console);
+    let s = open_room(console).await;
+    assert_eq!(s["room"]["lock"], false, "{s}");
+    assert_eq!(s["room"]["name"], "Couch chaos");
+    assert_eq!(s["room"]["password"], true);
+
+    // The host's name changes at once, and "" goes back to the default (the room's name with it
+    // once that is cleared too).
+    let (_, v) = set_room(console, serde_json::json!({"player": "Robin"})).await;
+    assert_eq!(v["room"]["player"], "Robin");
+    let (_, v) = set_room(console, serde_json::json!({"player": "", "name": ""})).await;
+    assert_eq!(v["room"]["player"], nick.as_str(), "{v}");
+    assert_eq!(v["room"]["player_custom"], false);
+    assert_eq!(v["room"]["name"], format!("{nick}'s room"));
+    close_party(console);
+    fresh_settings();
+    let _ = f;
+}
+
+async fn open_with(console: &str, room: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    let (ci, h) = local();
+    let r = open(
+        ci,
+        h,
+        Json(AddrBody {
+            addr: console.into(),
+            room: Some(room),
+        }),
+    )
+    .await;
+    let code = r.status();
+    (code, body(r).await)
+}
+
+/// "Create a Play Room" sends its choices with the open (`room`): the room opens with them. They
+/// were dropped, so a room the host made Public opened Private and never reached the Rooms list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_room_opens_with_the_choices_it_was_created_with() {
+    let _turn = PARTY_TESTS.lock().await;
+    fresh_settings();
+    let console = "10.77.0.148";
+    let f = Arc::new(FakeHelper::default());
+    set_helper(console, f.clone());
+
+    // No stream yet: not_playing, and nothing kept (the client asks again once it is up).
+    let (code, v) = open_with(console, serde_json::json!({"visibility": "public"})).await;
+    assert_eq!((code, v["error"].as_str()), (StatusCode::CONFLICT, Some("not_playing")), "{v}");
+    assert_eq!(host_state(console).await["room_saved"]["visibility"], "private");
+
+    set_live(console, 1);
+    // A refused choice opens nothing, and says why as a room change does.
+    let (code, v) = open_with(console, serde_json::json!({"name": "PS5Upload night"})).await;
+    assert_eq!((code, v["error"].as_str()), (StatusCode::CONFLICT, Some("name")), "{v}");
+    assert_eq!(host_state(console).await["open"], false);
+    let (code, _) = open_with(console, serde_json::json!("public")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    // What the client sends (CreateRoom.tsx createBody, room.ts engineBody).
+    let (code, s) = open_with(
+        console,
+        serde_json::json!({"name": "Couch night", "visibility": "public", "public_ok": true,
+            "size": 3, "lang": "en", "region": "hidden", "unknown_later_field": 1}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{s}");
+    assert_eq!(s["open"], true, "{s}");
+    let r = &s["room"];
+    assert_eq!(
+        (&r["visibility"], &r["name"], &r["size"], &r["public_ok"]),
+        (&"public".into(), &"Couch night".into(), &3.into(), &true.into()),
+        "{s}"
+    );
+    // Opening the open room again with nothing changes nothing.
+    let s = open_room(console).await;
+    assert_eq!(s["room"]["visibility"], "public");
+    test_close_party(console);
+    set_live(console, 0);
+    fresh_settings();
+    let _ = f;
 }
 
 /// The room's settings, size, lock, unique names and the refusal words, over the guest socket.
@@ -282,7 +442,8 @@ async fn knocks_passwords_blocks() {
             h,
             Json(KickBody {
                 addr: console.into(),
-                player,
+                player: Some(player),
+                id: None,
                 block: Some("room".into()),
             }),
         )
@@ -384,7 +545,7 @@ async fn friend_passes_skip_strangers_and_end_with_a_remove() {
     // The host removes Sam: Sam's pass is taken back; Kim's stays.
     let (mut sam, sam_player, sam_pass) = passes.remove(0);
     let (mut kim, _, kim_pass) = passes.remove(0);
-    assert!(room_api::kick_and_block(console, sam_player, None));
+    assert!(room_api::kick_sel(console, room_api::Sel::Player(sam_player), None));
     assert_eq!(next_with(&mut sam, "bye").await["bye"], "removed");
     let mut back = guest(&url, serde_json::json!({"hello": {"again": sam_pass}})).await;
     assert_eq!(
@@ -745,6 +906,9 @@ async fn the_helper_s_owner_reading_marks_a_pick() {
     test_close_party(console);
 }
 
+/// The website's origin, as the guest and Rooms pages send it.
+const SITE: &str = ps5upload_hub::config::GUEST_PAGE_ORIGIN;
+
 /// The lobby on a real hub: the card (proof of work), a knock that needs the password sealed to
 /// the room key, the host letting them in, the token, and the preview relayed by the hub.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -757,6 +921,14 @@ async fn the_lobby_lists_the_room_and_runs_a_sealed_knock() {
         ..ps5upload_hub::Config::default()
     };
     cfg.rooms.pow_bits = 8;
+    // The public hub's strictest client gate: this engine must name itself (hosting, its card,
+    // its rooms proxy); the test reads and knocks as the website's page.
+    cfg.rooms.client_gate = ps5upload_hub::client::Gate::Enforce;
+    cfg.rooms.client_min_engine = ps5upload_hub::client::Version::parse(env!("CARGO_PKG_VERSION"));
+    // The test reads the list over and over: a short cache, and no limit on a reader.
+    cfg.rooms.list_cache = Duration::from_millis(100);
+    cfg.rooms.throttle.0[ps5upload_hub::throttle::Class::List.index()] =
+        ps5upload_hub::throttle::Rule::new(10_000.0, 1_000.0);
     let hub = ps5upload_hub::Hub::start(cfg, std::sync::Arc::new(|_: &str| {}))
         .await
         .unwrap();
@@ -776,12 +948,78 @@ async fn the_lobby_lists_the_room_and_runs_a_sealed_knock() {
     set_helper(console, f.clone());
     set_live(console, 1);
     open_room(console).await;
+    // While the room is Private it shows only as a locked summary: a listing id of the hub's
+    // own, the lock, the players and the time open; never the lobby id, a name, the host or its
+    // key. The host's panel still says Private (not listed).
+    {
+        let list = |q: &'static str| {
+            let url = format!("{hub_http}/rooms{q}");
+            tokio::task::spawn_blocking(move || {
+                let cfg = ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .proxy(None)
+                    .build();
+                ureq::Agent::new_with_config(cfg)
+                    .get(&url)
+                    .header("origin", SITE)
+                    .call()
+                    .unwrap()
+                    .body_mut()
+                    .read_to_string()
+                    .unwrap()
+            })
+        };
+        let mut body = String::new();
+        for _ in 0..100 {
+            body = list("?locked=1").await.unwrap();
+            if body.contains("\"lid\"") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let rooms = v["rooms"].as_array().unwrap();
+        assert_eq!(rooms.len(), 1, "{body}");
+        let mut keys: Vec<&str> = rooms[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["age_s", "lid", "locked", "slots"], "{body}");
+        let lobby = crate::join_net::lobby::lobby_id().expect("the lobby runs");
+        assert!(!body.contains(&lobby), "{body}");
+        let pk = jr::with_secrets(|x| x.key.public()).unwrap();
+        assert!(!body.contains(&pk), "{body}");
+        // An app that does not ask for summaries sees no room at all.
+        let plain: serde_json::Value = serde_json::from_str(&list("").await.unwrap()).unwrap();
+        assert_eq!(plain["rooms"], serde_json::json!([]));
+        let st = host_state(console).await;
+        assert_eq!(st["room"]["listed"]["state"], "off", "{st}");
+    }
+    // The console has a cover for the game (the artwork the app shows).
+    let cover_png = {
+        let rgba = crate::room_art::tests::cover(128, 128, [220, 40, 30], [20, 30, 160]);
+        let img = image::RgbaImage::from_raw(128, 128, rgba).unwrap();
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    };
+    let art_code = crate::room_art::code_for_image(&cover_png).unwrap();
+    let art_id = ps5upload_hub::rooms::art_id(&art_code);
+    *crate::join_net::lobby::TEST_COVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(cover_png);
     let (code, v) = set_room(
         console,
-        serde_json::json!({"visibility": "public", "name": "Couch chaos"}),
+        serde_json::json!({"visibility": "public", "name": "Couch chaos",
+            "game": {"title": "It Takes Two", "id": "PPSA01234"}}),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["room"]["cover_art"], true, "{v}");
     let lobby = crate::join_net::lobby::lobby_id().expect("the lobby runs");
 
     // The card shows in the hub's list.
@@ -791,7 +1029,11 @@ async fn the_lobby_lists_the_room_and_runs_a_sealed_knock() {
                 .http_status_as_error(false)
                 .proxy(None)
                 .build();
-            let mut r = ureq::Agent::new_with_config(cfg).get(&path).call().unwrap();
+            let mut r = ureq::Agent::new_with_config(cfg)
+                .get(&path)
+                .header("origin", SITE)
+                .call()
+                .unwrap();
             let code = r.status().as_u16();
             let body = r.body_mut().read_to_string().unwrap();
             (code, body)
@@ -799,6 +1041,25 @@ async fn the_lobby_lists_the_room_and_runs_a_sealed_knock() {
         .await
         .unwrap()
     };
+    // A program that does not name itself is not served (the gate), the website's page is.
+    let unnamed = {
+        let url = format!("{hub_http}/rooms");
+        tokio::task::spawn_blocking(move || {
+            let cfg = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .proxy(None)
+                .build();
+            ureq::Agent::new_with_config(cfg)
+                .get(&url)
+                .call()
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(unnamed, 403);
     let mut listed = false;
     for _ in 0..100 {
         let (_, b) = get(format!("{hub_http}/rooms")).await;
@@ -809,6 +1070,17 @@ async fn the_lobby_lists_the_room_and_runs_a_sealed_knock() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(listed, "the card reached the hub");
+    // The card carries the cover's blur code: the list has its id, the lookup the code, and this
+    // engine's proxy passes the lookup on.
+    let (_, b) = get(format!("{hub_http}/rooms")).await;
+    assert!(b.contains(&format!("\"art\":\"{art_id}\"")), "{b}");
+    assert!(!b.contains(&art_code), "{b}");
+    let (code, b) = get(format!("{hub_http}/rooms/art?i={art_id}")).await;
+    assert_eq!(code, 200, "{b}");
+    let want = serde_json::json!({"art": {art_id.clone(): art_code.clone()}});
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap(), want);
+    let via = crate::join::room_api::rooms_art_proxy_for_test(&art_id).await;
+    assert_eq!(via, (200, want.to_string()));
     until("listed", || {
         with_party(&host_key(console), |p| {
             matches!(p.room.listed, jr::Listed::Until(_))
@@ -822,7 +1094,12 @@ async fn the_lobby_lists_the_room_and_runs_a_sealed_knock() {
     assert!(b.contains("Couch chaos"), "{b}");
 
     // A guest knocks: challenge, sealed password, the host's answer, the token.
-    let (mut ws, _) = tokio_tungstenite::connect_async(&hub_ws).await.unwrap();
+    let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+        hub_ws.as_str(),
+    )
+    .unwrap();
+    req.headers_mut().insert("origin", SITE.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let send = |v: serde_json::Value| TMsg::Text(v.to_string().into());
     ws.send(send(serde_json::json!({"v": 1, "t": "join", "room": lobby})))
         .await
@@ -882,6 +1159,52 @@ async fn the_lobby_lists_the_room_and_runs_a_sealed_knock() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(gone, "the card left the list");
+    // The host turns the cover off: the next card carries none.
+    let (code, v) = set_room(
+        console,
+        serde_json::json!({"visibility": "public", "cover_art": false}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["room"]["cover_art"], false, "{v}");
+    let mut body = String::new();
+    for _ in 0..100 {
+        body = get(format!("{hub_http}/rooms")).await.1;
+        if body.contains("Couch chaos") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(body.contains("Couch chaos"), "{body}");
+    assert!(body.contains("It Takes Two"), "{body}");
+    assert!(!body.contains("\"art\""), "{body}");
+    // …and no cover on the console means none either, with the setting on.
+    set_room(console, serde_json::json!({"visibility": "private"})).await;
+    for _ in 0..100 {
+        if !get(format!("{hub_http}/rooms")).await.1.contains("Couch chaos") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    *crate::join_net::lobby::TEST_COVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    set_room(
+        console,
+        serde_json::json!({"visibility": "public", "cover_art": true,
+            "game": {"title": "Another Game", "id": "PPSA09999"}}),
+    )
+    .await;
+    for _ in 0..100 {
+        body = get(format!("{hub_http}/rooms")).await.1;
+        if body.contains("Another Game") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(body.contains("Another Game"), "{body}");
+    assert!(!body.contains("\"art\""), "{body}");
+    set_room(console, serde_json::json!({"visibility": "private"})).await;
     test_close_party(console);
     crate::join_net::lobby::changed();
     crate::join_net::lobby::TEST_LOBBY.store(false, Ordering::Relaxed);

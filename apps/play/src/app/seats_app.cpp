@@ -64,6 +64,10 @@ void App::seats_frame(std::uint64_t now) noexcept
         if (p.user < 0)
             continue;
         seats_.pad(p.user, p.name, p.connected, now);
+        // Nobody plays beside a viewer: a viewer's token is no way to a seat (the engine refuses
+        // it), so another controller's ✕ asks for nothing while this PS5 watches.
+        if (gv.role.viewer())
+            continue;
         if (!seats_.hold(p.user, p.cross && p.in_front, now))
             continue;
         // ✕ held 1 s: a seat of its own, in the first player's group
@@ -137,6 +141,11 @@ void App::seats_frame(std::uint64_t now) noexcept
                 continue;
             }
         }
+        // The controller goes to this player's seat by who is signed in, each frame: someone who
+        // signed out and back in while their place is kept (60 s) plays on, in whichever slot
+        // their controller has now; another user in the old slot is never this seat's.
+        if (sv.phase == GuestView::joined)
+            platform::attach_pad(user, seat_[i]);
         // its own leave chord, or a controller off for longer than its place is kept
         if (platform::pad_leave(user) || seats_.expired(user, now))
         {

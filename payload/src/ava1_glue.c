@@ -6,6 +6,7 @@
 #include "app_dump.h"
 #include "archive_extract.h"
 #include "console_convert.h"
+#include "console_download.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -15,9 +16,11 @@
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ava1_aead.h"
 #include "ava1_data.h"
+#include "ava1_ends.h"
 #include "ava1_events.h"
 #include "ava1_app_gen.h"
 #include "ava1_journal.h"
@@ -39,6 +42,10 @@
 
 #define AVA1_DIR "/data/ps5upload/ava"
 #define AVA1_JOBS AVA1_DIR "/jobs"
+/* The job event log a bug report reads with fs.read, so outside AVA1_DIR: fs.read refuses the
+ * trust store's folder, and the log's old place there (AVA1_DIR "/events.log") could never be
+ * read. ava1_events.c rolls it at 1 MiB into ".old" beside it, like the helper's other logs. */
+#define AVA1_EVENTS_PATH "/data/ps5upload/ava1_events.log"
 
 /* Set once, before the server starts (so before any rpc call): the data layer is running.
  * Without it the data plane's methods are unknown here, matching the missing CAP. */
@@ -78,6 +85,17 @@ static void on_pair_request(const char *peer_name, uint32_t code) {
 }
 
 static void on_log(const char *msg) { fprintf(stderr, "%s\n", msg); }
+
+/* Why a connection the server served ended (#986): every one goes to stderr.log, and the ring a
+ * bug report reads keeps them too, except a lane that ended only because its session already had
+ * (the session's own record, kept, says why). */
+static void on_end(const ava1_end_t *e) {
+    char line[AVA1_ENDS_LINE];
+    (void)ava1_end_format(e, line, sizeof line);
+    fprintf(stderr, "[ava1] connection ended: %s\n", line);
+    if (e->lane != 0 && e->reason == AVA1_END_SESSION_ENDED) return;
+    ava1_ends_add(line);
+}
 
 /* The mesh (mesh.c) answers who may connect and keeps the device list; it reaches the server through
  * these. */
@@ -240,6 +258,8 @@ int ava1_payload_start(void) {
     cfg.refused = mesh_refused;
     cfg.rpc = rpc;
     cfg.log = on_log;
+    ava1_ends_open(AVA1_ENDS_PATH);
+    cfg.on_end = on_end;
     {
         ava1_data_cfg_t dc;
         int rc;
@@ -254,7 +274,11 @@ int ava1_payload_start(void) {
             on_log("ava1: cannot create the jobs folder; transfers are unavailable");
         } else {
             /* The human-readable job event log a bug report reads (SPEC section 7.3 / Task 9). */
-            ava1_events_set_path(AVA1_DIR "/events.log");
+            ava1_events_set_path(AVA1_EVENTS_PATH);
+            /* The copies at the old place stopped growing and nothing can read them: removed by
+             * their exact names, nothing else in the trust store's folder is touched. */
+            (void)unlink(AVA1_DIR "/events.log");
+            (void)unlink(AVA1_DIR "/events.log.old");
             ava1_log_event("payload start: data layer up");
             /* Wall time only here: GC compares file mtimes, which are wall-clock. */
             rc = ava1_jobs_gc(AVA1_JOBS, (int64_t)time(NULL), 7 * 86400);
@@ -278,6 +302,7 @@ int ava1_payload_start(void) {
                 webui_pkg_register_ops(); /* job.run: the console page's package install */
                 archive_extract_register(); /* job.run: an archive extracted on the console */
                 console_convert_register(); /* job.run: a game inspected or converted on the console */
+                console_download_register(); /* job.run: a link downloaded by the console (Download to PS5) */
                 app_dump_register(); /* job.run: a running title dumped to a drive */
             }
         }

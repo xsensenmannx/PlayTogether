@@ -212,6 +212,8 @@ methods! {
     (PLAY_GRANT, 204, "PLAY_GRANT"),
     (PADS_LIST, 205, "PADS_LIST"),
     (USBNET, 206, "USBNET"),
+    (HOME_RESTART, 207, "HOME_RESTART"),
+    (REG_READ, 208, "REG_READ"),
 }
 
 /// A management call the payload refused.
@@ -401,6 +403,7 @@ job_ops! {
     (APP_DUMP, 13, "APP_DUMP", "app_dump"),
     (CONSOLE_CONVERT, 14, "CONSOLE_CONVERT", "console_convert"),
     (TREE_SIZE, 15, "FS_SIZE", "fs_size"),
+    (CONSOLE_DOWNLOAD, 16, "CONSOLE_DOWNLOAD", "console_download"),
 }
 
 /// How one long operation is run and followed.
@@ -537,6 +540,10 @@ pub fn call_with(
     let timeout = within_deadline(label, timeout.unwrap_or(DEFAULT_TIMEOUT))?;
     if let Some(t) = current() {
         if let Some(reply) = t.call(addr, method, label, body, timeout)? {
+            // A helper that answers its status is up: a helper just sent there has started.
+            if method.id == m::NODE_STATUS.id {
+                crate::loader_gate::helper_answered(addr);
+            }
             return Ok(reply);
         }
         return Err(helper_not_ava1(label));

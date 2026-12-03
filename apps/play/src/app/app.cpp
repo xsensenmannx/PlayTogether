@@ -106,12 +106,23 @@ int clampi(int v, int lo, int hi) noexcept
 {
     return v < lo ? lo : v > hi ? hi : v;
 }
+
+// What names a row of the computers' list (stay::Kept): the computer, not its place in the list
+// (a look that one computer did not answer takes its row away and shifts the others).
+void pick_key(const PickItem &it, char *out, std::size_t cap) noexcept
+{
+    if (it.kind == PickItem::type)
+        std::snprintf(out, cap, "type");
+    else
+        std::snprintf(out, cap, "%d|%s|%u", static_cast<int>(it.kind), it.addr, static_cast<unsigned>(it.port));
+}
 } // namespace
 
 App::App(const char *version, ui::Image bg, ui::Image logo) noexcept : version_{version}, bg_{bg}, logo_{logo}
 {
     pthread_mutex_init(&disc_lock_, nullptr);
     pthread_mutex_init(&helper_lock_, nullptr);
+    pthread_mutex_init(&token_lock_, nullptr);
     std::size_t cap = 0;
     std::uint8_t *b = platform::message_buffer(0, &cap);
     static Guest guest(platform::sinks(), b, cap);
@@ -204,25 +215,59 @@ void App::save() noexcept
 void App::on_token(const char *addr, std::uint16_t port, const char *token, void *ctx) noexcept
 {
     auto *app = static_cast<App *>(ctx);
-    // Called on the companion's thread; the settings are only written from here and the main
-    // thread's save() reads them: a token is a short copy, and saving again is harmless.
-    // kept by the engine's id when known (an address change is no re-pair); a Tailscale forward
-    // on this console is never remembered as the computer's address
-    Host *h = app->host_id_[0] ? app->settings_.remember_id(app->host_id_, app->host_addr_[0] ? app->host_addr_ : addr,
-                                                           app->host_addr_[0] ? app->host_port_ : port, nullptr)
-                               : app->settings_.remember(addr, port, nullptr);
-    if (h)
-        std::snprintf(h->token, sizeof h->token, "%s", token);
-    app->save();
+    // Called on the companion's thread: only handed over. The settings and settings.txt are the
+    // main thread's (take_tokens), so nothing is changed or saved from two threads at once.
+    pthread_mutex_lock(&app->token_lock_);
+    if (app->n_tokens_ == 4)
+    {
+        // the oldest makes room (the newest token is the one the engine takes)
+        for (int i = 1; i < 4; ++i)
+            app->tokens_[i - 1] = app->tokens_[i];
+        --app->n_tokens_;
+    }
+    TokenNote &t = app->tokens_[app->n_tokens_++];
+    std::snprintf(t.addr, sizeof t.addr, "%s", addr);
+    t.port = port;
+    std::snprintf(t.token, sizeof t.token, "%s", token);
+    pthread_mutex_unlock(&app->token_lock_);
+}
+
+void App::take_tokens() noexcept
+{
+    TokenNote got[4];
+    pthread_mutex_lock(&token_lock_);
+    const int n = n_tokens_;
+    for (int i = 0; i < n; ++i)
+        got[i] = tokens_[i];
+    n_tokens_ = 0;
+    pthread_mutex_unlock(&token_lock_);
+    for (int i = 0; i < n; ++i)
+    {
+        // kept by the engine's id when known (an address change is no re-pair); a Tailscale
+        // forward on this console is never remembered as the computer's address
+        Host *h = host_id_[0] ? settings_.remember_id(host_id_, host_addr_[0] ? host_addr_ : got[i].addr,
+                                                     host_addr_[0] ? host_port_ : got[i].port, nullptr)
+                              : settings_.remember(got[i].addr, got[i].port, nullptr);
+        if (h)
+            std::snprintf(h->token, sizeof h->token, "%s", got[i].token);
+    }
+    if (n)
+        save();
 }
 
 // ---- navigation -----------------------------------------------------------------------------
 void App::go(Screen s) noexcept
 {
     if (depth_ < 8)
+    {
+        // the row the cursor is on here, to come back to it (settle_back)
+        stack_kept_[depth_] = kept_;
         stack_[depth_++] = screen_;
+    }
     screen_ = s;
     sel_ = 0;
+    kept_ = stay::Kept{};
+    kept_lost_us_ = 0;
     dirty_ = true;
     if (s == Screen::pick)
         start_discovery();
@@ -234,40 +279,47 @@ void App::back() noexcept
     if (screen_ == Screen::host)
         stop_host();
     // (discovery runs while the home or pick screen is up: easy_frame)
+    stay::Kept was;
     if (depth_ > 0)
-        screen_ = stack_[--depth_];
+    {
+        --depth_;
+        screen_ = stack_[depth_];
+        was = stack_kept_[depth_];
+    }
     else
         screen_ = Screen::home;
     sel_ = 0;
+    kept_ = stay::Kept{};
+    kept_lost_us_ = 0;
     dirty_ = true;
+    settle_back(was);
     if (screen_ == Screen::pick)
         start_discovery();
 }
 
 void App::start_discovery() noexcept
 {
-    if (disc_run_.exchange(true))
-        return;
-    if (disc_thread_)
-        pthread_join(disc_thread_, nullptr);
-    if (pthread_create(&disc_thread_, nullptr, discovery_main, this) != 0)
-    {
-        disc_thread_ = {};
-        disc_run_ = false;
-    }
+    // Never waits for a round in progress (a look takes 1.5 s and more): a thread that was told
+    // to stop and has not noticed yet simply carries on; one that ended is replaced (Worker).
+    disc_.want(true);
+    disc_.pump(discovery_main, this);
 }
 
 void *App::discovery_main(void *self) noexcept
 {
     auto *app = static_cast<App *>(self);
-    while (app->disc_run_.load())
+    while (app->disc_.keep())
     {
         std::uint32_t uni[Settings::kHosts];
         int nu = 0;
-        const Host *recent[Settings::kHosts];
-        const int nr = app->settings_.recent(recent, Settings::kHosts);
+        // the remembered computers, as the main thread last listed them (easy_frame)
+        char hosts[Settings::kHosts][64];
+        pthread_mutex_lock(&app->disc_lock_);
+        const int nr = app->n_disc_hosts_;
+        std::memcpy(hosts, app->disc_hosts_, sizeof hosts);
+        pthread_mutex_unlock(&app->disc_lock_);
         for (int i = 0; i < nr; ++i)
-            if (net::resolve(recent[i]->addr, &uni[nu]))
+            if (net::resolve(hosts[i], &uni[nu]))
                 ++nu;
         // The helper (when it runs) knows the engines in its mesh, Tailscale ones too.
         helper::Engine eng[8];
@@ -310,9 +362,11 @@ void *App::discovery_main(void *self) noexcept
                 net::ip_text(a[i].ip_be, ip);
                 app->refresh_support(ip, a[i].info.port);
             }
-        for (int i = 0; i < 30 && app->disc_run_.load(); ++i)
+        // 3 s to the next look; "look again" (the pick screen's square) cuts it short
+        for (int i = 0; i < 30 && app->disc_.keep() && !app->disc_.take_kick(); ++i)
             net::sleep_ms(100);
     }
+    app->disc_.finished();
     return nullptr;
 }
 
@@ -332,7 +386,7 @@ void App::refresh_support(const char *addr, std::uint16_t port) noexcept
     const long ol = platform::read_file(path, old, sizeof old - 1);
     if (ol > 0 && !std::strncmp(old, body, sizeof old - 1))
         return;
-    if (platform::write_file(path, body, len))
+    if (platform::write_file(path, body, len, 0644)) // names shown on Thanks: nothing private
         log("app: the supporter list from PS5Upload at %s kept", addr);
 }
 
@@ -350,49 +404,58 @@ void App::start_join(const char *code) noexcept
 {
     // Asks to be remembered (Play again) and names the waiting room (easy.cpp).
     // Every address discovery found for this engine is a way to it (docs/ROUTES.md), easy.cpp.
-    start_join_how(code, default_extras());
+    // A code with "Watch only" asks to watch (an engine from before viewers seats a player: the
+    // guest leaves then and says so, guest.cpp).
+    JoinExtras x = default_extras();
+    x.viewer = code && *code && code_watch_;
+    start_join_how(code, x);
 }
 
 void App::start_host() noexcept
 {
     remember_current();
     const Host *h = host_id_[0] ? settings_.find_id(host_id_) : settings_.find(addr_, port_);
-    host_->stop();
+    // Nothing here waits: a channel still busy with the last computer (inside a dial) ends by
+    // itself, and the new one starts when it has (Companion::pump, each frame).
     // a one-time grant from the helper pairs without a code (used only when no token is kept)
     host_->set_hello(h && h->token[0] ? "" : host_grant_, app_id_);
     host_grant_[0] = 0;
     host_->start(addr_, port_, h ? h->token : "", version_, on_token, this);
-    if (!helper_run_.exchange(true))
+    if (!helper_work_.wanted())
     {
         pthread_mutex_lock(&helper_lock_);
         helper_ = HelperState{};
         pthread_mutex_unlock(&helper_lock_);
-        if (pthread_create(&helper_thread_, nullptr, helper_main, this) != 0)
-        {
-            helper_thread_ = {};
-            helper_run_ = false;
-        }
+        helper_work_.want(true);
+        helper_work_.kick(); // a watch that had not noticed its stop yet asks again now
+        helper_work_.pump(helper_main, this);
     }
     log("app: host channel to %s:%u (%s)", addr_, static_cast<unsigned>(port_), h && h->token[0] ? "paired" : "not paired");
 }
 
 void App::stop_host() noexcept
 {
-    if (host_->running())
-        host_->stop();
-    if (helper_run_.exchange(false) && helper_thread_)
-    {
-        pthread_join(helper_thread_, nullptr);
-        helper_thread_ = {};
-    }
+    // Only flags: the channel's thread may be in a dial and the helper watch in an HTTP ask, and
+    // this is the screen's thread (○, Home, Try again). Both end by themselves (the channel says
+    // "app closed" on its way out) and are reaped in host_pump().
+    host_->stop();
+    helper_work_.want(false);
+}
+
+void App::host_pump() noexcept
+{
+    host_->pump();
+    helper_work_.pump(helper_main, this);
 }
 
 void *App::helper_main(void *self) noexcept
 {
     auto *app = static_cast<App *>(self);
     std::uint64_t next_rp = 0;
-    while (app->helper_run_.load())
+    while (app->helper_work_.keep())
     {
+        if (app->helper_work_.take_kick())
+            next_rp = 0; // the host screen opened again: ask now
         const std::uint64_t now = net::now_us();
         pthread_mutex_lock(&app->helper_lock_);
         const bool waiting = !std::strcmp(app->helper_.pin.state, "waiting");
@@ -426,9 +489,10 @@ void *App::helper_main(void *self) noexcept
                 pthread_mutex_unlock(&app->helper_lock_);
             }
         }
-        for (int i = 0; i < 10 && app->helper_run_.load(); ++i)
+        for (int i = 0; i < 10 && app->helper_work_.keep(); ++i)
             net::sleep_ms(100);
     }
+    app->helper_work_.finished();
     return nullptr;
 }
 
@@ -459,12 +523,23 @@ App::HelperState App::helper_state() noexcept
 void App::leave_game() noexcept
 {
     platform::stream_pad(nullptr);
+    join_wait_.on = false;
     guest_->leave();
 }
 
 GuestView App::guest_view() noexcept
 {
-    return fake_.on ? fake_.guest : guest_->view();
+    if (fake_.on)
+        return fake_.guest;
+    if (join_wait_.on)
+    {
+        // the last join is still stopping; this one starts when it has: "Connecting"
+        GuestView v;
+        v.phase = GuestView::connecting;
+        v.phase_since_us = join_wait_.since;
+        return v;
+    }
+    return guest_->view();
 }
 
 CompanionView App::host_view() noexcept
@@ -511,6 +586,17 @@ void App::on_input(std::uint32_t p, std::uint32_t held, std::uint64_t now) noexc
         // the controller is the friend's game's, except while the Room menu is open
         if (ov_open_)
             input_overlay(p);
+        else if (guest_view().role.viewer() && (p & (pad::kCross | pad::kOptions)))
+        {
+            // Watching: the controller is never the game's, so ✕ or OPTIONS opens the Room menu
+            // straight away (leave, who is in the room, chat).
+            ov_open_ = true;
+            ov_sel_ = 0;
+            ov_leave_until_ = 0;
+            ov_opened_us_ = now;
+            guest_->chat_read();
+            platform::blip(platform::Blip::choose);
+        }
         break;
     case Screen::host: input_host(p); break;
     case Screen::settings: input_settings(p); break;
@@ -525,6 +611,7 @@ void App::on_input(std::uint32_t p, std::uint32_t held, std::uint64_t now) noexc
     case Screen::terms: input_terms(p); break;
     case Screen::confirm: input_confirm(p); break;
     case Screen::menu: input_menu(p); break;
+    case Screen::host_start: input_host_start(p); break;
     }
 }
 
@@ -534,17 +621,32 @@ void App::input_home(std::uint32_t p) noexcept
     EasyRow easy[kEasyRows];
     const int ne = easy_rows(easy, kEasyRows);
     const int n = ne + 5;
+    // The cursor stays on its row: a game that shows up or goes above it (every look for
+    // computers may add or drop one) must not put ✕ on another row.
+    const auto key_of = [&](int i, char *out, std::size_t cap) { home_key(easy, ne, i, out, cap); };
+    bool lost = false;
+    sel_ = stay::keep_row(kept_, static_cast<int>(Screen::home), sel_, n, key_of, &lost);
     if (p & kUp)
         sel_ = (sel_ + n - 1) % n, platform::blip(platform::Blip::move);
     if (p & kDown)
         sel_ = (sel_ + 1) % n, platform::blip(platform::Blip::move);
     sel_ = clampi(sel_, 0, n - 1);
+    stay::mark_row(kept_, static_cast<int>(Screen::home), sel_, n, key_of);
+    if (lost)
+        kept_lost_us_ = net::now_us();
+    lost = stay::too_soon(kept_lost_us_, net::now_us());
     if (p & pad::kTriangle)
     {
         // The phone code again after its time ran out.
         room_paused_ = false;
         room_.arm();
         platform::blip(platform::Blip::choose);
+    }
+    if (lost && (p & pad::kCross))
+    {
+        // the row ✕ was pressed for went a moment ago: not done to the row now under it
+        platform::blip(platform::Blip::bad);
+        return;
     }
     if ((p & pad::kCross) && sel_ < ne)
     {
@@ -559,12 +661,14 @@ void App::input_home(std::uint32_t p) noexcept
         case 0: for_host_ = false, open_rooms(); break;
         case 1:
             for_host_ = true;
+            hs_auto_ = true; // "Host a room" opens by itself when the room is closed
             if (!host_auto())
                 go(Screen::pick);
             break;
         case 2: go(Screen::settings); break;
         case 3: go(Screen::thanks); break;
         default:
+            take_tokens();
             save();
             platform::exit_app();
         }
@@ -579,25 +683,44 @@ void App::input_pick(std::uint32_t p) noexcept
     pthread_mutex_unlock(&disc_lock_);
     if (p & pad::kCircle)
         return back();
+    // The cursor stays on its computer while the list changes with every look.
+    const auto key_of = [&](int i, char *out, std::size_t cap) { pick_key(items[i], out, cap); };
+    bool lost = false;
+    sel_ = stay::keep_row(kept_, static_cast<int>(Screen::pick), sel_, n, key_of, &lost);
     if (p & kUp)
         sel_ = (sel_ + n - 1) % n, platform::blip(platform::Blip::move);
     if (p & kDown)
         sel_ = (sel_ + 1) % n, platform::blip(platform::Blip::move);
     sel_ = clampi(sel_, 0, n - 1);
+    stay::mark_row(kept_, static_cast<int>(Screen::pick), sel_, n, key_of);
+    if (lost)
+        kept_lost_us_ = net::now_us();
+    lost = stay::too_soon(kept_lost_us_, net::now_us());
     const PickItem &it = items[sel_];
-    if ((p & pad::kTriangle) && it.kind == PickItem::used)
+    if (lost && (p & (pad::kCross | pad::kTriangle)))
     {
-        settings_.forget(it.host);
-        save();
-        platform::blip(platform::Blip::back);
+        // the computer ✕ or △ was pressed for left the list a moment ago
+        platform::blip(platform::Blip::bad);
+        return;
+    }
+    if ((p & pad::kTriangle) && it.kind == PickItem::used && it.host)
+    {
+        // said in words first: its pairing goes with it
+        confirm_ = Confirm{};
+        confirm_.act = Confirm::forget_host;
+        std::snprintf(confirm_.host_addr, sizeof confirm_.host_addr, "%s", it.host->addr);
+        confirm_.host_port = it.host->port;
+        confirm_.sel = 1; // Cancel first
+        std::snprintf(confirm_.title, sizeof confirm_.title, tr(S::forget_one_q),
+                      it.host->name[0] ? it.host->name : it.host->addr);
+        platform::blip(platform::Blip::choose);
+        go(Screen::confirm);
         return;
     }
     if (p & pad::kSquare)
     {
-        // look again now
-        disc_run_ = false;
-        if (disc_thread_)
-            pthread_join(disc_thread_, nullptr), disc_thread_ = {};
+        // look again now (the thread's wait is cut short; nothing here waits for it)
+        disc_.kick();
         start_discovery();
         return;
     }
@@ -614,6 +737,7 @@ void App::input_pick(std::uint32_t p) noexcept
     port_ = it.port;
     std::snprintf(engine_name_, sizeof engine_name_, "%s", it.kind == PickItem::found ? it.name : (it.host ? it.host->name : ""));
     std::snprintf(host_id_, sizeof host_id_, "%s", it.id);
+    std::snprintf(join_id_, sizeof join_id_, "%s", it.id);
     std::snprintf(host_addr_, sizeof host_addr_, "%s", it.addr);
     host_port_ = it.port;
     // As Play again remembers it (the engine, not the helper's forward below).
@@ -638,7 +762,7 @@ void App::input_pick(std::uint32_t p) noexcept
         std::snprintf(addr_, sizeof addr_, "%s", "127.0.0.1");
         port_ = local;
     }
-    disc_run_ = false;
+    disc_.want(false);
     if (for_host_)
     {
         start_host();
@@ -660,6 +784,7 @@ void App::input_way(std::uint32_t p) noexcept
         if (sel_ == 0)
         {
             code_[0] = 0;
+            code_watch_ = false;
             go(Screen::code);
         }
         else
@@ -689,7 +814,14 @@ void App::input_code(std::uint32_t p) noexcept
     if (p & kDown)
         sel_ = sel_ == kKeys ? 3 : (sel_ + kCols >= kKeys ? kKeys : sel_ + kCols), platform::blip(platform::Blip::move);
     const bool full = len == static_cast<std::size_t>(proto::kCodeLen);
-    if ((p & pad::kTriangle) || ((p & pad::kCross) && sel_ == kKeys))
+    // △: "Watch only" on or off (the join then asks to watch, not for a seat)
+    if (p & pad::kTriangle)
+    {
+        code_watch_ = !code_watch_;
+        platform::blip(platform::Blip::choose);
+        return;
+    }
+    if ((p & pad::kCross) && sel_ == kKeys)
     {
         if (full)
         {
@@ -748,6 +880,7 @@ void App::input_address(std::uint32_t p) noexcept
             std::snprintf(addr_, sizeof addr_, "%s", a);
             port_ = port;
             engine_name_[0] = 0;
+            join_id_[0] = 0;
             target_ = JoinTarget{};
             std::snprintf(target_.addr, sizeof target_.addr, "%s", a);
             target_.port = port;
@@ -816,11 +949,14 @@ void App::input_joining(std::uint32_t p) noexcept
         depth_ = 0;
         screen_ = Screen::home;
         sel_ = 0;
+        kept_ = stay::Kept{};
+        kept_lost_us_ = 0;
         platform::blip(platform::Blip::back);
         return;
     }
     if (p & pad::kCircle)
     {
+        join_wait_.on = false;
         if (!over)
             guest_->leave();
         // back to how they chose to join
@@ -829,6 +965,8 @@ void App::input_joining(std::uint32_t p) noexcept
         if (screen_ != Screen::way && screen_ != Screen::code)
             screen_ = Screen::home;
         sel_ = 0;
+        kept_ = stay::Kept{};
+        kept_lost_us_ = 0;
         platform::blip(platform::Blip::back);
         return;
     }
@@ -841,6 +979,7 @@ void App::input_joining(std::uint32_t p) noexcept
             char t[160];
             std::snprintf(t, sizeof t, tr(S::kb_title_pw), join_card_.name[0] ? join_card_.name : join_card_.host);
             pending_card_ = join_card_;
+            pending_watch_ = join_watch_;
             open_keyboard(Kb::password, t, "", 64, true);
             return;
         }
@@ -883,14 +1022,15 @@ void App::input_settings(std::uint32_t p) noexcept
     case 5:
         if (cross)
         {
-            for (auto &h : settings_.hosts)
-                h = Host{};
-            friends_.forget_all();
-            save_friends();
-            std::snprintf(note_, sizeof note_, "%s", tr(S::set_forgot));
-            note_until_ = net::now_us() + 3000000;
+            // said in words first: every computer, pairing and Play again pass goes
+            confirm_ = Confirm{};
+            confirm_.act = Confirm::forget_all;
+            confirm_.sel = 1; // Cancel first
+            std::snprintf(confirm_.title, sizeof confirm_.title, "%s", tr(S::forget_all_q));
+            platform::blip(platform::Blip::choose);
+            go(Screen::confirm);
         }
-        break;
+        return;
     case 6:
         if (cross)
             go(Screen::thanks);
@@ -952,6 +1092,8 @@ void App::command(const char *line) noexcept
     }
     if (!std::strcmp(verb, "leave"))
         leave_game();
+    else if (!std::strcmp(verb, "seat"))
+        log("app: seat ask %s", guest_->ask_seat() ? "sent" : "not sent (not watching, or an engine without it)");
     else if (!std::strcmp(verb, "drop"))
         guest_->drop_socket();
     else if (!std::strcmp(verb, "home"))
@@ -973,6 +1115,24 @@ void App::command(const char *line) noexcept
         else
             go(!std::strcmp(verb, "thanks") ? Screen::thanks : Screen::notice);
     }
+    else if (!std::strcmp(verb, "card") && screen_ == Screen::rooms)
+    {
+        // `card N [watch]`: ✕ on the Join list's Nth room (from 1), as the controller would (the
+        // console tests drive a join with no controller)
+        JoinItem items[64];
+        const int k = join_items(items, 64);
+        int want = std::atoi(a), seen = 0;
+        for (int i = 0; i < k; ++i)
+            if (items[i].kind == JoinItem::card && ++seen == want)
+            {
+                log("app: card %d: %s", want, items[i].c.name[0] ? items[i].c.name : items[i].c.host);
+                choose_card(items[i].c, !std::strcmp(num, "watch"));
+                want = -1;
+                break;
+            }
+        if (want >= 0)
+            log("app: card %d: no such room (%d listed)", want, seen);
+    }
     else if (!std::strcmp(verb, "pick") || !std::strcmp(verb, "pickhost"))
     {
         stop_host();
@@ -986,6 +1146,7 @@ void App::command(const char *line) noexcept
         std::snprintf(addr_, sizeof addr_, "%s", a);
         port_ = static_cast<std::uint16_t>(port);
         engine_name_[0] = 0;
+        join_id_[0] = 0;
         target_ = JoinTarget{};
         std::snprintf(target_.addr, sizeof target_.addr, "%s", a);
         target_.port = port_;
@@ -1023,6 +1184,7 @@ void App::frame(std::uint64_t now, std::uint32_t *ui_px, std::uint32_t *layer) n
         on_input(in.pressed, in.held, now);
     beat(Beat::main, 3);
     easy_frame(now);
+    host_pump(); // ends and starts the host channel's and the helper watch's threads; never waits
     beat(Beat::main, 4);
 
     // The guest's progress moves the screens.
@@ -1099,12 +1261,27 @@ void App::frame(std::uint64_t now, std::uint32_t *ui_px, std::uint32_t *layer) n
             dirty_ = true;
         }
         talk_held_ = ch.talk;
+        // The host moved this PS5 between a seat and watching, or a viewer's picture paused or
+        // came back: said in words for a few seconds (draw_playing_layer).
+        if (gv.role.rev != role_rev_seen_)
+        {
+            role_rev_seen_ = gv.role.rev;
+            role_note_until_ = now + 8000000;
+            dirty_ = true;
+            platform::blip(platform::Blip::choose);
+            log("app: role now %s (note %d)", gv.role.viewer() ? "viewer" : "player", static_cast<int>(gv.role.note));
+        }
+        // a viewer's mic is theirs only while the host lets them talk
+        if (gv.role.viewer() && !gv.role.talk && mic_on_)
+            mic_on_ = false;
         overlay_frame(now);
     }
     else
     {
         ov_open_ = false;
         notice_sent_ = false;
+        role_rev_seen_ = gv.role.rev;
+        role_note_until_ = 0;
         if (mic_on_)
         {
             mic_on_ = false; // off on every join (the design's 7A.2)
@@ -1117,8 +1294,10 @@ void App::frame(std::uint64_t now, std::uint32_t *ui_px, std::uint32_t *layer) n
     beat(Beat::main, 5);
     seats_frame(now);
     beat(Beat::main, 6);
-    // The game gets "nothing pressed" while the Room menu or any other screen is up.
-    platform::pad_to_menu(streaming_ && (ov_open_ || screen_ != Screen::playing));
+    // The game gets "nothing pressed" while the Room menu or any other screen is up - and
+    // nothing at all from a viewer, whose controller is the app's own menu's for as long as they
+    // watch (the guest's send_pad refuses it as well, guest.cpp).
+    platform::pad_to_menu(streaming_ && (ov_open_ || screen_ != Screen::playing || gv.role.viewer()));
     // The resume token kept on disk (back after the host restarts or the app closes).
     if (gv.phase == GuestView::joined && gv.token[0])
     {
@@ -1152,7 +1331,8 @@ void App::frame(std::uint64_t now, std::uint32_t *ui_px, std::uint32_t *layer) n
         password_asked_ = false;
     beat(Beat::main, 7);
     // The Join list's network side: while the list (or its sheets) are up, and on the home
-    // screen for "<friend>'s room is open" at the hub's pace.
+    // screen for "<friend>'s room is open" at the hub's pace and "N public rooms open now" (at
+    // most once a minute: RoomsNet::count_due).
     if (!fake_.on)
     {
         const bool rooms_screen = screen_ == Screen::rooms || screen_ == Screen::details || screen_ == Screen::filter ||
@@ -1162,11 +1342,14 @@ void App::frame(std::uint64_t now, std::uint32_t *ui_px, std::uint32_t *layer) n
         for (const auto &f : friends_.list)
             if (f.addr[0] && f.lobby[0] && nl < 8)
                 lob[nl] = f.lobby, names[nl++] = f.name;
-        const bool want = rooms_screen || (screen_ == Screen::home && nl > 0 && !streaming_);
+        const bool home = screen_ == Screen::home && !streaming_;
+        const bool want = rooms_screen || home;
+        rooms_net_->set_home(home);
         if (want && !rooms_net_->running())
             rooms_net_->start();
         else if (!want && rooms_net_->running())
-            rooms_net_->stop();
+            rooms_net_->stop(); // says so only: a request in progress is not waited for
+        rooms_net_->pump();
         if (want)
             rooms_net_->set_friends(lob, names, nl);
         if (rooms_net_->rev() != rv_rev_)
@@ -1179,19 +1362,32 @@ void App::frame(std::uint64_t now, std::uint32_t *ui_px, std::uint32_t *layer) n
     else
         rv_ = fake_.rooms;
     // Keep the console awake while playing or hosting (every 10 s).
-    if ((streaming_ || screen_ == Screen::host) && now - last_tick_ >= 10000000)
+    const bool hosting_screen = screen_ == Screen::host || screen_ == Screen::host_start;
+    if ((streaming_ || hosting_screen) && now - last_tick_ >= 10000000)
     {
         last_tick_ = now;
         platform::power_tick();
     }
-    const CompanionView hv = screen_ == Screen::host ? host_view() : CompanionView{};
-    if (screen_ == Screen::host && (hv.doc.rev != last_doc_rev_ || hv.phase == CompanionView::pairing))
+    const CompanionView hv = hosting_screen ? host_view() : CompanionView{};
+    if (hosting_screen && (hv.doc.rev != last_doc_rev_ || hv.phase == CompanionView::pairing))
     {
         last_doc_rev_ = hv.doc.rev;
         dirty_ = true;
     }
+    // From Home's Host: once the room is known to be closed, "Host a room" opens by itself (once
+    // per visit; ○ there is the host screen, as before).
+    if (screen_ == Screen::host && hs_auto_ && hv.phase == CompanionView::paired && !fake_.on)
+    {
+        hs_auto_ = false;
+        if (hv.doc.can_host && !hv.doc.together_open && owner_here(hv.doc))
+            open_host_start();
+    }
+    else if (screen_ == Screen::home)
+        hs_auto_ = false;
+    if (!fake_.on)
+        host_start_frame(hv);
     // Animated or live screens redraw a few times a second; the rest only when something changed.
-    const bool live_screen = screen_ == Screen::joining || screen_ == Screen::playing || screen_ == Screen::host ||
+    const bool live_screen = screen_ == Screen::joining || screen_ == Screen::playing || hosting_screen ||
                              screen_ == Screen::pick || screen_ == Screen::rooms || screen_ == Screen::keyboard;
     if (!dirty_ && !(live_screen && now - last_draw_ > 250000))
         return;
@@ -1235,6 +1431,7 @@ void App::draw(std::uint32_t *ui_px, std::uint32_t *layer, std::uint64_t now, bo
     case Screen::terms: draw_terms(c); break;
     case Screen::confirm: draw_confirm(c); break;
     case Screen::menu: draw_menu(c); break;
+    case Screen::host_start: draw_host_start(c); break;
     case Screen::playing:
     {
         const GuestView v = guest_view();
@@ -1315,15 +1512,26 @@ void App::draw_home(Canvas &c) noexcept
     c.text(Font::body, kLeft + 4, 220, tr(S::tagline), col::muted, 1060);
     EasyRow easy[kEasyRows];
     const int ne = easy_rows(easy, kEasyRows);
-    sel_ = clampi(sel_, 0, ne + 4);
+    {
+        const auto key_of = [&](int i, char *out, std::size_t cap) { home_key(easy, ne, i, out, cap); };
+        bool lost = false;
+        sel_ = stay::keep_row(kept_, static_cast<int>(Screen::home), sel_, ne + 5, key_of, &lost);
+        stay::mark_row(kept_, static_cast<int>(Screen::home), sel_, ne + 5, key_of);
+        if (lost)
+            kept_lost_us_ = net::now_us();
+    }
     // More rows: a little tighter.
     const int top = ne ? 290 : 310, step = ne ? 98 : 116, h = ne ? 88 : 100;
     for (int i = 0; i < ne; ++i)
         draw_easy_row(c, kLeft, top + i * step, 1060, h, sel_ == i, easy[i]);
     const S titles[] = {S::home_join, S::home_host, S::home_settings, S::home_thanks, S::home_exit};
     const S subs[] = {S::home_join_sub, S::home_host_sub, S::home_settings_sub, S::home_thanks_sub, S::app_name};
+    // Under "Join a friend's game": how many public rooms are open now, when there are some.
+    char open[120];
+    rooms::open_line(open, sizeof open, rv_.open_now, tr(S::home_open_one), tr(S::home_open_many));
     for (int i = 0; i < 5; ++i)
-        draw_row(c, kLeft, top + (ne + i) * step, 1060, h, sel_ == ne + i, tr(titles[i]), i < 4 ? tr(subs[i]) : nullptr);
+        draw_row(c, kLeft, top + (ne + i) * step, 1060, h, sel_ == ne + i, tr(titles[i]),
+                 i == 0 && open[0] ? open : i < 4 ? tr(subs[i]) : nullptr);
     // the footer: which PS5Upload this PS5 knows, the helper, the version
     {
         char foot[200];
@@ -1365,7 +1573,14 @@ void App::draw_pick(Canvas &c) noexcept
     done = disc_done_once_ || fake_.on;
     pthread_mutex_unlock(&disc_lock_);
     const int n = pick_items(found, nf, settings_, items, 20);
-    sel_ = clampi(sel_, 0, n - 1);
+    {
+        const auto key_of = [&](int i, char *out, std::size_t cap) { pick_key(items[i], out, cap); };
+        bool lost = false;
+        sel_ = stay::keep_row(kept_, static_cast<int>(Screen::pick), sel_, n, key_of, &lost);
+        stay::mark_row(kept_, static_cast<int>(Screen::pick), sel_, n, key_of);
+        if (lost)
+            kept_lost_us_ = net::now_us();
+    }
     int y = kContent;
     // At most 6 rows fit; keep the selected one in view.
     const int first = sel_ > 5 ? sel_ - 5 : 0;
@@ -1448,10 +1663,19 @@ void App::draw_code(Canvas &c) noexcept
     const int jy = ky + 4 * (kh + kg), jw = 8 * kw + 7 * kg;
     c.round_rect(kLeft, jy, jw, kh, 14, sel_ == 32 ? col::accent : full ? col::accent_dim : col::panel,
                  full || sel_ == 32 ? 255 : 160);
-    c.text_center(Font::title, kLeft + jw / 2, jy + (kh - ui::font_height(Font::title)) / 2, tr(S::code_join),
-                  sel_ == 32 ? col::on_accent : full ? col::text : col::muted);
+    c.text_center(Font::title, kLeft + jw / 2, jy + (kh - ui::font_height(Font::title)) / 2,
+                  tr(code_watch_ ? S::vw_watch : S::code_join), sel_ == 32 ? col::on_accent : full ? col::text : col::muted);
+    // "Watch only" (△): beside the boxes, on or off
+    {
+        char wl[120];
+        std::snprintf(wl, sizeof wl, "%s: %s", tr(S::code_watch), tr(code_watch_ ? S::on : S::off));
+        const int wx = kLeft + jw + 60;
+        const int bw2 = c.button(Canvas::Glyph::triangle, wx, 240 + bh / 2 - 22, 44);
+        c.text(Font::body, wx + bw2 + 14, 240 + bh / 2 - ui::font_height(Font::body) / 2, wl,
+               code_watch_ ? col::text : col::muted, 1840 - wx - bw2 - 14);
+    }
     const int g[] = {G_CROSS, G_SQUARE, G_TRIANGLE, G_CIRCLE};
-    const S l[] = {S::hint_type, S::hint_delete, S::hint_join, S::hint_back};
+    const S l[] = {S::hint_type, S::hint_delete, S::code_watch, S::hint_back};
     draw_hints(c, g, l, 4);
 }
 
@@ -1507,7 +1731,7 @@ const char *App::guest_message(const GuestView &v, char *buf, std::size_t cap) c
         {"seat_taken", S::why_seat_taken}, {"hello", S::why_hello},
         {"friend", S::why_friend},     {"password", S::why_password_plain}, {"locked_out", S::why_locked_out},
         {"locked", S::why_locked},     {"host_away", S::why_host_away},     {"not_listed", S::why_not_listed},
-        {"old", S::why_old},           {"no", S::why_denied},
+        {"old", S::why_old},           {"no", S::why_denied},      {"watch_old", S::vw_why_old},
     };
     static const Why ended[] = {
         {"left", S::end_left},           {"kicked", S::end_kicked},     {"closed", S::end_closed},
@@ -1521,7 +1745,7 @@ const char *App::guest_message(const GuestView &v, char *buf, std::size_t cap) c
     case GuestView::connecting:
         std::snprintf(buf, cap, tr(S::st_connecting), engine);
         return buf;
-    case GuestView::asking: return tr(S::st_asking);
+    case GuestView::asking: return tr(v.asked_watch ? S::vw_asking : S::st_asking);
     case GuestView::waiting: return tr(S::st_waiting);
     case GuestView::joined: return tr(S::st_picture);
     case GuestView::reconnecting: return tr(S::st_reconnecting);
@@ -1531,6 +1755,11 @@ const char *App::guest_message(const GuestView &v, char *buf, std::size_t cap) c
             std::snprintf(buf, cap, tr(S::why_password), v.tries_left);
             return buf;
         }
+        // asked to watch: the room takes no viewers, or every place to watch is taken
+        if (!std::strcmp(v.why, "no_viewers"))
+            return tr(S::vw_why_none);
+        if (v.asked_watch && !std::strcmp(v.why, "full"))
+            return tr(S::vw_places_full);
         for (const auto &w : refused)
             if (!std::strcmp(w.why, v.why))
                 return tr(w.s);
@@ -1554,6 +1783,22 @@ const char *App::guest_message(const GuestView &v, char *buf, std::size_t cap) c
     case GuestView::name_taken:
     case GuestView::password: return "";
     case GuestView::failed:
+        if (!std::strncmp(v.why, "rtc_", 4))
+        {
+            // This app's own way across the internet (docs/ROUTES.md): what went wrong, plainly.
+            // A network it can't cross is the one place PS5Upload at home is worth saying.
+            const char *r = v.why + 4;
+            if (!std::strcmp(r, "no_direct") || !std::strcmp(r, "udp"))
+                return tr(S::fail_rtc_direct);
+            if (!std::strcmp(r, "hub"))
+                return tr(S::fail_rtc_hub);
+            if (!std::strcmp(r, "no_room") || !std::strcmp(r, "mismatch"))
+                return tr(S::fail_bridge_room);
+            if (!std::strcmp(r, "room_full"))
+                return tr(S::why_full);
+            std::snprintf(buf, cap, tr(S::fail_rtc_other), r);
+            return buf;
+        }
         if (!std::strncmp(v.why, "bridge_", 7))
         {
             // Through this home's PS5Upload (docs/ROUTES.md §6): what went wrong, plainly.
@@ -1625,8 +1870,9 @@ void App::draw_joining(Canvas &c, const GuestView &v) noexcept
         c.text_wrap(Font::title, kLeft + 110, 392, 1150, msg, col::text);
         if (v.phase == GuestView::asking)
             c.text(Font::body, kLeft + 110, 470, tr(S::st_asking_sub), col::muted);
-        // Players on this PS5: one tile per signed-in controller
-        draw_seats_strip(c, 640);
+        // Players on this PS5: one tile per signed-in controller (nobody plays beside a viewer)
+        if (!v.asked_watch)
+            draw_seats_strip(c, 640);
         // the real round trip on the join's way, before a seat is taken (the design's 6.4)
         if (v.route_rtt_ms >= 0 && (v.phase == GuestView::asking || v.phase == GuestView::waiting))
         {
@@ -1657,11 +1903,56 @@ void App::draw_joining(Canvas &c, const GuestView &v) noexcept
     }
 }
 
+const char *App::role_note(const GuestView &v, char *buf, std::size_t cap) const noexcept
+{
+    const role::State &r = v.role;
+    // paused: said for as long as it lasts (it comes back by itself, or when the host says)
+    if (r.viewer() && r.paused)
+        return tr(!std::strcmp(r.why, "host") ? S::vw_paused_host : S::vw_paused_players);
+    if (!role_note_until_ || net::now_us() >= role_note_until_)
+        return "";
+    switch (r.note)
+    {
+    case role::Note::seated:
+        std::snprintf(buf, cap, tr(S::vw_seated), r.player);
+        return buf;
+    case role::Note::watching: return tr(S::vw_unseated);
+    case role::Note::resumed: return tr(S::vw_resumed);
+    case role::Note::paused_players:
+    case role::Note::paused_host:
+    case role::Note::none: break;
+    }
+    return "";
+}
+
 void App::draw_playing_ui(Canvas &c, const GuestView &v) noexcept
 {
     // No picture (yet): the same words the overlay has, on the app's own background.
     draw_frame(c, nullptr);
     char buf[256];
+    if (v.role.viewer())
+    {
+        // Watching. A paused picture is said calmly, with nothing turning: nothing is wrong and
+        // nothing is asked of the person.
+        char nb[256];
+        const char *note = role_note(v, nb, sizeof nb);
+        const bool paused = v.role.paused && v.phase != GuestView::reconnecting;
+        const char *msg = v.phase == GuestView::reconnecting ? tr(S::st_reconnecting)
+                          : paused || note[0]                ? note
+                                                             : tr(S::st_picture);
+        if (!paused)
+        {
+            const float t = static_cast<float>(net::now_us() % 1200000) / 1200000.0f;
+            c.ring(kLeft + 40, 420, 36, 8, col::accent, t, 0.3f);
+        }
+        const int tx = paused ? kLeft : kLeft + 110;
+        int y = 392 + c.text_wrap(Font::title, tx, 392, 1500, msg, col::text) + 24;
+        std::snprintf(buf, sizeof buf, tr(S::vw_joined), v.host[0] ? v.host : tr(S::st_your_friend));
+        c.text(Font::body, tx, y, buf, col::muted, 1500);
+        c.text(Font::small, kLeft, 900, tr(S::vw_hint_menu), col::muted);
+        c.text(Font::small, kLeft, 940, tr(S::play_hint_leave), col::muted);
+        return;
+    }
     const char *msg = v.phase == GuestView::reconnecting ? tr(S::st_reconnecting) : tr(S::st_picture);
     const float t = static_cast<float>(net::now_us() % 1200000) / 1200000.0f;
     c.ring(kLeft + 40, 420, 36, 8, col::accent, t, 0.3f);
@@ -1695,8 +1986,13 @@ int App::draw_playing_layer(Canvas &l, const GuestView &v, std::uint64_t now, in
     char buf[256];
     const char *banner = nullptr;
     std::uint32_t tone = col::panel;
+    char role_buf[256];
+    const char *role_words = role_note(v, role_buf, sizeof role_buf);
     if (v.phase == GuestView::reconnecting)
         banner = tr(S::st_reconnecting), tone = col::accent_dim;
+    else if (role_words[0])
+        // a seat given or taken, a viewer's picture paused or back
+        banner = role_words, tone = col::accent_dim;
     else if (now < ps_note_until_)
         banner = tr(S::play_ps_sent);
     else if (v.move_first)
@@ -1711,7 +2007,9 @@ int App::draw_playing_layer(Canvas &l, const GuestView &v, std::uint64_t now, in
         banner = tr(S::play_took_host);
     else if (joined_at_ && now - joined_at_ < 6000000)
     {
-        if (v.plays_as[0])
+        if (v.role.viewer())
+            std::snprintf(buf, sizeof buf, tr(S::vw_joined), v.host[0] ? v.host : tr(S::st_your_friend));
+        else if (v.plays_as[0])
             std::snprintf(buf, sizeof buf, tr(S::play_plays_as), v.plays_as);
         else
             std::snprintf(buf, sizeof buf, tr(S::st_joined), v.player, v.host[0] ? v.host : tr(S::st_your_friend));
@@ -1719,13 +2017,15 @@ int App::draw_playing_layer(Canvas &l, const GuestView &v, std::uint64_t now, in
     }
     if (banner)
     {
-        const int w = ui::Canvas::text_width(Font::body, banner) + 64;
+        int w = ui::Canvas::text_width(Font::body, banner) + 64;
+        if (w > ui::kW - 80)
+            w = ui::kW - 80; // a long sentence in some languages: cut at the screen, never past it
         const int x = (ui::kW - w) / 2;
         // the layer holds straight alpha: draw the panel's pixels with alpha, then the text on it
         for (int y = 28; y < 28 + 64; ++y)
             for (int xx = x; xx < x + w; ++xx)
                 l.pixels()[y * ui::kW + xx] = (tone & 0xffffffu) | (220u << 24);
-        l.text(Font::body, x + 32, 28 + (64 - ui::font_height(Font::body)) / 2, banner, col::text);
+        l.text(Font::body, x + 32, 28 + (64 - ui::font_height(Font::body)) / 2, banner, col::text, w - 64);
         *top = kTopBand;
     }
     // Top right: the way to the host and how good it is (docs/ROUTES.md).
@@ -1737,9 +2037,12 @@ int App::draw_playing_layer(Canvas &l, const GuestView &v, std::uint64_t now, in
     if (hold || hints)
     {
         const int y0 = ui::kH - 170;
-        const char *line1 = hold ? tr(ch.leave > 0 ? S::play_hold_leave : S::play_hold_ps) : tr(S::play_hint_ps);
+        // (watching: the controller is the app's menu's, there is no PS button to send)
+        const bool watching = v.role.viewer();
+        const char *line1 = hold ? tr(ch.leave > 0 ? S::play_hold_leave : S::play_hold_ps)
+                                 : tr(watching ? S::vw_hint_menu : S::play_hint_ps);
         const char *line2 = hold ? nullptr : tr(S::play_hint_leave);
-        const char *line3 = hold ? nullptr : tr(S::play_hint_room);
+        const char *line3 = hold || watching ? nullptr : tr(S::play_hint_room);
         const int w = 1100;
         const int x = (ui::kW - w) / 2;
         for (int y = y0; y < y0 + (hold ? 96 : 130); ++y)
@@ -1760,7 +2063,8 @@ int App::draw_playing_layer(Canvas &l, const GuestView &v, std::uint64_t now, in
         {
             l.text(Font::small, x + 30, y0 + 10, line1, col::text);
             l.text(Font::small, x + 30, y0 + 50, line2, col::text);
-            l.text(Font::small, x + 30, y0 + 90, line3, col::text);
+            if (line3)
+                l.text(Font::small, x + 30, y0 + 90, line3, col::text);
         }
         bottom = kBottomBand;
     }

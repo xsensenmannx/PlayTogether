@@ -128,7 +128,7 @@ void sounds(bool) noexcept {}
 void power_tick() noexcept {}
 const char *user_name() noexcept { return "Tester"; }
 long read_file(const char *, void *, std::size_t) noexcept { return -1; }
-bool write_file(const char *, const void *, std::size_t) noexcept { return true; }
+bool write_file(const char *, const void *, std::size_t, unsigned) noexcept { return true; }
 const char *data_dir() noexcept { return "/tmp"; }
 const std::uint8_t *asset(const char *name, std::size_t *len) noexcept
 {
@@ -173,8 +173,8 @@ int main(int argc, char **argv)
     if (argc > 3)
         app.set_language(argv[3]);
     static std::uint32_t ui_px[ui::kW * ui::kH], layer[ui::kW * ui::kH], out[ui::kW * ui::kH];
-    auto shot = [&](const char *name, App::Screen s, const App::Fake &f) {
-        app.fake(s, f);
+    // the screen as it is now (after fake(), and any presses since)
+    auto snap = [&](const char *name) {
         bool show = true;
         int top = 0, bottom = 0;
         app.draw(ui_px, layer, 1000000, &show, &top, &bottom);
@@ -204,9 +204,41 @@ int main(int argc, char **argv)
         write_bmp(path, out);
         std::printf("%s\n", path);
     };
+    auto shot = [&](const char *name, App::Screen s, const App::Fake &f) {
+        app.fake(s, f);
+        snap(name);
+    };
+    // A check that failed: said, and the run fails (make shots).
+    auto fail = [](const char *what) {
+        std::fprintf(stderr, "ui-shot: %s\n", what);
+        return 1;
+    };
     App::Fake f;
     f.on = true;
     shot("home", App::Screen::home, f);
+    {
+        // "N public rooms open now" under "Join a friend's game" (the hub's list, once a minute)
+        App::Fake o = f;
+        o.rooms.open_now = 5;
+        shot("home-rooms-open", App::Screen::home, o);
+        o.rooms.open_now = 1;
+        shot("home-rooms-open-one", App::Screen::home, o);
+    }
+    {
+        // Back from hosting: on "Host from this PS5" again, not on "Join a friend's game". (No
+        // helper and no computer found here: Host opens the computer's list first.)
+        std::uint64_t t = 1000000;
+        app.fake(App::Screen::home, f);
+        app.fake_press(proto::pad::kDown, t += 200000); // "Host from this PS5"
+        const int host_row = app.fake_sel();
+        app.fake_press(proto::pad::kCross, t += 200000);
+        if (app.fake_screen() != App::Screen::pick && app.fake_screen() != App::Screen::host)
+            return fail("Host from this PS5 did not open");
+        app.fake_press(proto::pad::kCircle, t += 200000);
+        if (app.fake_screen() != App::Screen::home || app.fake_sel() != host_row)
+            return fail("back from hosting: not on Host from this PS5");
+        snap("home-back-from-host");
+    }
     // Easy join (docs/EASY_JOIN.md): a game open nearby, and the phone code.
     {
         App::Fake e = f;
@@ -230,6 +262,11 @@ int main(int argc, char **argv)
     shot("pick", App::Screen::pick, f);
     shot("way", App::Screen::way, f);
     shot("code", App::Screen::code, f);
+    {
+        App::Fake cw = f;
+        cw.code_watch = true; // △: Watch only
+        shot("code-watch", App::Screen::code, cw);
+    }
     shot("address", App::Screen::address, f);
     f.guest.phase = GuestView::asking;
     std::snprintf(f.guest.engine, sizeof f.guest.engine, "192.168.86.20:19113");
@@ -271,6 +308,17 @@ int main(int argc, char **argv)
     std::snprintf(f.host.pair_display, sizeof f.host.pair_display, "PQR-STU");
     f.host.pair_left_s = 251;
     shot("host-pair", App::Screen::host, f);
+    {
+        // The helper's pass didn't pair: said as that, not as a pairing PS5Upload forgot.
+        App::Fake g = f;
+        g.host.phase = CompanionView::unpaired;
+        std::snprintf(g.host.auth, sizeof g.host.auth, "grant_invalid");
+        shot("host-grant-failed", App::Screen::host, g);
+        // PS5Upload in a container (Docker): no code, only the helper pairs.
+        g.host.auth[0] = 0;
+        g.host.doc.address_hidden = true;
+        shot("host-address-hidden", App::Screen::host, g);
+    }
     f.host.phase = CompanionView::paired;
     CompanionDoc &d = f.host.doc;
     d.paired = d.playing = d.together_open = d.together_playing = d.has_invite = d.rp_paired = true;
@@ -306,6 +354,7 @@ int main(int argc, char **argv)
     App::Fake r;
     r.on = true;
     r.notice_accepted = 1;
+    r.rooms_tab = 0; // the Public tab unless a shot says otherwise
     {
         // the Join list: a friend's room, a game nearby, public rooms
         RoomsNet::View &v = r.rooms;
@@ -318,6 +367,7 @@ int main(int argc, char **argv)
         std::snprintf(fr.tag, sizeof fr.tag, "77B0");
         std::snprintf(fr.game_title, sizeof fr.game_title, "ASTRO BOT");
         fr.in = 2, fr.max = 4, fr.proto = 2, fr.est_ms = 28, fr.cap_ps5app = true;
+        fr.cap_viewers = true, fr.v_in = 0, fr.v_max = 2; // a seat or Watch
         const char *names[] = {"Couch chaos", "Sunday racers", "Late night co-op"};
         const char *hosts[] = {"Sam", "Kai", "Mo"};
         const char *games[] = {"It Takes Two", "Gran Turismo 7", "Split Fiction"};
@@ -334,6 +384,23 @@ int main(int argc, char **argv)
             k.in = ins[i], k.max = maxes[i], k.est_ms = ests[i], k.proto = 2, k.cap_ps5app = true, k.cap_preview = true;
             k.pw = i == 0;
             k.group = rooms::Group::pub;
+            // viewers (13.0.8): the full room takes them, so ✕ watches there
+            if (i == 1)
+                k.cap_viewers = true, k.v_in = 1, k.v_max = 2;
+            // the host's network and region, as the list says them
+            k.net = i == 0 ? 'o' : i == 1 ? 'm' : 's';
+            std::snprintf(k.region, sizeof k.region, "%s", i == 2 ? "na-east" : "eu-west");
+        }
+        // private and Friends rooms as locked cards: a lock, the game, players, time open
+        {
+            rooms::Locked &a = v.list.locked[v.list.n_locked++];
+            std::snprintf(a.lid, sizeof a.lid, "AbCdEfGh12345678");
+            std::snprintf(a.game_title, sizeof a.game_title, "Overcooked! All You Can Eat");
+            std::snprintf(a.game_id, sizeof a.game_id, "PPSA01234");
+            a.in = 3, a.max = 4, a.age_s = 25 * 60;
+            rooms::Locked &b = v.list.locked[v.list.n_locked++];
+            std::snprintf(b.lid, sizeof b.lid, "ZyXwVuTs98765432");
+            b.in = 1, b.max = 2, b.age_s = 2 * 3600 + 5 * 60;
         }
         r.found = 1;
         r.answers[0].ip_be = 0x1456a8c0;
@@ -361,8 +428,189 @@ int main(int argc, char **argv)
         v.measured_ms = 28;
     }
     shot("rooms", App::Screen::rooms, r);
+    {
+        // ↓ from the bar: the first room (a friend's, with its details beside it)
+        std::uint64_t t = 1000000;
+        app.fake(App::Screen::rooms, r);
+        app.fake_press(proto::pad::kDown, t += 200000);
+        char key[96];
+        app.fake_join_key(key, sizeof key);
+        if (std::strcmp(key, "card|lobbyF") != 0)
+            return fail("↓ from the bar: not on the first room");
+        snap("rooms-card");
+        // ↑ from the first room: back on the bar's button it left (Type an address)
+        app.fake(App::Screen::rooms, r);
+        app.fake_press(proto::pad::kRight, t += 200000);
+        app.fake_press(proto::pad::kDown, t += 200000);
+        app.fake_press(proto::pad::kUp, t += 200000);
+        app.fake_join_key(key, sizeof key);
+        if (std::strcmp(key, "row4") != 0)
+            return fail("↑ from the list: not back on Type an address");
+        // The Public tab has no locked cards: the bar, a friend's room, a game nearby, 3 rooms.
+        app.fake(App::Screen::rooms, r);
+        for (int i = 0; i < 8; ++i)
+            app.fake_press(proto::pad::kDown, t += 200000);
+        app.fake_join_key(key, sizeof key);
+        if (!std::strncmp(key, "locked|", 7))
+            return fail("a locked card on the Public tab");
+        // L1/R1 sort the list on show (no new list is asked for): the same rooms, another order
+        app.fake(App::Screen::rooms, r);
+        app.fake_press(proto::pad::kR1, t += 200000);
+        snap("ps5-public-sorted");
+        app.fake_press(proto::pad::kL1, t += 200000);
+        // R2: the Private tab, the cursor on the bar; its locked cards in the hub's order
+        app.fake(App::Screen::rooms, r);
+        app.fake_press(proto::pad::kDown, t += 200000);
+        app.fake_press(proto::pad::kR2, t += 200000);
+        if (app.fake_sel() != 0)
+            return fail("R2: the cursor is not on the bar of the Private tab");
+        snap("ps5-tab-switch");
+        app.fake_press(proto::pad::kDown, t += 200000);
+        app.fake_join_key(key, sizeof key);
+        if (std::strcmp(key, "locked|AbCdEfGh12345678") != 0)
+            return fail("the Private tab's first row under the bar is not the first locked card");
+        // ✕ on a locked card: nothing, and no note over the list (the card says why)
+        app.fake_press(proto::pad::kCross, t += 200000);
+        if (app.fake_screen() != App::Screen::rooms)
+            return fail("✕ on a locked card left the Join list");
+        if (app.fake_note()[0])
+            return fail("✕ on a locked card put a note over the list (the card says why)");
+        // △, L1, R1 do nothing on the Private tab (no filters, no sorts)
+        app.fake_press(proto::pad::kTriangle, t += 200000);
+        if (app.fake_screen() != App::Screen::rooms)
+            return fail("△ opened the filters on the Private tab");
+        snap("ps5-private");
+        snap("rooms-locked");
+        // The list read again by itself with a locked card more on top: the cursor stays on its card.
+        RoomsNet::View again = r.rooms;
+        for (int i = again.list.n_locked; i > 0; --i)
+            again.list.locked[i] = again.list.locked[i - 1];
+        ++again.list.n_locked;
+        std::snprintf(again.list.locked[0].lid, sizeof again.list.locked[0].lid, "NewNewNewNew1234");
+        app.fake_rooms(again);
+        app.fake_press(proto::pad::kDown, t += 200000); // to the next locked card
+        app.fake_press(proto::pad::kUp, t += 200000);   // and back
+        app.fake_join_key(key, sizeof key);
+        if (std::strcmp(key, "locked|AbCdEfGh12345678") != 0)
+            return fail("a refresh moved the cursor off its card");
+        // Leaving the list and opening it again: the tab it was on, back on that card.
+        app.fake_press(proto::pad::kCircle, t += 200000);
+        if (app.fake_screen() != App::Screen::home)
+            return fail("○ on the Join list did not go Home");
+        app.fake_open_rooms();
+        snap("rooms-reopened");
+        app.fake_join_key(key, sizeof key);
+        if (std::strcmp(key, "locked|AbCdEfGh12345678") != 0)
+            return fail("opening Join again: not back on the card it was on, on the Private tab");
+        // L2: back to Public
+        app.fake_press(proto::pad::kL2, t += 200000);
+        app.fake_press(proto::pad::kDown, t += 200000);
+        app.fake_join_key(key, sizeof key);
+        if (std::strcmp(key, "card|lobbyF") != 0)
+            return fail("L2: not back on the Public tab");
+    }
+    {
+        // A refresh on the Public tab keeps the cursor on its card while a room is added on top.
+        std::uint64_t t = 1000000;
+        char key[96];
+        app.fake(App::Screen::rooms, r);
+        for (int i = 0; i < 4; ++i)
+            app.fake_press(proto::pad::kDown, t += 200000);
+        char was[96];
+        app.fake_join_key(was, sizeof was);
+        RoomsNet::View again = r.rooms;
+        for (int i = again.list.n; i > 0; --i)
+            again.list.cards[i] = again.list.cards[i - 1];
+        ++again.list.n;
+        std::snprintf(again.list.cards[0].room, sizeof again.list.cards[0].room, "lobbyNEW");
+        std::snprintf(again.list.cards[0].name, sizeof again.list.cards[0].name, "Fresh room");
+        again.list.cards[0].est_ms = 5; // best for you: on top
+        app.fake_rooms(again);
+        app.fake_press(proto::pad::kDown, t += 200000);
+        app.fake_press(proto::pad::kUp, t += 200000);
+        app.fake_join_key(key, sizeof key);
+        if (std::strcmp(key, was) != 0)
+            return fail("a refresh moved the cursor off its public card");
+    }
+    {
+        // No public rooms: the empty state says so, and that the list updates by itself
+        App::Fake e = r;
+        e.rooms.list = rooms::List{};
+        e.rooms.n_friends = 0;
+        e.found = 0;
+        shot("rooms-empty", App::Screen::rooms, e);
+        snap("ps5-public-empty");
+        // ... with a filter on: the filters hide rooms, △ changes them, "Filters on (2)" up top
+        e.filter_watch = true;
+        App::Fake ef = e;
+        app.fake(App::Screen::rooms, ef);
+        snap("ps5-public-empty-filtered");
+        // the Private tab with nothing on it
+        App::Fake pe = e;
+        pe.filter_watch = false;
+        pe.rooms_tab = 1;
+        shot("ps5-private-empty", App::Screen::rooms, pe);
+        // the Private tab while a hub from before the tabs sends public rooms too: left out, and
+        // the line counts the locked cards there are
+        App::Fake po = r;
+        po.rooms_tab = 1;
+        po.rooms.list.priv_rooms = 37;
+        po.rooms.list.priv_players = 91;
+        shot("ps5-private-totals", App::Screen::rooms, po);
+    }
     shot("rooms-details", App::Screen::details, r);
     shot("rooms-filter", App::Screen::filter, r);
+    {
+        // the filter sheet on Close to you: what it means beside it
+        std::uint64_t t = 1000000;
+        app.fake(App::Screen::filter, r);
+        for (int i = 0; i < 3; ++i)
+            app.fake_press(proto::pad::kDown, t += 200000);
+        snap("rooms-filter-close");
+    }
+    {
+        App::Fake fw = r;
+        fw.filter_watch = true;
+        shot("rooms-filter-watch", App::Screen::filter, fw);
+        shot("rooms-can-watch", App::Screen::rooms, fw);
+        snap("ps5-public-filters-on");
+        // no PS5Upload on this network: rooms over the internet need one at home
+        App::Fake nh = r;
+        nh.found = 0;
+        shot("rooms-no-home", App::Screen::rooms, nh);
+    }
+    {
+        // Back from Filter: the cursor is on the room it was on (the third public room), not on the
+        // first card
+        app.fake(App::Screen::rooms, r);
+        snap("rooms-before-filter");
+        std::uint64_t t = 1000000;
+        for (int i = 0; i < 5; ++i)
+            app.fake_press(proto::pad::kDown, t += 200000);
+        char was[96], now[96];
+        app.fake_join_key(was, sizeof was);
+        app.fake_press(proto::pad::kTriangle, t += 200000);
+        app.fake_press(proto::pad::kCircle, t += 200000);
+        app.fake_join_key(now, sizeof now);
+        if (app.fake_screen() != App::Screen::rooms || std::strcmp(was, now) != 0 || std::strncmp(was, "card|lobby", 10) != 0)
+            return fail("back from Filter: not on the room it was on");
+        snap("rooms-back-from-filter");
+        // Back from "Enter a code" (the computer's list, then the code): on "Enter a code" again,
+        // never on the first public room, where ✕ asks a stranger to join.
+        app.fake(App::Screen::rooms, r);
+        app.fake_press(proto::pad::kDown, t += 200000); // the first room
+        app.fake_press(proto::pad::kUp, t += 200000);   // the bar: "Enter a code"
+        const int code_row = app.fake_sel();
+        if (code_row != 0)
+            return fail("↑ from the first room: not on Enter a code");
+        app.fake_press(proto::pad::kCross, t += 200000);
+        if (app.fake_screen() != App::Screen::pick)
+            return fail("Enter a code did not open the computer's list");
+        app.fake_press(proto::pad::kCircle, t += 200000);
+        if (app.fake_screen() != App::Screen::rooms || app.fake_sel() != code_row)
+            return fail("back from Enter a code: not on Enter a code");
+        snap("rooms-back-from-code");
+    }
     {
         App::Fake e = r;
         e.rooms = RoomsNet::View{};
@@ -433,6 +681,40 @@ int main(int argc, char **argv)
     r.overlay = false;
     rs.ready_left_s = -1, rs.ready_asked = false;
     r.mic_on = false;
+    // watching (13.0.8): the picture with a small "Watching" label, the Room menu with who
+    // watches, a picture paused to keep the game smooth, and the note when the host gives a seat
+    {
+        App::Fake w = r;
+        w.guest.role.known = true;
+        w.guest.role.role = role::Role::viewer;
+        w.guest.player = 0;
+        w.guest.room.players[1].you = false;
+        w.guest.room.n_viewers = 2;
+        w.guest.room.viewers_max = 2;
+        std::snprintf(w.guest.room.viewers[0].name, sizeof w.guest.room.viewers[0].name, "Tester");
+        w.guest.room.viewers[0].you = true;
+        std::snprintf(w.guest.room.viewers[1].name, sizeof w.guest.room.viewers[1].name, "Kai");
+        shot("watching", App::Screen::playing, w);
+        w.overlay = true;
+        shot("watching-room-menu", App::Screen::playing, w);
+        w.overlay = false;
+        // Ask for a seat (13.0.10): in the Room menu while watching, then "Ask again in N s"
+        w.guest.engine_viewers = true;
+        w.guest.room.size = 4;
+        w.overlay = true;
+        shot("watching-ask-seat", App::Screen::playing, w);
+        role::seat_answer(w.guest.seat, false, 0, "not_now", 25, net::now_us());
+        shot("watching-ask-again", App::Screen::playing, w);
+        w.guest.seat = role::SeatAsk{};
+        w.guest.room.size = 2; // every seat taken
+        shot("watching-no-seat", App::Screen::playing, w);
+        w.overlay = false;
+        w.guest.room.size = 0;
+        w.picture = false;
+        w.guest.role.paused = true;
+        std::snprintf(w.guest.role.why, sizeof w.guest.role.why, "players");
+        shot("watching-paused", App::Screen::playing, w);
+    }
     // the host's My room: a public room, an ask from Rooms with the password right, two players
     App::Fake h = f;
     h.helper_present = 1;
@@ -485,11 +767,76 @@ int main(int argc, char **argv)
         app.fake_player_menu(4);
         shot("host-player-menu", App::Screen::menu, m);
     }
+    // viewers on the host's TV: an ask to watch, who watches apart from the players, a viewer's menu
+    {
+        App::Fake m = h;
+        CompanionDoc &md = m.host.doc;
+        md.asks[0].viewer = true;
+        md.viewers_max = 2;
+        md.n_viewers = 2;
+        md.viewers[0].id = 11;
+        std::snprintf(md.viewers[0].name, sizeof md.viewers[0].name, "Kai");
+        std::snprintf(md.viewers[0].state, sizeof md.viewers[0].state, "watching");
+        md.viewers[0].rtt_ms = 40;
+        md.viewers[0].can_play = true;
+        md.viewers[0].talk = true;
+        md.viewers[1].id = 12;
+        std::snprintf(md.viewers[1].name, sizeof md.viewers[1].name, "Ana");
+        std::snprintf(md.viewers[1].state, sizeof md.viewers[1].state, "paused");
+        md.viewers[1].paused = true;
+        std::snprintf(md.viewers[1].pause, sizeof md.viewers[1].pause, "players");
+        shot("host-room-viewers", App::Screen::host, m);
+        app.fake(App::Screen::menu, m);
+        app.fake_viewer_menu(11);
+        shot("host-viewer-menu", App::Screen::menu, m);
+    }
     app.fake_page(0, 2);
     shot("host-this-ps5", App::Screen::host, h);
     app.fake_page(0, 0);
     app.fake(App::Screen::host, h);
     app.fake_confirm_close();
     shot("host-close", App::Screen::confirm, h);
+
+    // Host a room from the couch (13.0.10): My room with nothing streaming, then the wizard.
+    {
+        App::Fake k = h;
+        CompanionDoc &kd = k.host.doc;
+        kd.playing = kd.together_open = kd.together_playing = kd.has_invite = false;
+        kd.n_guests = kd.n_asks = kd.n_viewers = 0;
+        kd.can_host = true;
+        kd.viewers_max = 0;
+        kd.max_players = 1;
+        kd.n_rp_users = 2;
+        std::snprintf(kd.rp_users[0].name, sizeof kd.rp_users[0].name, "Tester");
+        kd.rp_users[0].chosen = true;
+        std::snprintf(kd.rp_users[1].name, sizeof kd.rp_users[1].name, "Couch Guest");
+        kd.stream_user[0] = 0;
+        std::snprintf(kd.console_owner, sizeof kd.console_owner, "Tester");
+        shot("host-idle-can-host", App::Screen::host, k);
+        // the user on the couch is the one Remote Play would sign in: said, with another to pick
+        host_start::Plan p;
+        p.vis = 1;
+        p.players = 2;
+        p.viewers = 2;
+        app.fake_host_start(p, 4, false);
+        shot("host-start", App::Screen::host_start, k);
+        // another user picked, and the start on its way
+        std::snprintf(p.user, sizeof p.user, "Couch Guest");
+        p.pw = 1;
+        std::snprintf(p.password, sizeof p.password, "hunter22");
+        app.fake_host_start(p, 5, true);
+        std::snprintf(k.host.hosting.stage, sizeof k.host.hosting.stage, "starting");
+        shot("host-start-starting", App::Screen::host_start, k);
+        // refused: invites only work at home, and the room was for friends
+        std::snprintf(k.host.hosting.stage, sizeof k.host.hosting.stage, "failed");
+        std::snprintf(k.host.hosting.error, sizeof k.host.hosting.error, "public_needs_anywhere");
+        shot("host-start-failed", App::Screen::host_start, k);
+        // only one paired user, and it is the one on the couch
+        kd.n_rp_users = 1;
+        k.host.hosting = CompanionView::Hosting{};
+        p = host_start::Plan{};
+        app.fake_host_start(p, 0, true);
+        shot("host-start-same-user", App::Screen::host_start, k);
+    }
     return 0;
 }

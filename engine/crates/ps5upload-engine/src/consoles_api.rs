@@ -785,6 +785,22 @@ pub(crate) fn rp_paired(host: &str) -> bool {
     rp_keys_for(host, None).is_ok()
 }
 
+/// The PS5 users `host` is paired as here, by name only (`[{name, chosen}]`, as `rp_users` in
+/// `GET /api/consoles`): PS5Upload Play offers another one than the user playing on the couch.
+pub(crate) fn rp_users_brief(host: &str) -> Value {
+    migrate();
+    lock_keys()
+        .get(host)
+        .map(users_view)
+        .unwrap_or_else(|| json!([]))
+}
+
+/// Forgets `host`'s keys, for other modules' tests (they pair with [`remember_pairing`]).
+#[cfg(test)]
+pub(crate) fn test_forget_keys(host: &str) {
+    lock_keys().set(host, Creds::default());
+}
+
 // ── For the rest of the engine ──────────────────────────────────────────────────────────────────
 
 /// What a route was given to name a console: a console's id or name on the list means its address;
@@ -885,6 +901,25 @@ pub(crate) fn rp_keys_by_regist(host: &str, regist_key_hex: &str) -> Option<(Str
                 .eq_ignore_ascii_case(regist_key_hex.trim())
         })
         .map(|u| (u.wake_regist_key, u.wake_rp_key))
+}
+
+/// The PSN account id (base64) of the user paired with `regist_key_hex` on `host`, when the
+/// engine's list has it: a stream compares it with the user in front on the PS5 (#1041).
+pub(crate) fn account_by_regist(host: &str, regist_key_hex: &str) -> Option<String> {
+    migrate();
+    let keys = lock_keys();
+    account_in(keys.get(host)?, regist_key_hex)
+}
+
+fn account_in(c: &Creds, regist_key_hex: &str) -> Option<String> {
+    users_of(c)
+        .into_iter()
+        .find(|u| {
+            u.wake_regist_key
+                .eq_ignore_ascii_case(regist_key_hex.trim())
+        })
+        .map(|u| u.account_id)
+        .filter(|a| !a.is_empty())
 }
 
 /// Who owns the console at `host`, as far as this engine knows: the first PS5 user paired for
@@ -1854,6 +1889,21 @@ mod tests {
         assert_eq!(users.len(), 2);
         assert_eq!(users[1].wake_regist_key, R3);
         assert_eq!(users[1].name, "Alice");
+    }
+
+    /// A stream compares the account of the user it plays as with the one in front (#1041): a
+    /// pairing from before users has none to give.
+    #[test]
+    fn a_pairing_names_its_account_when_it_has_one() {
+        let mut c = legacy();
+        assert_eq!(account_in(&c, R1), None, "an old pairing has no account");
+        add_pairing(&mut c, user("QUFBQUFBQUI=", "Alice", R2, K2));
+        assert_eq!(
+            account_in(&c, &R2.to_ascii_uppercase()).as_deref(),
+            Some("QUFBQUFBQUI=")
+        );
+        assert_eq!(account_in(&c, R1), None);
+        assert_eq!(account_in(&c, R3), None, "keys not paired here");
     }
 
     #[test]

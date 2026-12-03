@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "net.hpp"
 
+#include "rtc.hpp"
+
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstdio>
@@ -74,8 +76,32 @@ std::uint64_t rng() noexcept
     return rng_state;
 }
 
+// Waits for `events` on fd until `until_us`, in slices of 100 ms with `cancel` asked between
+// them. 1 ready, 0 out of time, -1 an error, -2 called off.
+int wait_fd(int fd, short events, std::uint64_t until_us, WsClient::CancelFn cancel, void *arg) noexcept
+{
+    for (;;)
+    {
+        if (cancel && cancel(arg))
+            return -2;
+        const std::uint64_t now = now_us();
+        if (now >= until_us)
+            return 0;
+        std::uint64_t ms = (until_us - now) / 1000 + 1;
+        if (cancel && ms > 100)
+            ms = 100;
+        pollfd p{fd, events, 0};
+        const int rc = poll(&p, 1, static_cast<int>(ms));
+        if (rc > 0)
+            return 1;
+        if (rc < 0 && errno != EINTR)
+            return -1;
+    }
+}
+
 // Connects with a time limit; returns the socket or -1.
-int dial(std::uint32_t ip_be, std::uint16_t port, unsigned timeout_ms, const char **err) noexcept
+int dial(std::uint32_t ip_be, std::uint16_t port, unsigned timeout_ms, const char **err,
+         WsClient::CancelFn cancel = nullptr, void *cancel_arg = nullptr) noexcept
 {
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
@@ -102,13 +128,12 @@ int dial(std::uint32_t ip_be, std::uint16_t port, unsigned timeout_ms, const cha
     }
     if (rc != 0)
     {
-        pollfd p{fd, POLLOUT, 0};
-        rc = poll(&p, 1, static_cast<int>(timeout_ms));
+        rc = wait_fd(fd, POLLOUT, now_us() + timeout_ms * 1000ull, cancel, cancel_arg);
         int soerr = 0;
         socklen_t sl = sizeof soerr;
         if (rc <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 || soerr != 0)
         {
-            *err = rc == 0 ? "timeout" : soerr == ECONNREFUSED ? "refused" : "connect";
+            *err = rc == -2 ? "cancelled" : rc == 0 ? "timeout" : soerr == ECONNREFUSED ? "refused" : "connect";
             ::close(fd);
             return -1;
         }
@@ -228,13 +253,68 @@ WsClient::WsClient(std::uint8_t *buf, std::size_t cap) noexcept : reader_{buf, c
 WsClient::~WsClient()
 {
     close();
+    drop_rtc();
     pthread_mutex_destroy(&send_lock_);
 }
 
-bool WsClient::open(const char *addr, std::uint16_t port, const char *path, unsigned timeout_ms,
-                    int *status) noexcept
+bool WsClient::is_open() const noexcept
+{
+    return use_rtc_ ? rtc_ && rtc_->state() == RtcChannel::State::open : fd_ >= 0;
+}
+
+void WsClient::drop_rtc() noexcept
+{
+    pthread_mutex_lock(&send_lock_);
+    RtcChannel *r = rtc_;
+    rtc_ = nullptr;
+    use_rtc_ = false;
+    pthread_mutex_unlock(&send_lock_);
+    delete r;
+}
+
+void WsClient::attach(RtcChannel *rtc) noexcept
 {
     close();
+    drop_rtc();
+    pthread_mutex_lock(&send_lock_);
+    rtc_ = rtc;
+    use_rtc_ = rtc != nullptr;
+    pthread_mutex_unlock(&send_lock_);
+    reader_.reset();
+    in_at_ = in_len_ = 0;
+    err_ = "";
+}
+
+ws::Op WsClient::op() const noexcept
+{
+    return use_rtc_ && rtc_ ? rtc_->op() : reader_.op();
+}
+
+const std::uint8_t *WsClient::data() const noexcept
+{
+    return use_rtc_ && rtc_ ? rtc_->data() : reader_.data();
+}
+
+std::size_t WsClient::size() const noexcept
+{
+    return use_rtc_ && rtc_ ? rtc_->size() : reader_.size();
+}
+
+const char *WsClient::error() const noexcept
+{
+    return use_rtc_ && rtc_ && rtc_->error()[0] ? rtc_->error() : err_;
+}
+
+std::uint64_t WsClient::bytes_in() const noexcept
+{
+    return use_rtc_ && rtc_ ? rtc_->bytes_in() : bytes_in_;
+}
+
+bool WsClient::open(const char *addr, std::uint16_t port, const char *path, unsigned timeout_ms,
+                    int *status, CancelFn cancel, void *cancel_arg) noexcept
+{
+    close();
+    drop_rtc();
     if (status)
         *status = 0;
     std::uint32_t ip = 0;
@@ -243,7 +323,7 @@ bool WsClient::open(const char *addr, std::uint16_t port, const char *path, unsi
         err_ = "address";
         return false;
     }
-    const int fd = dial(ip, port, timeout_ms, &err_);
+    const int fd = dial(ip, port, timeout_ms, &err_, cancel, cancel_arg);
     if (fd < 0)
         return false;
     char host[96], key[32];
@@ -266,11 +346,9 @@ bool WsClient::open(const char *addr, std::uint16_t port, const char *path, unsi
     const std::uint64_t until = now_us() + timeout_ms * 1000ull;
     while (!end)
     {
-        pollfd p{fd, POLLIN, 0};
-        const std::uint64_t now = now_us();
-        if (now >= until || poll(&p, 1, static_cast<int>((until - now) / 1000 + 1)) <= 0)
+        if (const int w = wait_fd(fd, POLLIN, until, cancel, cancel_arg); w <= 0)
         {
-            err_ = "timeout";
+            err_ = w == -2 ? "cancelled" : "timeout";
             ::close(fd);
             return false;
         }
@@ -310,6 +388,8 @@ bool WsClient::open(const char *addr, std::uint16_t port, const char *path, unsi
 
 void WsClient::close() noexcept
 {
+    if (use_rtc_ && rtc_)
+        rtc_->close(); // kept until the next attach or open: see net.hpp
     if (fd_ >= 0)
     {
         pthread_mutex_lock(&send_lock_);
@@ -325,7 +405,9 @@ bool WsClient::send(ws::Op op, const void *data, std::size_t len) noexcept
 {
     pthread_mutex_lock(&send_lock_);
     bool ok = false;
-    if (fd_ >= 0)
+    if (use_rtc_)
+        ok = rtc_ && rtc_->send(op, data, len);
+    else if (fd_ >= 0)
     {
         std::uint8_t mask[4];
         random_bytes(mask, 4);
@@ -344,6 +426,19 @@ bool WsClient::send_text(const char *s) noexcept
 void WsClient::adopt(WsClient &other) noexcept
 {
     close();
+    if (other.use_rtc_)
+    {
+        // a way over this app's own data channel: the channel itself moves (what it has read
+        // waits inside it)
+        pthread_mutex_lock(&other.send_lock_);
+        RtcChannel *r = other.rtc_;
+        other.rtc_ = nullptr;
+        other.use_rtc_ = false;
+        pthread_mutex_unlock(&other.send_lock_);
+        attach(r);
+        return;
+    }
+    drop_rtc();
     const std::size_t rest = other.in_len_ > other.in_at_ ? other.in_len_ - other.in_at_ : 0;
     std::memcpy(in_, other.in_ + other.in_at_, rest);
     in_at_ = 0;
@@ -363,6 +458,18 @@ void WsClient::adopt(WsClient &other) noexcept
 
 WsClient::Got WsClient::next(unsigned timeout_ms) noexcept
 {
+    if (use_rtc_)
+    {
+        if (!rtc_)
+            return Got::closed;
+        switch (rtc_->next(timeout_ms))
+        {
+        case RtcChannel::Got::message: return Got::message;
+        case RtcChannel::Got::timeout: return Got::timeout;
+        case RtcChannel::Got::closed: break;
+        }
+        return Got::closed;
+    }
     const std::uint64_t until = now_us() + timeout_ms * 1000ull;
     for (;;)
     {

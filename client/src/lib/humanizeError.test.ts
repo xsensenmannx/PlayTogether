@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { caughtText, humanizeCaught, humanizePs5Error, humanizeUninstallError } from "./humanizeError";
+import { caughtText, humanizeCaught, humanizePs5Error, humanizeUninstallError, isPairPending } from "./humanizeError";
 import en from "../i18n/locales/en";
 
 describe("humanizePs5Error", () => {
@@ -16,6 +16,51 @@ describe("humanizePs5Error", () => {
         "the file at this link changed while it was being read, so what was read so far can't be finished with it; start again",
       ),
     ).toBe(en.err_link_changed);
+  });
+
+  it("says which folder macOS is holding behind its dialog, and to click Allow (#1022)", () => {
+    // The engine's 403 when the first read waited past its patience (local_access.rs).
+    const m = humanizePs5Error(
+      "engine HTTP 403: PS5Upload is still waiting to read your Documents folder (/Users/me/Documents/game). macOS is probably asking … (mac_folder_access_waiting:Documents)",
+    );
+    expect(m).toBe(en.err_mac_folder_waiting.replace("{folder}", en.err_mac_place_documents));
+    expect(m).toContain("hidden behind other windows");
+    expect(m).toContain("click Allow");
+  });
+
+  it("says where in System Settings to allow a folder macOS refused (#1022)", () => {
+    const want = (place: string, sw: string) =>
+      en.err_mac_folder_denied.replace("{folder}", place).replace("{switch}", sw);
+    // The engine's own sentence, by its token.
+    expect(humanizePs5Error("engine HTTP 403: macOS is not letting … (mac_folder_access_denied:Desktop)")).toBe(
+      want(en.err_mac_place_desktop, en.err_mac_switch_desktop),
+    );
+    // A refusal mid-transfer, as the OS words it (EPERM and EACCES).
+    expect(
+      humanizePs5Error("open /Users/me/Downloads/game/eboot.bin: Operation not permitted (os error 1)"),
+    ).toBe(want(en.err_mac_place_downloads, en.err_mac_switch_downloads));
+    expect(humanizePs5Error("read_dir /Users/me/Documents: Permission denied (os error 13)")).toBe(
+      want(en.err_mac_place_documents, en.err_mac_switch_documents),
+    );
+    expect(humanizePs5Error("cannot read source /Volumes/NAS/games/x.pkg: Operation not permitted (os error 1)")).toBe(
+      want(en.err_mac_place_volumes, en.err_mac_switch_volumes),
+    );
+    expect(want(en.err_mac_place_documents, en.err_mac_switch_documents)).toContain(
+      "Privacy & Security › Files and Folders, turn on Documents Folder under PS5Upload",
+    );
+  });
+
+  it("leaves permission errors outside macOS's guarded folders alone", () => {
+    // The console's own paths, and a folder of the home that macOS does not guard.
+    const ps5 = "open /mnt/usb0/game/x: Permission denied (os error 13)";
+    expect(humanizePs5Error(ps5)).not.toBe(
+      en.err_mac_folder_denied.replace("{folder}", en.err_mac_place_volumes).replace("{switch}", en.err_mac_switch_volumes),
+    );
+    expect(humanizePs5Error("open /Users/me/Games/x: Permission denied (os error 13)")).not.toContain("System Settings");
+    // A guarded folder's name, but no refusal.
+    expect(humanizePs5Error("source directory not found or not a directory: /Users/me/Documents/x")).not.toContain(
+      "System Settings",
+    );
   });
 
   it("says in words why a folder's title ID is not put on the home screen", () => {
@@ -35,6 +80,29 @@ describe("humanizePs5Error", () => {
     // pairing with the PIN is the way left when it still refuses.
     expect(m).toContain("Users and Accounts");
     expect(m).toContain(en.play_setup_pair_with_pin);
+    // A user the PS5 removed after an account ID change is refused the same way (#971): the cause
+    // known and the way out are in the list.
+    expect(m).toContain("system language was changed");
+    expect(m).toContain("original language");
+    expect(isPairPending("registration failed (HTTP 403): x (reason 80108b03)")).toBe(true);
+    expect(isPairPending("registration failed (HTTP 403): x (reason 80108b09)")).toBe(false);
+  });
+
+  it("says the changed-language cause of a refused pairing in every language (#971)", () => {
+    const mods = import.meta.glob<{ default: Record<string, string> }>("../i18n/locales/*.ts", { eager: true });
+    const seen = Object.entries(mods).filter(([f]) => !f.endsWith("/types.ts"));
+    expect(seen.length).toBe(21);
+    // The sentence is the last one; a language left at the old text would be as short as before.
+    const japan = /jap[oaóá]n|japão|japoń|giappon|япон|日本|日版|일본|jepang|nhật|ญี่ปุ่น|जापान|জাপান|اليابان|ژاپن/i;
+    for (const [file, mod] of seen) {
+      const t = mod.default;
+      expect(t.err_pair_pending, file).toMatch(japan);
+      for (const key of ["profile.accountId.language_cause", "profile.accountId.user_gone_body"]) {
+        expect(t[key], `${file} ${key}`).toBeTruthy();
+      }
+      expect(t["profile.accountId.language_cause"], file).toMatch(japan);
+      expect(t["profile.accountId.user_gone_body"], file).toContain("{user}");
+    }
   });
 
   it("names the PIN pairing button the way each language's setup screen shows it", async () => {
@@ -90,6 +158,9 @@ describe("humanizePs5Error", () => {
       expect(humanizePs5Error("connect to 192.168.1.5:9120: refused")).toMatch(
         /Can't reach your PS5/i,
       );
+    });
+    it("words the engine's console_unreachable (game check, covers) as the reachability hint", () => {
+      expect(humanizePs5Error("console_unreachable")).toBe(en.err_connect_mgmt);
     });
     it("maps transfer-port refused → transfer hint", () => {
       expect(

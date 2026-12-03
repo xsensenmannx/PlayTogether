@@ -10,13 +10,16 @@
 #include "../core/settings.hpp"
 #include "../core/textkb.hpp"
 #include "../core/voice.hpp"
+#include "../core/worker.hpp"
 #include "../net/net.hpp"
 #include "../ui/canvas.hpp"
 #include "../ui/strings.hpp"
 #include "companion.hpp"
 #include "helper.hpp"
+#include "host_start.hpp"
 #include "guest.hpp"
 #include "rooms_net.hpp"
+#include "stay.hpp"
 #include "waiting_room.hpp"
 
 #include <atomic>
@@ -51,6 +54,7 @@ class App
         confirm,  // an ending or loosening action, said in words first
         menu,     // the host's player menu / blocked list
         terms,    // terms and privacy (from the notice's △)
+        host_start, // "Host a room": the room's settings, then Remote Play and the room in one go
     };
 
     App(const char *version, ui::Image bg, ui::Image logo) noexcept;
@@ -83,16 +87,31 @@ class App
         bool overlay = false; // the in-game Room menu open
         bool mic_on = false;
         int notice_accepted = -1; // -1: as the settings say
+        bool code_watch = false;   // the enter-code screen's "Watch only"
+        bool filter_watch = false; // the Rooms filter's "Can watch"
+        int rooms_tab = -1;        // the Join list's tab: 0 Public, 1 Private, -1 as it is
     };
     void fake(Screen s, const Fake &f) noexcept
     {
         fake_ = f;
         screen_ = s;
+        sel_ = 0;
+        depth_ = 0;
+        kept_ = stay::Kept{};
+        kept_lost_us_ = 0;
+        join_left_ = stay::Kept{};
+        join_restoring_ = false;
+        join_bar_ = 0;
+        note_until_ = 0; // a note from an earlier screen's presses is not this one's
         dirty_ = true;
         ov_open_ = f.overlay;
         ov_sel_ = f.overlay && ready_pending(f.guest.room) ? kOvReady : 0;
         rv_ = f.rooms;
         mic_on_ = f.mic_on;
+        code_watch_ = f.code_watch;
+        filter_.watch = f.filter_watch;
+        if (f.rooms_tab >= 0)
+            rooms_tab_ = f.rooms_tab ? rooms::Tab::priv : rooms::Tab::pub;
         if (f.notice_accepted >= 0)
             settings_.notice = f.notice_accepted;
     }
@@ -123,8 +142,56 @@ class App
     {
         menu_guest_ = guest;
         menu_blocked_ = false;
+        menu_viewer_ = false;
+        menu_act_ = -1;
         sel_ = 0;
     }
+    // For screenshots: a viewer's menu on the host's TV.
+    void fake_viewer_menu(long long viewer) noexcept
+    {
+        fake_player_menu(viewer);
+        menu_viewer_ = true;
+    }
+    // For screenshots: "Host a room" with these choices, the cursor on row `sel`.
+    void fake_host_start(const host_start::Plan &p, int sel, bool viewers_note_seen) noexcept
+    {
+        hs_ = p;
+        hs_sel_ = sel;
+        settings_.viewers_note = viewers_note_seen;
+        hs_note_ = !viewers_note_seen && p.viewers > 0;
+    }
+    // For screenshots: a button press, as the controller gives it.
+    void fake_press(std::uint32_t pressed, std::uint64_t now) noexcept
+    {
+        on_input(pressed, 0, now);
+    }
+    // For screenshots and their checks: where the cursor is.
+    Screen fake_screen() const noexcept
+    {
+        return screen_;
+    }
+    int fake_sel() const noexcept
+    {
+        return sel_;
+    }
+    // The short line under the screen, while it shows ("" when none).
+    const char *fake_note() const noexcept
+    {
+        return note_until_ ? note_ : "";
+    }
+    // For screenshots and their checks: the Join list read again (a refresh), the cursor and all
+    // as they are; and opening the Join list as Home's row does.
+    void fake_rooms(const RoomsNet::View &v) noexcept
+    {
+        fake_.rooms = v;
+        rv_ = v;
+    }
+    void fake_open_rooms() noexcept
+    {
+        open_rooms();
+    }
+    // The key of the Join list's row under the cursor ("card|<room>", "locked|<lid>", "row3").
+    void fake_join_key(char *out, std::size_t cap) noexcept;
     void draw(std::uint32_t *ui, std::uint32_t *layer, std::uint64_t now_us, bool *show_ui, int *top,
               int *bottom) noexcept;
 
@@ -146,12 +213,25 @@ class App
     void start_join(const char *code) noexcept;
     void start_host() noexcept;
     void stop_host() noexcept;
+    void host_pump() noexcept;
     void leave_game() noexcept;
     void save() noexcept;
     void apply_language() noexcept;
     int language_ = 0; // the language in use (ui::i18n index)
     void remember_current() noexcept;
+    // The companion's thread hands a pairing token over here; the main thread keeps it
+    // (take_tokens): the settings and their file are the main thread's only.
     static void on_token(const char *addr, std::uint16_t port, const char *token, void *ctx) noexcept;
+    struct TokenNote
+    {
+        char addr[64] = {};
+        std::uint16_t port = 0;
+        char token[80] = {};
+    };
+    pthread_mutex_t token_lock_;
+    TokenNote tokens_[4];
+    int n_tokens_ = 0;
+    void take_tokens() noexcept;
 
     // This console's helper (Remote Play readiness and PIN), watched while the host screen is up.
     struct HelperState
@@ -165,8 +245,7 @@ class App
     };
     static void *helper_main(void *self) noexcept;
     HelperState helper_state() noexcept;
-    pthread_t helper_thread_{};
-    std::atomic<bool> helper_run_{false};
+    Worker helper_work_; // its thread is never waited for (an HTTP ask takes up to 1.5 s)
     pthread_mutex_t helper_lock_;
     HelperState helper_;
     HelperState helper_view_; // this frame's copy (the main thread's)
@@ -186,16 +265,30 @@ class App
             card,
             more,    // the next page
             retry,   // the list didn't come: try again
-            code,    // Enter a code
+            code,    // Enter a code (the bar above the list, always the first two rows)
             address, // Type an address
+            locked,  // a private or Friends room's locked card: never joinable (`l`, no room id)
         } kind = card;
         rooms::Card c;
+        rooms::Locked l;
     };
+    // The Join list's rows: [Enter a code][Type an address] (the bar), then the tab's own: Public,
+    // the cards by group; Private, the locked cards; then "More rooms" or "Try again".
+    static constexpr int kJoinBar = 2;
     int join_items(JoinItem *out, int cap) noexcept;
+    // Back on the Join list after leaving it: the row it was on, once the list is there.
+    void join_restore(const JoinItem *items, int n) noexcept;
     void open_rooms() noexcept;
+    // The Join list's other tab (L2/R2): its own list, asked for at once; the cursor on the bar.
+    void switch_rooms_tab(rooms::Tab t) noexcept;
+    // The list on show is this tab's (a switch shows "Getting the rooms…" until its list comes).
+    bool rooms_list_is_tab() const noexcept;
     void input_rooms(std::uint32_t p) noexcept;
     void input_details(std::uint32_t p) noexcept;
     void input_filter(std::uint32_t p) noexcept;
+    void back_from_filter() noexcept;
+    // back() landed on home or the Join list: the cursor goes to the row `was` (kept there).
+    void settle_back(const stay::Kept &was) noexcept;
     void input_keyboard(std::uint32_t p, std::uint32_t held) noexcept;
     void input_notice(std::uint32_t p) noexcept;
     void input_thanks(std::uint32_t p) noexcept;
@@ -206,6 +299,7 @@ class App
     void input_menu(std::uint32_t p) noexcept;
     void draw_rooms(ui::Canvas &c) noexcept;
     void draw_card(ui::Canvas &c, int x, int y, int w, int h, bool sel, const rooms::Card &k) noexcept;
+    void draw_locked(ui::Canvas &c, int x, int y, int w, int h, bool sel, const rooms::Locked &l) noexcept;
     void draw_details(ui::Canvas &c) noexcept;
     void draw_details_panel(ui::Canvas &c, int x, int y, int w, const rooms::Card &k, bool full) noexcept;
     void draw_filter(ui::Canvas &c) noexcept;
@@ -219,9 +313,14 @@ class App
     void draw_menu(ui::Canvas &c) noexcept;
     // 4 bars for a tier (4 Excellent ... 1 Poor, 0 none); hollow = an estimate. Returns the width.
     static int draw_bars(ui::Canvas &c, int x, int y, int bars, bool hollow) noexcept;
-    // Joining a card from the Join list: the notice, a password, then the knock.
-    void choose_card(const rooms::Card &k) noexcept;
-    void join_card(const rooms::Card &k) noexcept;
+    // Joining a card from the Join list: the notice, a password, then the knock. `watch`: the
+    // person picked "Watch" (13.0.8); with the seats full and a place to watch free, ✕ watches
+    // by itself (rooms::doors).
+    void choose_card(const rooms::Card &k, bool watch = false) noexcept;
+    // `password`: what was typed for this card just now ("" = none); never an earlier room's.
+    void join_card(const rooms::Card &k, const char *password = "", bool watch = false) noexcept;
+    // The card with what its host's preview says about viewers, when Details has read it.
+    rooms::Card card_now(const rooms::Card &k) const noexcept;
     // The keyboard for a purpose; done_keyboard() acts on what was typed.
     enum class Kb : std::uint8_t
     {
@@ -231,6 +330,7 @@ class App
         game,
         room_name,
         room_pw,
+        host_pw, // "Host a room"'s password (kept in the plan until Start)
     };
     void open_keyboard(Kb why, const char *title, const char *text, int max_chars, bool secret) noexcept;
     void done_keyboard() noexcept;
@@ -244,6 +344,7 @@ class App
         chat,
         make_public,
         chat_on,
+        host_start, // "Host a room"'s Start with a Public room
     };
     // True when the notice is accepted (or not needed); else it is shown, `then` waits for it.
     bool need_notice(int need, Pending then) noexcept;
@@ -261,7 +362,33 @@ class App
     bool owner_here(const CompanionDoc &d) const noexcept;
     void host_action_denied(const CompanionDoc &d) noexcept;
     void open_confirm_remove(const CompanionDoc::Guest &g) noexcept;
+    void open_confirm_remove(const CompanionDoc::Viewer &v) noexcept;
     void open_confirm_close(const CompanionDoc &d) noexcept;
+    // room_host.cpp: "Host a room" (host_start.hpp). Rows: who can join, friends who play, people
+    // who can watch, the password, the PS5 user Remote Play signs in (when there is a choice),
+    // then Start.
+    enum HsRow : int
+    {
+        hs_who,
+        hs_players,
+        hs_viewers,
+        hs_pw,
+        hs_user,
+        hs_go,
+    };
+    int hs_rows(const CompanionDoc &d, int *out) const noexcept;
+    void open_host_start() noexcept;
+    void input_host_start(std::uint32_t p) noexcept;
+    void draw_host_start(ui::Canvas &c) noexcept;
+    void send_host_start() noexcept;
+    void host_start_frame(const CompanionView &v) noexcept; // a start's end: back to My room
+    // The PS5 users signed in here (this app's and the other controllers'): who plays on the couch.
+    int couch_users(const char **out, int cap) noexcept;
+    host_start::Plan hs_;
+    int hs_sel_ = 0;
+    bool hs_note_ = false;  // the viewers reminder is up on this visit (it stays until they leave)
+    bool hs_auto_ = false;  // from Home's Host: the wizard opens by itself once the room is known closed
+    char hs_names_[4][48] = {};
     // room_overlay.cpp: the in-game Room menu, chat lines over the game, voice
     void overlay_frame(std::uint64_t now) noexcept;
     void input_overlay(std::uint32_t p) noexcept;
@@ -298,6 +425,7 @@ class App
         {
             pair,
             ask,
+            seat_ask, // a viewer asking for a seat (by their id): ✕ a seat, □ not now
             open,
             new_code,
             close,
@@ -322,6 +450,11 @@ class App
             room_mute_all,
             room_name,
             room_ready, // "Ready check" (everyone in gets "Ready?" for 30 s)
+            host_start, // "Host a room": Remote Play and the room from here (13.0.10)
+            // viewers (13.0.8): one row per viewer (by id), how many may watch, pause / resume all
+            viewer,
+            room_viewers,
+            room_pause_all,
             tab_hint, // a line saying the room is closed / easier in PS5Upload
         } kind;
         long long id;
@@ -336,8 +469,14 @@ class App
     Companion *host_ = nullptr;
     Screen screen_ = Screen::home;
     Screen stack_[8];
+    // The row the cursor was on (kept_) on each screen in stack_, to come back to it (back()).
+    stay::Kept stack_kept_[8];
     int depth_ = 0;
     int sel_ = 0;
+    // The row the cursor is on in a list the network changes under it (home, the computers, the
+    // Join list), by what the row is: a new or a gone row never moves the cursor onto another one.
+    stay::Kept kept_;
+    std::uint64_t kept_lost_us_ = 0; // when its row went and another slid under the cursor (stay::too_soon)
     bool for_host_ = false; // the pick screen chooses the host's computer
     // Play Rooms state
     RoomsNet *rooms_net_ = nullptr;
@@ -345,6 +484,7 @@ class App
     std::uint32_t rv_rev_ = 0;
     rooms::Sort sort_ = rooms::Sort::best;
     rooms::Filter filter_;
+    rooms::Tab rooms_tab_ = rooms::Tab::pub; // the Join list's tab (L2/R2), kept in the settings
     char focus_key_[72] = {};
     std::uint64_t focus_since_ = 0;
     textkb::Keyboard kb_;
@@ -355,6 +495,22 @@ class App
     rooms::Card pending_card_;
     rooms::Card join_card_; // the card being joined (for Try again and the password)
     bool join_from_card_ = false;
+    // Watching (13.0.8): what waits with pending_card_ / goes with join_card_, and the Join
+    // list's choice on the card under the cursor (← Join, → Watch), kept only for that card.
+    bool pending_watch_ = false, join_watch_ = false;
+    bool code_watch_ = false; // the enter-code screen's "Watch only" (△)
+    bool pick_watch_ = false;
+    char pick_key_[72] = {};
+    // The Join list's row (and its Watch pick) when the Filter sheet opened: the cursor goes back
+    // there, not to the first card on whatever that card offers (back_from_filter).
+    stay::Kept filter_from_;
+    bool filter_from_watch_ = false;
+    // The Join list's row when it was left (○ to Home): opening it again goes back there once the
+    // list has come (join_restore), never to whatever room is first by then.
+    stay::Kept join_left_;
+    bool join_restoring_ = false;
+    // The Join list's bar: which of its two buttons ↑ from the list comes back to.
+    int join_bar_ = 0;
     struct Confirm
     {
         enum Act : std::uint8_t
@@ -363,8 +519,17 @@ class App
             remove,
             make_public,
             remove_pw,
+            forget_all,  // Settings: every remembered computer, pairing and friend pass
+            forget_host, // the pick screen's triangle: one remembered computer
+            unblock,     // the blocked list: let someone ask again
+            host_public, // "Host a room" as Public, the first time: then Start
         } act = close_room;
-        int player = 0;
+        long long guest = 0; // remove: the guest's id (their seat is looked up when ✕ is pressed)
+        bool viewer = false; // remove: they watch (named by id; looked up among the viewers)
+        char tag[8] = {};    // unblock: the blocked device's tag
+        char who[64] = {};   // unblock: the name shown
+        char host_addr[64] = {}; // forget_host
+        std::uint16_t host_port = 0;
         char title[600] = {};
         bool from_rooms = false;
         bool block_room = false, block_always = false;
@@ -373,6 +538,9 @@ class App
     int menu_player_ = 0;
     long long menu_guest_ = 0;
     bool menu_blocked_ = false; // the menu lists the blocked people
+    bool menu_viewer_ = false;  // the menu is a viewer's (menu_guest_ is their id)
+    char menu_tag_[8] = {};     // the blocked row the cursor is on, by its tag ("" = by position)
+    int menu_act_ = -1, menu_to_ = 0; // a player's menu: the row the cursor is on, by what it does (-1 = by position)
     int host_tab_ = 0;          // 0 My room, 1 Remote Play, 2 This PS5
     Row::Kind host_sel_kind_ = Row::pair;
     long long host_sel_id_ = -1;
@@ -380,9 +548,15 @@ class App
     // in game
     bool ov_open_ = false;
     int ov_sel_ = 0;
+    stay::Cursor ov_cur_; // who (or which row after the people) the cursor is on, kept as the list changes
+    // keep: put the cursor back on what it was on first. True: that person is gone.
+    bool ov_sync(const rooms::RoomState &rs, bool keep) noexcept;
     static constexpr int kOvReady = -1;     // the Room menu's "I'm ready" row (a ready check)
+    static constexpr int kOvSeat = -2;      // a viewer's "Ask for a seat" row (13.0.10)
     std::uint64_t ov_leave_until_ = 0;      // "Leave room" pressed once: ✕ again before this leaves
     std::uint32_t ready_rev_seen_ = 0;      // the last ready check asked
+    std::uint32_t seat_rev_seen_ = 0;       // the last answer to an ask for a seat, said
+    int ov_seat_key_ = -1;                  // the seat row as last drawn (its countdown redraws)
     bool ready_sent_ = false;               // this PS5 answered it
     bool ready_pending(const rooms::RoomState &rs) const noexcept
     {
@@ -390,6 +564,14 @@ class App
     }
     void say_ready() noexcept;
     bool mic_on_ = false;
+    // Watching (13.0.8, core/role.hpp): the last change of role shown, until when its words stay
+    // up, and when a viewer's ✕ / OPTIONS opened the Room menu (a second press that was already
+    // on its way is not taken as a choice in it).
+    std::uint32_t role_rev_seen_ = 0;
+    std::uint64_t role_note_until_ = 0;
+    std::uint64_t ov_opened_us_ = 0;
+    // The words for a role's last change ("" none), and for a viewer whose picture is paused.
+    const char *role_note(const GuestView &v, char *buf, std::size_t cap) const noexcept;
     voice::Ptt ptt_;
     bool password_asked_ = false;
     bool rtt_saved_ = false;
@@ -452,10 +634,13 @@ class App
     // repeat for held directions
     std::uint32_t rep_bits_ = 0;
     std::uint64_t rep_next_ = 0;
-    // discovery
-    pthread_t disc_thread_{};
-    std::atomic<bool> disc_run_{false};
+    // discovery (its thread is never waited for: core/worker.hpp)
+    Worker disc_;
     pthread_mutex_t disc_lock_;
+    // the remembered computers' addresses, for the discovery thread (under disc_lock_; the
+    // settings themselves are the main thread's only)
+    char disc_hosts_[Settings::kHosts][64] = {};
+    int n_disc_hosts_ = 0;
     net::Answer found_[8];
     int n_found_ = 0;
     bool disc_done_once_ = false;
@@ -495,18 +680,23 @@ class App
     void easy_init() noexcept;
     void easy_frame(std::uint64_t now) noexcept;
     int easy_rows(EasyRow *out, int cap) noexcept;
+    // What names row i of the home screen (stay::Kept): the game, room or person of a row above
+    // the screen's own rows, or which of its own rows it is.
+    static void home_key(const EasyRow *easy, int ne, int i, char *out, std::size_t cap) noexcept;
     bool easy_choose(const EasyRow &r) noexcept;
     void draw_easy_qr(ui::Canvas &c) noexcept;
     void draw_easy_row(ui::Canvas &c, int x, int y, int w, int h, bool sel, const EasyRow &r) noexcept;
     void save_friends() noexcept;
     JoinExtras default_extras() const noexcept;
     // Starts the guest. `ways`: the ways a handed join already has (the invite's or the remembered
-    // host's address, and the bridge last); null: start()'s address. Discovery adds the engine's
-    // other addresses either way, unless the join goes only through this home's PS5Upload.
+    // host's address, then the app's own internet way and the bridge last); null: start()'s
+    // address. Discovery adds the engine's other addresses either way, unless the join goes only
+    // over the internet.
     void start_join_how(const char *code, const JoinExtras &x, const route::Candidate *ways = nullptr,
                         int n_ways = 0) noexcept;
     // This home's PS5Upload for an internet invite (docs/ROUTES.md §6), from discovery.
-    bool own_ps5upload(char *addr, std::size_t cap, std::uint16_t *port) noexcept;
+    bool own_ps5upload(char *addr, std::size_t cap, std::uint16_t *port, char *name = nullptr,
+                       std::size_t name_cap = 0) noexcept;
     void join_invite(const invite::Invite &inv) noexcept;
     void join_again(const Friend &f) noexcept;
     Friends friends_;
@@ -515,6 +705,21 @@ class App
     route::Candidate last_ways_[route::Selector::kMax]; // a handed join's ways, for Try again
     int n_last_ways_ = 0;
     JoinTarget target_;
+    // The engine id of the computer being joined, when known (a picked or remembered one): the
+    // ways discovery adds are matched by it. "" = not known.
+    char join_id_[72] = {};
+    // A join asked for while the last one's thread is still stopping (inside a dial): started
+    // when that thread has ended (easy_frame), so the screen never waits for it.
+    struct JoinWait
+    {
+        bool on = false;
+        char code[8] = {};
+        JoinExtras x;
+        route::Candidate ways[route::Selector::kMax];
+        int n = 0;
+        bool handed = false;
+        std::uint64_t since = 0;
+    } join_wait_;
     bool friend_saved_ = false;
     bool link_saved_ = false;
     invite::Invite invite_;

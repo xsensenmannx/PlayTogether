@@ -446,9 +446,9 @@ int HubLink::get(const char *url, char *out, std::size_t cap, unsigned timeout_m
     else
         std::snprintf(hosthdr, sizeof hosthdr, "%s:%u", host, static_cast<unsigned>(port));
     const int rl = std::snprintf(req, sizeof req,
-                                 "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: PS5UploadPlay\r\n"
+                                 "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: PS5UploadPlay\r\n%s"
                                  "Accept: application/json\r\nConnection: close\r\n\r\n",
-                                 path, hosthdr);
+                                 path, hosthdr, ws::kClientHeader);
     if (rl <= 0 || static_cast<std::size_t>(rl) >= sizeof req || !raw_write(req, static_cast<std::size_t>(rl)))
     {
         err_ = "send";
@@ -464,7 +464,8 @@ int HubLink::get(const char *url, char *out, std::size_t cap, unsigned timeout_m
     const std::uint64_t until = now_us() + timeout_ms * 1000ull;
     for (;;)
     {
-        if (body_at >= 0 && want >= 0 && have >= static_cast<std::size_t>(body_at + want))
+        // Compared without adding: a huge Content-Length must not overflow the sum.
+        if (body_at >= 0 && want >= 0 && have - static_cast<std::size_t>(body_at) >= static_cast<std::size_t>(want))
             break;
         const std::uint64_t now = now_us();
         if (now >= until)
@@ -525,11 +526,16 @@ int HubLink::get(const char *url, char *out, std::size_t cap, unsigned timeout_m
             if (!nl || sz == 0)
                 break;
             r = static_cast<std::size_t>(nl - out) + 2;
-            if (r + sz > blen)
+            // Compared without adding: a huge chunk size must not wrap past the check.
+            if (r > blen || sz > blen - r)
                 break;
             std::memmove(out + w, out + r, sz);
             w += sz;
-            r += sz + 2;
+            r += sz;
+            // The chunk's own line end; a body cut here ends the reading.
+            if (blen - r < 2)
+                break;
+            r += 2;
         }
         blen = w;
         out[blen] = 0;

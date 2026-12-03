@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "rooms.hpp"
 
+#include "chat.hpp"
 #include "json.hpp"
 
 #include <cstdio>
@@ -18,6 +19,17 @@ void copy(char *dst, std::size_t cap, const json::Doc &d, int i) noexcept
 {
     if (!d.str(i, dst, cap))
         dst[0] = 0;
+}
+
+// Words somebody else chose (a room's name, a host, a game's title, a player), as they are
+// drawn: the canvas reads U+E000..U+F8FF as the app's own translated words (ui/i18n.hpp), so
+// those go, with control and direction marks (chat::clean_from, as chat lines' names are).
+void copy_shown(char *dst, std::size_t cap, const json::Doc &d, int i) noexcept
+{
+    char raw[320];
+    if (!d.str(i, raw, sizeof raw))
+        raw[0] = 0;
+    chat::clean_from(raw, dst, cap);
 }
 
 int num_or(const json::Doc &d, int i, int fallback) noexcept
@@ -65,14 +77,28 @@ int cmp_ci(const char *a, const char *b) noexcept
     return *a ? 1 : *b ? -1 : 0;
 }
 
+// `viewers: [in, max]` (13.0.8): two whole numbers, max 1-8, in within it; anything else (none
+// sent, an older engine or hub) is nobody may watch.
+void read_viewers(const json::Doc &d, int v, int &in, int &max) noexcept
+{
+    in = max = 0;
+    if (d.type(v) != json::Type::array || d.count(v) != 2)
+        return;
+    const int i = num_or(d, d.item(v, 0), -1), m = num_or(d, d.item(v, 1), -1);
+    if (m < 1 || m > 8 || i < 0)
+        return;
+    in = i > m ? m : i;
+    max = m;
+}
+
 void read_card(const json::Doc &d, int r, Card &c) noexcept
 {
     copy(c.room, sizeof c.room, d, d.get(r, "room"));
-    copy(c.name, sizeof c.name, d, d.get(r, "name"));
-    copy(c.host, sizeof c.host, d, d.get(r, "host"));
+    copy_shown(c.name, sizeof c.name, d, d.get(r, "name"));
+    copy_shown(c.host, sizeof c.host, d, d.get(r, "host"));
     copy(c.tag, sizeof c.tag, d, d.get(r, "tag"));
     const int g = d.get(r, "game");
-    copy(c.game_title, sizeof c.game_title, d, d.get(g, "title"));
+    copy_shown(c.game_title, sizeof c.game_title, d, d.get(g, "title"));
     copy(c.game_id, sizeof c.game_id, d, d.get(g, "id"));
     c.proto = num_or(d, d.get(r, "proto"), 1);
     copy(c.ver, sizeof c.ver, d, d.get(r, "ver"));
@@ -82,12 +108,14 @@ void read_card(const json::Doc &d, int r, Card &c) noexcept
     c.cap_chat = has_cap(d, caps, "chat");
     c.cap_voice = has_cap(d, caps, "voice");
     c.cap_knock = has_cap(d, caps, "knock") || c.proto >= 2;
+    c.cap_viewers = has_cap(d, caps, "viewers");
     const int slots = d.get(r, "slots");
     if (d.count(slots) >= 2)
     {
         c.in = num_or(d, d.item(slots, 0), 0);
         c.max = num_or(d, d.item(slots, 1), 0);
     }
+    read_viewers(d, d.get(r, "viewers"), c.v_in, c.v_max);
     c.pw = d.boolean(d.get(r, "pw"));
     c.locked = d.boolean(d.get(r, "locked"));
     copy(c.vis, sizeof c.vis, d, d.get(r, "visibility"));
@@ -96,6 +124,48 @@ void read_card(const json::Doc &d, int r, Card &c) noexcept
     copy(c.pk, sizeof c.pk, d, d.get(r, "pk"));
     c.est_ms = num_or(d, d.get(r, "est_ms"), -1);
     c.age_s = num_or(d, d.get(r, "age_s"), 0);
+    char net[4] = {};
+    copy(net, sizeof net, d, d.get(r, "net"));
+    c.net = (!std::strcmp(net, "o") || !std::strcmp(net, "m") || !std::strcmp(net, "s")) ? net[0] : 0;
+}
+
+// The hub's listing id of a locked card: 16 base64url characters (never a room id, which is 22).
+bool lid_ok(const char *s) noexcept
+{
+    std::size_t n = 0;
+    for (; s[n]; ++n)
+    {
+        const char ch = s[n];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' ||
+              ch == '_'))
+            return false;
+    }
+    return n == 16;
+}
+
+// A locked card: only what it may show is read (a stray room id or name in it is ignored).
+bool read_locked(const json::Doc &d, int r, Locked &l) noexcept
+{
+    copy(l.lid, sizeof l.lid, d, d.get(r, "lid"));
+    if (!lid_ok(l.lid))
+        return false;
+    const int g = d.get(r, "game");
+    if (d.type(g) == json::Type::object)
+    {
+        copy_shown(l.game_title, sizeof l.game_title, d, d.get(g, "title"));
+        copy(l.game_id, sizeof l.game_id, d, d.get(g, "id"));
+    }
+    const int slots = d.get(r, "slots");
+    if (d.count(slots) >= 2)
+    {
+        l.in = num_or(d, d.item(slots, 0), 0);
+        l.max = num_or(d, d.item(slots, 1), 0);
+    }
+    l.max = l.max < 0 ? 0 : l.max > 8 ? 8 : l.max;
+    l.in = l.in < 0 ? 0 : l.in > l.max ? l.max : l.in;
+    l.age_s = num_or(d, d.get(r, "age_s"), 0);
+    l.age_s = l.age_s < 0 ? 0 : l.age_s;
+    return true;
 }
 } // namespace
 
@@ -156,10 +226,35 @@ bool parse_list(const char *text, std::size_t len, List &list) noexcept
     }
     list.off = d.boolean(d.get(0, "off"));
     list.next = num_or(d, d.get(0, "next"), -1);
-    for (std::uint32_t i = 0; i < d.count(rooms) && list.n < List::kMax; ++i)
+    // the Private tab's totals (`only=locked`): only counts, never anything of a room
+    const int pv = d.get(0, "private");
+    if (d.type(pv) == json::Type::object)
     {
+        const int r = num_or(d, d.get(pv, "rooms"), -1), p = num_or(d, d.get(pv, "players"), -1);
+        list.priv_rooms = r >= 0 ? r : -1;
+        list.priv_players = p >= 0 ? p : -1;
+    }
+    for (std::uint32_t i = 0; i < d.count(rooms); ++i)
+    {
+        const int r = d.item(rooms, i);
+        // A locked card (a private or Friends room) is never a room this app can join, whatever
+        // else the row says: it goes to its own list, or nowhere.
+        if (d.boolean(d.get(r, "locked")))
+        {
+            Locked l;
+            if (list.n_locked >= List::kMaxLocked || !read_locked(d, r, l))
+                continue;
+            bool dup = false;
+            for (int k = 0; k < list.n_locked && !dup; ++k)
+                dup = !std::strcmp(list.locked[k].lid, l.lid);
+            if (!dup)
+                list.locked[list.n_locked++] = l;
+            continue;
+        }
+        if (list.n >= List::kMax)
+            continue;
         Card c;
-        read_card(d, d.item(rooms, i), c);
+        read_card(d, r, c);
         if (!c.room[0])
             continue;
         // the same room twice (a page boundary moved): keep the first
@@ -198,16 +293,24 @@ int parse_status(const char *text, std::size_t len, Card *cards, int n, int *eve
         const int g = d.get(r, "game");
         if (d.type(g) == json::Type::object)
         {
-            copy(c.game_title, sizeof c.game_title, d, d.get(g, "title"));
+            copy_shown(c.game_title, sizeof c.game_title, d, d.get(g, "title"));
             copy(c.game_id, sizeof c.game_id, d, d.get(g, "id"));
         }
         c.pw = d.boolean(d.get(r, "pw"));
         c.locked = d.boolean(d.get(r, "locked"));
         c.proto = num_or(d, d.get(r, "proto"), c.proto);
+        // Only an engine with viewers sends `viewers` here (the lookup carries no capabilities):
+        // the count says both that the room takes them and that its engine can admit one.
+        read_viewers(d, d.get(r, "viewers"), c.v_in, c.v_max);
+        c.cap_viewers = c.v_max > 0;
         if (d.type(d.get(r, "listed")) == json::Type::boolean)
             std::snprintf(c.vis, sizeof c.vis, "%s", d.boolean(d.get(r, "listed")) ? "public" : "friends");
         if (d.type(d.get(r, "pk")) == json::Type::string)
             copy(c.pk, sizeof c.pk, d, d.get(r, "pk"));
+        // the locked card the list shows for this room (a hub that lists them), hidden here
+        copy(c.lid, sizeof c.lid, d, d.get(r, "lid"));
+        if (!lid_ok(c.lid))
+            c.lid[0] = 0;
         cards[kept++] = c;
     }
     return kept;
@@ -249,6 +352,53 @@ bool full(const Card &c) noexcept
     return c.max > 0 && c.in >= c.max;
 }
 
+bool takes_viewers(const Card &c) noexcept
+{
+    return c.cap_viewers && c.v_max > 0;
+}
+
+bool watch_free(const Card &c) noexcept
+{
+    return takes_viewers(c) && c.v_in < c.v_max;
+}
+
+Doors doors(const Card &c) noexcept
+{
+    Doors d;
+    if (!compatible(c))
+        return d;
+    d.join = !full(c);
+    d.watch = watch_free(c);
+    d.first = d.join ? Door::join : d.watch ? Door::watch : Door::none;
+    return d;
+}
+
+Door door_for(const Doors &d, bool picked_watch) noexcept
+{
+    return picked_watch && d.watch ? Door::watch : d.first;
+}
+
+Reach reach_of(const Card &c) noexcept
+{
+    switch (c.group)
+    {
+    case Group::nearby: return Reach::here;
+    case Group::friends:
+    case Group::pub: return internet_reach();
+    case Group::shared: return Reach::unknown;
+    }
+    return Reach::unknown;
+}
+
+void viewers_from_preview(Card &c, const Preview &p) noexcept
+{
+    if (!p.ok || p.v_max < 0)
+        return; // the engine says nothing about viewers: the card stays as it is
+    c.cap_viewers = p.cap_viewers;
+    c.v_max = p.v_max;
+    c.v_in = p.v_in > p.v_max ? p.v_max : p.v_in;
+}
+
 int expected_ms(const Card &c, bool *measured) noexcept
 {
     if (measured)
@@ -262,7 +412,11 @@ int expected_ms(const Card &c, bool *measured) noexcept
 
 bool passes(const Card &c, const Filter &f) noexcept
 {
-    if (f.space && full(c))
+    // "Can watch" is about the viewers' places: a room full of players may still be watched, so
+    // "Has space" does not hide it then (as the desktop's Rooms do, client/src/lib/room/rooms.ts).
+    if (f.watch && !watch_free(c))
+        return false;
+    if (f.space && !f.watch && full(c))
         return false;
     if (f.nopw && c.pw)
         return false;
@@ -270,15 +424,88 @@ bool passes(const Card &c, const Filter &f) noexcept
         return false;
     if (f.lang[0] && c.lang[0] && std::strcmp(f.lang, c.lang) != 0)
         return false;
+    // Close to you: about 70 ms or less, by the best number this PS5 has (a real measurement,
+    // the last games with the host, else the hub's region estimate). The hub already kept only
+    // the same or a neighbouring region (`near=1`): with no number at all, that stands.
     if (f.near)
     {
         const int ms = expected_ms(c);
-        if (ms < 0 || ms > 80)
+        if (ms > kCloseMs)
             return false;
     }
+    // "Works with my connection": only a host that said its port is open (a hub from before the
+    // filter sends every room)
+    if (f.open && c.net != 'o')
+        return false;
     if (f.game[0] && !contains(c.game_title, f.game) && !contains(c.game_id, f.game))
         return false;
     return true;
+}
+
+void private_counts(const List &l, int *rooms, int *players) noexcept
+{
+    if (l.priv_rooms >= 0 && l.priv_players >= 0)
+    {
+        *rooms = l.priv_rooms;
+        *players = l.priv_players;
+        return;
+    }
+    int p = 0;
+    for (int i = 0; i < l.n_locked; ++i)
+        p += l.locked[i].in;
+    *rooms = l.n_locked;
+    *players = p;
+}
+
+std::size_t private_count_line(char *out, std::size_t cap, int rooms, int players, const char *games_one,
+                               const char *games, const char *players_one, const char *players_many) noexcept
+{
+    char g[160] = {}, p[96] = {};
+    if (rooms == 1)
+        std::snprintf(g, sizeof g, "%s", games_one);
+    else
+        std::snprintf(g, sizeof g, games, rooms);
+    if (players == 1)
+        std::snprintf(p, sizeof p, "%s", players_one);
+    else
+        std::snprintf(p, sizeof p, players_many, players);
+    const int n = std::snprintf(out, cap, "%s · %s", g, p);
+    return n > 0 && static_cast<std::size_t>(n) < cap ? static_cast<std::size_t>(n) : 0;
+}
+
+int open_count(const List &l) noexcept
+{
+    if (l.off)
+        return 0;
+    const Filter f;
+    int n = 0;
+    for (int i = 0; i < l.n; ++i)
+        n += passes(l.cards[i], f);
+    return n;
+}
+
+std::size_t open_line(char *out, std::size_t cap, int n, const char *one, const char *many) noexcept
+{
+    if (!cap)
+        return 0;
+    out[0] = 0;
+    if (n <= 0)
+        return 0;
+    const int w = n == 1 ? std::snprintf(out, cap, "%s", one) : std::snprintf(out, cap, many, n);
+    if (w <= 0 || static_cast<std::size_t>(w) >= cap)
+    {
+        out[0] = 0;
+        return 0;
+    }
+    return static_cast<std::size_t>(w);
+}
+
+bool friend_has(const Locked &l, const Card *friends, int n) noexcept
+{
+    for (int i = 0; i < n; ++i)
+        if (friends[i].lid[0] && !std::strcmp(friends[i].lid, l.lid))
+            return true;
+    return false;
 }
 
 namespace
@@ -369,9 +596,19 @@ std::size_t list_query(char *out, std::size_t cap, Sort s, const Filter &f, int 
     char pg[24] = {};
     if (page > 0)
         std::snprintf(pg, sizeof pg, "&page=%d", page);
-    const int n = std::snprintf(out, cap, "/rooms?sort=%s%s%s%s%s&proto=%d%s%s%s%s", sort_param(s),
-                                f.game[0] ? "&game=" : "", game, f.space ? "&free=1" : "", f.nopw ? "&nopw=1" : "",
-                                kProto, f.lang[0] ? "&lang=" : "", f.lang, f.near ? "&near=1" : "", pg);
+    // (no locked=1: the locked cards are the Private tab's, private_query)
+    const int n = std::snprintf(out, cap, "/rooms?sort=%s%s%s%s%s&proto=%d%s%s%s%s%s", sort_param(s),
+                                f.game[0] ? "&game=" : "", game, f.space && !f.watch ? "&free=1" : "", f.nopw ? "&nopw=1" : "",
+                                kProto, f.lang[0] ? "&lang=" : "", f.lang, f.near ? "&near=1" : "", f.open ? "&net=o" : "", pg);
+    return n > 0 && static_cast<std::size_t>(n) < cap ? static_cast<std::size_t>(n) : 0;
+}
+
+std::size_t private_query(char *out, std::size_t cap, int page) noexcept
+{
+    // `only=locked`: a hub with the tabs answers the locked cards alone and their totals; one from
+    // before them ignores it and sends the public rooms too, which this tab leaves out.
+    const int n = page > 0 ? std::snprintf(out, cap, "/rooms?locked=1&only=locked&page=%d", page)
+                           : std::snprintf(out, cap, "/rooms?locked=1&only=locked");
     return n > 0 && static_cast<std::size_t>(n) < cap ? static_cast<std::size_t>(n) : 0;
 }
 
@@ -413,13 +650,14 @@ bool parse_preview(const char *text, std::size_t len, Preview &p) noexcept
     p.cap_voice = has_cap(d, caps, "voice");
     p.cap_ready = has_cap(d, caps, "ready");
     p.cap_group = has_cap(d, caps, "group");
+    p.cap_viewers = has_cap(d, caps, "viewers");
     const int h = d.get(r, "host");
-    copy(p.host, sizeof p.host, d, d.get(h, "name"));
+    copy_shown(p.host, sizeof p.host, d, d.get(h, "name"));
     copy(p.tag, sizeof p.tag, d, d.get(h, "tag"));
     copy(p.ver, sizeof p.ver, d, d.get(h, "ver"));
     p.playing_min = num_or(d, d.get(h, "playing_for_min"), -1);
     const int rm = d.get(r, "room");
-    copy(p.room_name, sizeof p.room_name, d, d.get(rm, "name"));
+    copy_shown(p.room_name, sizeof p.room_name, d, d.get(rm, "name"));
     copy(p.vis, sizeof p.vis, d, d.get(rm, "visibility"));
     copy(p.approval, sizeof p.approval, d, d.get(rm, "approval"));
     copy(p.chat, sizeof p.chat, d, d.get(rm, "chat"));
@@ -427,10 +665,17 @@ bool parse_preview(const char *text, std::size_t len, Preview &p) noexcept
     copy(p.region, sizeof p.region, d, d.get(rm, "region"));
     p.size = num_or(d, d.get(rm, "size"), 0);
     p.watchers = num_or(d, d.get(rm, "watchers"), 0);
+    // `room.viewers: [in, max]`, max 0 when the room takes none; not there before 13.0.8
+    if (const int vw = d.get(rm, "viewers"); d.type(vw) == json::Type::array && d.count(vw) == 2)
+    {
+        const int i = num_or(d, d.item(vw, 0), -1), m = num_or(d, d.item(vw, 1), -1);
+        if (i >= 0 && m >= 0 && m <= 8)
+            p.v_in = i > m ? m : i, p.v_max = m;
+    }
     p.pw = d.boolean(d.get(rm, "pw"));
     const int g = d.get(r, "game");
     copy(p.game_id, sizeof p.game_id, d, d.get(g, "id"));
-    copy(p.game_title, sizeof p.game_title, d, d.get(g, "title"));
+    copy_shown(p.game_title, sizeof p.game_title, d, d.get(g, "title"));
     copy(p.game_players, sizeof p.game_players, d, d.get(g, "players"));
     const int s = d.get(r, "stream");
     copy(p.res, sizeof p.res, d, d.get(s, "res"));
@@ -446,7 +691,7 @@ bool parse_preview(const char *text, std::size_t len, Preview &p) noexcept
     {
         const int x = d.item(pl, i);
         auto &o = p.players[p.n_players++];
-        copy(o.name, sizeof o.name, d, d.get(x, "name"));
+        copy_shown(o.name, sizeof o.name, d, d.get(x, "name"));
         o.seat = num_or(d, d.get(x, "seat"), 0);
         copy(o.kind, sizeof o.kind, d, d.get(x, "kind"));
         copy(o.tier, sizeof o.tier, d, d.get(x, "tier"));
@@ -474,8 +719,8 @@ bool parse_room_push(const char *text, std::size_t len, RoomState &st) noexcept
             pthread_mutex_unlock(&m);
         }
     } hold(push_mu);
-    static json::Token toks[384];
-    json::Doc d(toks, 384);
+    static json::Token toks[448];
+    json::Doc d(toks, 448);
     if (!d.parse(text, len) || d.type(0) != json::Type::object)
         return false;
     bool any = false;
@@ -484,8 +729,26 @@ bool parse_room_push(const char *text, std::size_t len, RoomState &st) noexcept
     {
         any = true;
         st.known = true;
+        // Who watches (13.0.8): the whole list each time, like the players'.
+        if (const int vs = d.get(r, "viewers"); d.type(vs) == json::Type::array)
+        {
+            st.n_viewers = 0;
+            for (std::uint32_t i = 0; i < d.count(vs) && st.n_viewers < 4; ++i)
+            {
+                const int x = d.item(vs, i);
+                if (d.type(x) != json::Type::object)
+                    continue;
+                auto &o = st.viewers[st.n_viewers++];
+                o = RoomState::Viewer{};
+                o.id = d.integer(d.get(x, "id"));
+                copy_shown(o.name, sizeof o.name, d, d.get(x, "name"));
+                o.you = d.boolean(d.get(x, "you"));
+                o.paused = d.boolean(d.get(x, "paused"));
+            }
+        }
+        st.viewers_max = num_or(d, d.get(r, "viewers_max"), st.viewers_max);
         if (d.type(d.get(r, "name")) == json::Type::string)
-            copy(st.name, sizeof st.name, d, d.get(r, "name"));
+            copy_shown(st.name, sizeof st.name, d, d.get(r, "name"));
         st.size = num_or(d, d.get(r, "size"), st.size);
         const int pl = d.get(r, "players");
         if (d.type(pl) == json::Type::array)
@@ -502,7 +765,7 @@ bool parse_room_push(const char *text, std::size_t len, RoomState &st) noexcept
                 auto &o = st.players[st.n_players++];
                 o = RoomState::Player{};
                 o.id = num_or(d, d.get(x, "id"), -1);
-                copy(o.name, sizeof o.name, d, d.get(x, "name"));
+                copy_shown(o.name, sizeof o.name, d, d.get(x, "name"));
                 o.seat = num_or(d, d.get(x, "seat"), num_or(d, d.get(x, "player"), 0));
                 o.you = d.boolean(d.get(x, "you"));
                 o.muted = d.boolean(d.get(x, "muted"));
@@ -628,7 +891,7 @@ bool parse_room_push(const char *text, std::size_t len, RoomState &st) noexcept
                 auto &o = st.people[st.n_people++];
                 o = RoomState::Person{};
                 o.sid = num_or(d, d.get(x, "sid"), -1);
-                copy(o.name, sizeof o.name, d, d.get(x, "name"));
+                copy_shown(o.name, sizeof o.name, d, d.get(x, "name"));
                 o.player = num_or(d, d.get(x, "player"), 0);
                 o.host = d.boolean(d.get(x, "host"));
                 o.muted = d.boolean(d.get(x, "muted"));

@@ -45,6 +45,8 @@
  *                                 (same folder), for runtime.c's save close and the copies of a save an
  *                                 earlier helper left open
  *   src/fs_jobs.c         1  dir    chmod/copy tmp inside the destination folder
+ *   src/console_download.c 1 dir    Download to PS5: .ps5upload-dl-<hex>.part beside the target -> target
+ *                                   (same folder; the device is compared again before the rename)
  *   src/icon_keeper.c     1  dir    hidden_icons.txt: tmp -> final
  *   src/smp_meta.c        1  dir    restored tile art / param.json: <file>.tmp-<pid> -> file, same appmeta folder
  *   src/register.c        2  dir    param.json: tmp -> final; a staged metadata copy: <dst>.tmp sibling -> <dst>
@@ -75,7 +77,8 @@
  *   src/title_restore.c   2  1 guard (an installed game's app.pkg / patch.pkg moved aside to
  *                                   <drive>/ps5upload/restore/<id> and back: safe_move, only on
  *                                   XDEV_SAME and never over an entry, #961), 1 dir (restore.txt: tmp -> final)
- *   ava1/ava1_events.c    1  dir    events.log -> events.log.old
+ *   src/ava1_ends.c       1  dir    the AVA1 connection-end ring: ava1_ends.log.tmp -> ava1_ends.log (#986)
+ *   ava1/ava1_events.c    1  dir    ava1_events.log -> ava1_events.log.old
  *   ava1/ava1_apply.c     3  guard  file and folder commit (same_device hook, only a definite 1 renames);
  *                                   held param.json/param.sfo: name.ava-hold -> name, same dir
  *   ava1/ava1_journal.c   1  dir    journal: tmp -> final

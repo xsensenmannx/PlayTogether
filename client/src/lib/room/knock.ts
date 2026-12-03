@@ -16,9 +16,9 @@
 import type { Via } from "./room";
 import { ROOM_CAPS, ROOM_PROTO } from "./rooms";
 
-export type KnockNo = "no" | "full" | "locked" | "password" | "locked_out" | "host_away" | "not_listed" | "old" | "name_taken" | "closed" | "not_playing";
+export type KnockNo = "no" | "full" | "locked" | "password" | "locked_out" | "host_away" | "not_listed" | "old" | "name_taken" | "closed" | "not_playing" | "no_viewers";
 
-const NOS: readonly KnockNo[] = ["no", "full", "locked", "password", "locked_out", "host_away", "not_listed", "old", "name_taken", "closed", "not_playing"];
+const NOS: readonly KnockNo[] = ["no", "full", "locked", "password", "locked_out", "host_away", "not_listed", "old", "name_taken", "closed", "not_playing", "no_viewers"];
 
 /** The host's answers to a knock. */
 export type KnockReply =
@@ -71,8 +71,50 @@ export function readKnockReply(data: unknown): KnockReply | null {
 }
 
 /** The first knock signal: who asks and how they found the room. */
-export function knockHello(o: { via: Via; name: string; device: string; client: string; ver: string }): Record<string, unknown> {
-  return { knock: { via: o.via, name: o.name, device: o.device, client: o.client, ver: o.ver, proto: ROOM_PROTO, caps: [...ROOM_CAPS] } };
+export function knockHello(o: { via: Via; name: string; device: string; client: string; ver: string; role?: "viewer" }): Record<string, unknown> {
+  return {
+    knock: { via: o.via, name: o.name, device: o.device, client: o.client, ver: o.ver, proto: ROOM_PROTO, caps: [...ROOM_CAPS], ...(o.role ? { role: o.role } : {}) },
+  };
+}
+
+/** A knock on a room's lobby: the first signal, what it seals, and (a knock that shows a friend
+ *  pass) what to send instead when the host no longer knows the pass. */
+export interface KnockPlan {
+  hello: Record<string, unknown>;
+  secret: KnockSecret | null;
+  pk: string | null;
+  stale?: { hello: Record<string, unknown>; secret: KnockSecret | null; drop: () => void };
+}
+
+/** The knock for a room card. With a friend pass for the host (a room from "Your friends'
+ *  rooms", or Play again) it goes as Play again: the pass, sealed, is the proof the host sees
+ *  ("Played with you before") and needs no password. Without one it is a plain ask. */
+export function knockPlan(o: {
+  via: Via;
+  name: string;
+  device: string;
+  client: string;
+  ver: string;
+  password: string | null;
+  pass: string | null;
+  pk: string | null;
+  /** The host said the pass is not theirs any more. */
+  dropPass?: (pass: string) => void;
+  /** Ask to watch, not to play (a room whose card lists `"viewers"`). */
+  role?: "viewer";
+}): KnockPlan {
+  const who = { name: o.name, device: o.device, client: o.client, ver: o.ver, ...(o.role ? { role: o.role } : {}) };
+  const pw: KnockSecret | null = o.password ? { pw: o.password } : null;
+  const plain = (via: Via): KnockPlan => ({ hello: knockHello({ via, ...who }), secret: pw, pk: o.pk });
+  if (!o.pass || (o.via !== "friends" && o.via !== "again")) return plain(o.via === "again" ? "friends" : o.via);
+  const pass = o.pass;
+  const back = plain("friends");
+  return {
+    hello: knockHello({ via: "again", ...who }),
+    secret: { pass },
+    pk: o.pk,
+    stale: { hello: back.hello, secret: back.secret, drop: () => o.dropPass?.(pass) },
+  };
 }
 
 /** What a knock carries to the host engine only. */
@@ -126,9 +168,6 @@ export type KnockStage =
   | { kind: "no"; why: KnockNo; triesLeft: number | null; suggest: string | null }
   | { kind: "timeout" }
   | { kind: "failed" };
-
-/** How long a knock waits for the host's answer (the engine's ASK_WAIT). */
-export const KNOCK_WAIT_MS = 90_000;
 
 /** The next stage from a reply. */
 export function knockStep(stage: KnockStage, r: KnockReply, now: number): KnockStage {

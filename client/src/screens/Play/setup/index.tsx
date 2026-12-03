@@ -1,25 +1,36 @@
-import { useState, type ReactNode } from "react";
-import { useNavigate } from "react-router";
+import { useMemo, useState, type ReactNode } from "react";
+import { useNavigate, useSearchParams } from "react-router";
 import { TvHomeButton } from "../../../layout/TvModeFrame";
-import { Check, ChevronDown, ChevronRight, CircleDot, MonitorPlay, Play as PlayIcon } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, CircleDot, ExternalLink, MonitorPlay, Play as PlayIcon } from "lucide-react";
 
 import { profileActivate, remoteplayEnable } from "../../../api/ps5";
 import { Button, Callout, PageHeader, Toggle } from "../../../components";
 import { mgmtAddr, transferAddr } from "../../../lib/addr";
-import { humanizePs5Error } from "../../../lib/humanizeError";
+import { openExternalUrl } from "../../../lib/openExternalUrl";
+import { humanizePs5Error, isPairPending } from "../../../lib/humanizeError";
 import { pairConsole } from "../../../lib/pairConsole";
+import { rpUsersOf } from "../../../lib/rpUsers";
 import { useConnectionStore } from "../../../state/connection";
 import { useTr } from "../../../state/lang";
+import { useRosterStore } from "../../../state/roster";
 import { usePlaySetupMarks } from "../../../state/playSetup";
 import { blockerNames } from "../../../state/rpBlockers";
 import { payloadCardLink } from "../../Payloads/payloadTabs";
 import { NpSignInSection } from "../../Accounts/NpSignInSection";
 import { keptAccountId, keptIdLost, sameAccountId } from "../../Accounts/accountIdMemory";
+import { KeptUserGoneNote, LANGUAGE_CAUSE_EN } from "../../Accounts/KeptUserGoneNote";
+import { accountInfoLanguageWarning } from "../../Accounts/accountInfoWarning";
 import { npBackupTarget } from "../../Accounts/npSignIn";
+import { clearSignInMark, knownUids, npSignedIn, signInFacts } from "../../Accounts/signInMark";
+import { AddUserGuide } from "./AddUserGuide";
 import { PairedUsers } from "./PairedUsers";
 import { PinPairForm } from "./PinPairForm";
 import { SETUP_ORDER, enableKept, userFacts, userWait, type SetupKey, type SetupState } from "./playSetup";
 import { usePlaySetup } from "./usePlaySetup";
+import { InsecurePageHint } from "../InsecurePageHint";
+
+/** A step-by-step video on getting Remote Play going on a jailbroken PS5 (by Modded Warfare). */
+const SETUP_VIDEO_URL = "https://youtu.be/Q5JqpK48Bjc";
 
 /** A step's failure in the app's own words (shown as it is, not read as a console error). */
 class SetupStepError extends Error {}
@@ -42,13 +53,28 @@ export default function PlaySetupScreen() {
   const [seenNext, setSeenNext] = useState(s.next);
   // Pairing with the PIN the PS5 shows: offered under the pair step, opened when pairing fails.
   const [pinPair, setPinPair] = useState(false);
+  // Add another PS5 user (#1041): opened from Play ("Stream as another user…") or Paired PS5 users.
+  const [params, setParams] = useSearchParams();
+  const addUser = params.get("add") === "user";
+  const addUserProfile = useRosterStore((st) => st.profiles.find((p) => p.id === s.profileId) ?? null);
+  const addUserUsers = useMemo(() => rpUsersOf(addUserProfile), [addUserProfile]);
+  const closeAddUser = () =>
+    setParams(
+      (p) => {
+        p.delete("add");
+        return p;
+      },
+      { replace: true },
+    );
   if (seenNext !== s.next) {
     setSeenNext(s.next);
     // A PIN being typed keeps its step open: the PS5 shows it for a limited time.
     setOpened(pinPair ? "pair" : null);
   }
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<{ step: SetupKey; text: string } | null>(null);
+  // `account`: the console refused the pairing as 80108b03, which a user the PS5 removed after
+  // an account ID change also ends in (#971), so the account step is offered from there.
+  const [error, setError] = useState<{ step: SetupKey; text: string; account?: boolean } | null>(null);
   const open = opened === null ? s.next : opened === "none" ? null : opened;
   const addr = s.host ? mgmtAddr(s.host) : "";
 
@@ -61,8 +87,9 @@ export default function PlaySetupScreen() {
       await s.refresh();
     } catch (e) {
       // The app's own words go as they are; a console's error is put in words.
-      const text = e instanceof SetupStepError ? e.message : humanizePs5Error(e instanceof Error ? e.message : String(e));
-      setError({ step, text });
+      const raw = e instanceof Error ? e.message : String(e);
+      const text = e instanceof SetupStepError ? e.message : humanizePs5Error(raw);
+      setError({ step, text, account: step === "pair" && !(e instanceof SetupStepError) && isPairPending(raw) });
       if (step === "pair") setPinPair(true);
     } finally {
       setBusy(null);
@@ -147,6 +174,9 @@ export default function PlaySetupScreen() {
                     `This app set account ID ${lostId.id} for ${idTarget.username}, and the PS5 no longer has it (a restart can drop it). Put the same ID back: saves made under it are tied to it. Then pair again if Play asks.`,
                   )}
                 </p>
+                <p data-testid="play-setup-account-lost-language">
+                  {tr("profile.accountId.language_cause", undefined, LANGUAGE_CAUSE_EN)}
+                </p>
                 <Button
                   size="sm"
                   variant="primary"
@@ -173,6 +203,9 @@ export default function PlaySetupScreen() {
               </div>
             </Callout>
           )}
+          <p className="text-xs" data-testid="play-setup-account-region-language">
+            {accountInfoLanguageWarning(tr)}
+          </p>
           <Button size="sm" variant="primary" onClick={() => navigate("/accounts")}>
             {tr("remotePlay_show_accounts", undefined, "Show accounts")}
           </Button>
@@ -189,6 +222,38 @@ export default function PlaySetupScreen() {
       act:
         s.connected && addr ? (
           <div className="space-y-2">
+            {/* The sign-in ran and was read back, and the console has not restarted since: the
+                PS5 does not use it yet, so this step stays open and says what to do (#971). */}
+            {s.signIn.kind === "restart" && (
+              <Callout
+                tone="warn"
+                title={tr("play_setup_signin_restart_title", undefined, "Restart the PS5 now")}
+              >
+                <p data-testid="play-setup-signin-restart-now">
+                  {tr(
+                    "play_setup_signin_restart_body",
+                    { user: s.signIn.mark.name },
+                    `The offline sign-in for ${s.signIn.mark.name} is on the PS5, but the PS5 only uses it after a restart. Restart the PS5, run your jailbreak and send the helper again: this step ticks once the console is back. Until then Enable Remote Play stays greyed out on the PS5 and pairing is refused (80108b03).`,
+                  )}
+                </p>
+              </Callout>
+            )}
+            {/* Back from the restart with the user there, and the sign-in is not: said, with
+                what the console holds (#990). */}
+            {s.signIn.kind === "back" && s.np && !npSignedIn(s.np) && (
+              <Callout
+                tone="warn"
+                title={tr("play_setup_signin_not_kept_title", undefined, "The PS5 did not keep the sign-in")}
+              >
+                <p data-testid="play-setup-signin-not-kept">
+                  {tr(
+                    "play_setup_signin_not_kept_body",
+                    { user: s.signIn.mark.name },
+                    `The PS5 has restarted, and it no longer holds the sign-in for ${s.signIn.mark.name}. Run the sign-in once more with ${s.signIn.mark.name} signed in on the PS5, then restart again. If it is the same after that, this app cannot sign this user in on this PS5 yet: save a report on the Bug Report page, it carries the readings below.`,
+                  )}
+                </p>
+              </Callout>
+            )}
             <p className="text-xs" data-testid="play-setup-signin-restart">
               {tr(
                 "play_setup_signin_after_restart",
@@ -196,7 +261,18 @@ export default function PlaySetupScreen() {
                 "After the restart, check step 3 again: if the account ID is gone, it offers to put the same one back. Run the sign-in again only if this step is still open after that.",
               )}
             </p>
-            <NpSignInSection addr={addr} info={s.info} />
+            {/* The sign-in changes the account's information too: same rule as step 3 (#971). */}
+            <p className="text-xs" data-testid="play-setup-signin-region-language">
+              {accountInfoLanguageWarning(tr)}
+            </p>
+            <NpSignInSection addr={addr} info={s.info} onChanged={() => void s.refresh()} />
+            <p className="break-all font-mono text-xs" data-testid="play-setup-signin-facts">
+              {tr(
+                "play_setup_user_seen",
+                { facts: signInFacts(s.np, r) },
+                `What the PS5 said: ${signInFacts(s.np, r)}`,
+              )}
+            </p>
           </div>
         ) : undefined,
     },
@@ -292,7 +368,28 @@ export default function PlaySetupScreen() {
       // Needs no helper, so it is there whatever the steps above say.
       always: s.profileId ? (
         <div className="space-y-2">
+          {s.stalePairing && (
+            <p className="text-xs text-[var(--color-warn)]" data-testid="play-setup-pair-stale">
+              {tr(
+                "play_setup_pair_stale",
+                undefined,
+                "This PS5 doesn't recognise the saved pairing any more. Press Pair to pair again.",
+              )}
+            </p>
+          )}
           <PairedUsers profileId={s.profileId} />
+          {/* The refusal's text names a user the PS5 removed after an ID change (#971): the step
+              where that shows, one press away. */}
+          {error?.step === "pair" && error.account && (
+            <button
+              type="button"
+              className="block text-xs font-medium text-[var(--color-accent)] hover:underline"
+              onClick={() => setOpened("account")}
+              data-testid="play-setup-pair-open-account"
+            >
+              {tr("play_setup_pair_check_account", undefined, "Open the account ID step")}
+            </button>
+          )}
           {error?.step === "pair" && (
             <p className="text-xs" data-testid="play-setup-pair-fallback">
               {tr(
@@ -373,16 +470,9 @@ export default function PlaySetupScreen() {
         )}
         right={<TvHomeButton />}
       />
-      {/* Before anyone pairs a console for nothing: a browser cannot decode video on this page. */}
-      {typeof window !== "undefined" && window.isSecureContext === false && (
-        <Callout tone="warn" title={tr("rp_no_webcodecs", undefined, "This browser cannot play a stream")}>
-          {tr(
-            "play_setup_needs_https",
-            undefined,
-            "This page came over plain http, so Play cannot show video here. Browsers only decode video on https or on the computer running the engine. Open it through https (see REVERSE_PROXY.md), or use the desktop app.",
-          )}
-        </Callout>
-      )}
+      {/* Before anyone pairs a console: on plain http the browser hides controllers from the page
+          and keeps its best video path for secure pages (the stream still plays, the simpler way). */}
+      <InsecurePageHint />
       <div className="surface-panel space-y-4 p-5" data-testid="play-setup">
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-sm">
@@ -403,6 +493,25 @@ export default function PlaySetupScreen() {
               style={{ width: `${(done / total) * 100}%` }}
             />
           </div>
+        </div>
+        {/* The console side (jailbreak, kernel patcher, sign-in payload) is set up outside the app. */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-[var(--color-muted)]" data-testid="play-setup-video">
+          <span>
+            {tr(
+              "play_setup_video_note",
+              undefined,
+              "Play needs the PS5's own Remote Play working first. Setting up the console (the jailbreak, the kernel patcher and the sign-in payload) isn't part of PS5Upload; this video walks through it step by step.",
+            )}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            leftIcon={<ExternalLink size={14} />}
+            onClick={() => void openExternalUrl(SETUP_VIDEO_URL)}
+            data-testid="play-setup-video-link"
+          >
+            {tr("play_setup_video_link", undefined, "Watch the setup video")}
+          </Button>
         </div>
         {showStock && (
           <Callout
@@ -430,6 +539,75 @@ export default function PlaySetupScreen() {
               </Button>
             </div>
           </Callout>
+        )}
+        {/* The user the offline sign-in was run for is not on the PS5 any more: the steps below
+            now read another user, which looked like the app forgetting everything (#971). */}
+        {s.signIn.kind === "gone" && (
+          <Callout
+            tone="warn"
+            title={tr(
+              "play_setup_user_gone_title",
+              { user: s.signIn.mark.name },
+              `${s.signIn.mark.name} is no longer on the PS5`,
+            )}
+          >
+            <div className="space-y-2" data-testid="play-setup-user-gone">
+              <p>
+                {tr(
+                  "play_setup_user_gone_body",
+                  { user: s.signIn.mark.name },
+                  `This app ran the offline sign-in for ${s.signIn.mark.name}, and since the PS5 restarted, that user is gone from it. The steps below now read the user that is signed in on the PS5. Creating ${s.signIn.mark.name} again and repeating the steps is likely to end the same way.`,
+                )}
+              </p>
+              <p>
+                {s.signIn.mark.slot > 1
+                  ? tr(
+                      "play_setup_user_gone_other_slot",
+                      { user: s.signIn.mark.name, slot: s.signIn.mark.slot },
+                      `${s.signIn.mark.name} was account ${s.signIn.mark.slot}, not the PS5's first account, and the sign-in tool also writes onto account 1. Play as the PS5's first user instead: sign in to it on the PS5, then do steps 3 and 4 for it and restart.`,
+                    )
+                  : tr(
+                      "play_setup_user_gone_first_slot",
+                      undefined,
+                      "Please save a report on the Bug Report page before trying again: it carries what the PS5 held for each user, which is what we need to see why.",
+                    )}
+              </p>
+              <p data-testid="play-setup-user-gone-language">
+                {tr("profile.accountId.language_cause", undefined, LANGUAGE_CAUSE_EN)}
+              </p>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  clearSignInMark(s.host);
+                  void s.refresh();
+                }}
+                data-testid="play-setup-user-gone-ok"
+              >
+                {tr("play_setup_user_gone_ok", undefined, "OK, set up the user that is there")}
+              </Button>
+            </div>
+          </Callout>
+        )}
+        {addUser && s.profileId && (
+          <AddUserGuide
+            users={addUserUsers}
+            readiness={s.connected ? r : null}
+            connected={s.connected}
+            userReady={(["user", "account", "signin", "service"] as const).every((k) => s.states[k] === "ok")}
+            pairing={busy === "pair"}
+            pairError={error?.step === "pair" ? error.text : null}
+            onPair={() => void run("pair", "pair", () => pairConsole(s.host, s.profileId!))}
+            onPin={() => {
+              setOpened("pair");
+              setPinPair(true);
+            }}
+            onClose={closeAddUser}
+          />
+        )}
+        {/* A user this app set an account ID for is gone, and no sign-in run says so above. */}
+        {s.connected && s.signIn.kind !== "gone" && (
+          <KeptUserGoneNote host={s.host} knownUids={knownUids(r, s.info)} />
         )}
         <ol className="space-y-2">
           {SETUP_ORDER.map((key, i) => {

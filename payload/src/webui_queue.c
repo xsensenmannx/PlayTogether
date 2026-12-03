@@ -40,15 +40,36 @@ static void sleep_ms(unsigned ms) {
     }
 }
 
+/* One save at a time: the page's threads (add, cancel, move to top, clear) and the runner all
+ * save, and they share one temp file. Two at once could rename a mix of both into place. */
+static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static void save(void) {
     char *buf;
     int n;
+    static time_t failed_at; /* the last save that could not be written; under g_save_mu */
     if (!cq_dirty()) return;
     buf = malloc(FILE_MAX);
     if (!buf) return;
+    pthread_mutex_lock(&g_save_mu);
+    /* A full drive fails every save: once every 30 s then, not on every tick. */
+    if (failed_at && time(NULL) - failed_at < 30) {
+        pthread_mutex_unlock(&g_save_mu);
+        free(buf);
+        return;
+    }
+    /* Marked saved before the copy is taken: a change made while this one is written marks it
+     * again and is saved next (marked after, that change was lost until something else changed). */
+    cq_saved();
     n = cq_serialize(buf, FILE_MAX);
-    if (n >= 0 && atomic_file_write(CQ_FILE, CQ_FILE ".tmp", buf, (size_t)n, 0644) == 0) cq_saved();
-    else fprintf(stderr, "queue: could not save %s\n", CQ_FILE);
+    if (n < 0 || atomic_file_write(CQ_FILE, CQ_FILE ".tmp", buf, (size_t)n, 0644) != 0) {
+        cq_unsaved();
+        failed_at = time(NULL);
+        fprintf(stderr, "queue: could not save %s (trying again in 30 s)\n", CQ_FILE);
+    } else {
+        failed_at = 0;
+    }
+    pthread_mutex_unlock(&g_save_mu);
     free(buf);
 }
 
@@ -179,8 +200,10 @@ static void install_step(cq_item_t *it, char *reply) {
     char job[CQ_JOB_MAX], err[CQ_ERR_MAX];
     int staged = it->dest[0] != '\0', rc;
     rc = start_install(staged ? it->dest : it->src, staged, job, reply, err);
-    if (rc == 1) cq_wait(it->id, err, mono_ms() + BUSY_RETRY_MS);
-    else if (rc < 0) {
+    if (rc == 1) {
+        /* stopped while it waited for the console: its staged package is not kept for nothing */
+        if (cq_wait(it->id, err, mono_ms() + BUSY_RETRY_MS)) drop_stage(it);
+    } else if (rc < 0) {
         drop_stage(it);
         cq_finish(it->id, CQ_FAILED, err, (int64_t)time(NULL));
     } else
@@ -266,7 +289,7 @@ static void watch(cq_item_t *it, char *reply) {
         if (cut) *cut = '\0';
     }
     if (it->kind == CQ_INSTALL && it->step == 1 && (!strcmp(err, "pkg_install_busy") || !strcmp(err, "convert_busy"))) {
-        cq_wait(it->id, err, mono_ms() + BUSY_RETRY_MS);
+        if (cq_wait(it->id, err, mono_ms() + BUSY_RETRY_MS)) drop_stage(it);
         return;
     }
     if (it->step == 0) drop_stage(it);
@@ -377,15 +400,23 @@ done:
 }
 
 void webui_queue_cancel(const char *b, size_t n, uint8_t *out, int fd) {
+    cq_item_t *was;
     uint32_t id;
-    int rc;
+    int rc, staged;
     (void)out;
     if (id_of(b, n, &id) != 0) {
         send_err(fd, 400, "bad_id");
         return;
     }
+    /* An install from a share that waits for the console (another install runs) has its package
+     * staged already: removed with it. It was left behind: a whole package on the internal
+     * drive until the helper's next start found it a day old. */
+    was = malloc(sizeof *was);
+    staged = was && cq_get(id, was) && was->state == CQ_PENDING && was->dest[0];
     /* a running item's job is stopped by the runner on its next tick */
     rc = cq_cancel(id, NULL);
+    if (rc == 1 && staged) drop_stage(was);
+    free(was);
     if (rc == 0) send_err(fd, 404, "unknown_item");
     else if (rc < 0) send_err(fd, 409, "ended");
     else {

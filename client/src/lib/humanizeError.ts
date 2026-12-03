@@ -136,11 +136,30 @@ export function humanizePs5Error(
   if (/register_system_title/.test(raw)) return te("err_register_system_title");
   if (/register_title_id_unsafe/.test(raw)) return te("err_register_title_id_unsafe");
 
+  // ─── A save left open on the Save Data screen ───────────────────────
+  // The engine refuses to copy, share or restore a save while one is open on the console
+  // (save_copy.rs OPEN_ERROR, save_backup.rs SAVE_OPEN_ERROR): "A save is open in Save Data.
+  // Close it first." Nobody knew what was open or where to close it. The names are the screen's
+  // and the button's own, in the language shown.
+  if (/A save is open in Save Data/i.test(raw)) {
+    return te("err_save_open_close_first", {
+      screen: te("saves_title"),
+      close: te("saves_close"),
+      open: te("saves_open_v2"),
+    });
+  }
+
   // ─── Remote Play pairing ───────────────────────────────────────────
   // The console refused the registration with "a pairing is pending" (rp_regist.rs), also when
   // Enable Remote Play on its own screen is not on, whatever the registry says: unpairing and
   // pairing again changes nothing, so the step is on the console.
-  if (/80108b03/i.test(raw)) return te("err_pair_pending");
+  if (isPairPending(raw)) return te("err_pair_pending");
+
+  // ─── macOS folder access (#1022) ───────────────────────────────────
+  {
+    const access = macFolderAccess(raw);
+    if (access) return macFolderAccessText(access);
+  }
 
   // ─── Source / local filesystem ─────────────────────────────────────
   // "can't read source folder: /Users/me/game" — the engine failed to
@@ -284,7 +303,8 @@ export function humanizePs5Error(
 
   // ─── PS5 unreachable at connect time ───────────────────────────────
   // :9120 is the helper's single AVA1 port; :9114/:9113 still appear in older engine messages.
-  if (/connect to .+:(9114|9120)/i.test(raw)) {
+  // `console_unreachable`: the engine's code for a check that could not reach the helper.
+  if (/connect to .+:(9114|9120)/i.test(raw) || /\bconsole_unreachable\b/.test(raw)) {
     return te("err_connect_mgmt");
   }
   if (/connect to .+:9113/i.test(raw)) {
@@ -740,4 +760,43 @@ export function humanizePs5Error(
   if (m) return te("err_payload_rejected", { reason: m[1] });
 
   return raw;
+}
+
+type MacPlace = "Desktop" | "Documents" | "Downloads" | "Volumes";
+
+/** A read on this computer that macOS holds behind its folder-access dialog, or refused (#1022).
+ *  The engine says it with a token (local_access.rs): `(mac_folder_access_waiting:Documents)`.
+ *  A refusal the engine did not word (one in the middle of a transfer, or from the app itself)
+ *  arrives as the OS error on a path in a guarded place: EPERM "Operation not permitted
+ *  (os error 1)" or EACCES "Permission denied (os error 13)". The PS5 has no /Users or /Volumes,
+ *  so a console's own permission errors never match. */
+function macFolderAccess(raw: string): { waiting: boolean; place: MacPlace } | null {
+  const token = /mac_folder_access_(waiting|denied):(Desktop|Documents|Downloads|Volumes)\b/.exec(raw);
+  if (token) return { waiting: token[1] === "waiting", place: token[2] as MacPlace };
+  if (!/Operation not permitted|Permission denied|os error (?:1|13)\b/i.test(raw)) return null;
+  const home = /\/Users\/[^/\s]+\/(Desktop|Documents|Downloads)(?=[/\s:'")]|$)/.exec(raw);
+  if (home) return { waiting: false, place: home[1] as MacPlace };
+  if (/(?:^|[\s:'"(])\/Volumes\/[^/\s]/.test(raw)) return { waiting: false, place: "Volumes" };
+  return null;
+}
+
+/** Each place's words, and the switch System Settings shows for it under Files and Folders. */
+const MAC_PLACE_KEYS: Record<MacPlace, { folder: string; switch: string }> = {
+  Desktop: { folder: "err_mac_place_desktop", switch: "err_mac_switch_desktop" },
+  Documents: { folder: "err_mac_place_documents", switch: "err_mac_switch_documents" },
+  Downloads: { folder: "err_mac_place_downloads", switch: "err_mac_switch_downloads" },
+  Volumes: { folder: "err_mac_place_volumes", switch: "err_mac_switch_volumes" },
+};
+
+function macFolderAccessText({ waiting, place }: { waiting: boolean; place: MacPlace }): string {
+  const keys = MAC_PLACE_KEYS[place];
+  const folder = te(keys.folder);
+  return waiting
+    ? te("err_mac_folder_waiting", { folder })
+    : te("err_mac_folder_denied", { folder, switch: te(keys.switch) });
+}
+
+/** The console refused a pairing with 80108b03: Remote Play is not ready for the user on it. */
+export function isPairPending(raw: string): boolean {
+  return /80108b03/i.test(raw);
 }

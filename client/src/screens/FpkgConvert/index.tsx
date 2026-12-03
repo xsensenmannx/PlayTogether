@@ -85,6 +85,7 @@ import {
 } from "./RunCard";
 import { outputFor } from "../../lib/outputPlace";
 import { SwapJournals } from "./SwapJournals";
+import { UncheckedPackages } from "./UncheckedPackages";
 import { nameOf, QueueCard } from "./QueueCard";
 import { isRarLaterVolume } from "../../lib/rarVolumes";
 import { AmprEmuTool, amprEmuOffered } from "./AmprEmuTool";
@@ -436,6 +437,18 @@ export default function WorkshopScreen() {
   const [freeArchiveFor, setFreeArchiveFor] = useState<{ src: string; game: "folder" | "image" } | null>(null);
   const { confirm, dialog: confirmDialog } = useConfirm();
   const [error, setError] = useState<string | null>(null);
+  // Stop, saying so when the engine could not be told: the run goes on, and a press that did
+  // nothing and said nothing looked like the app had hung.
+  const stopRun = () =>
+    void cancel().catch((e: unknown) =>
+      setError(
+        tr(
+          "engine_job_cancel_failed",
+          { msg: e instanceof Error ? e.message : String(e) },
+          "Couldn't stop it: {msg}. It is still running; try again.",
+        ),
+      ),
+    );
   const [deleteArmed, setDeleteArmed] = useState(false);
   const disarm = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canBrowse = !isIOS() || !isTauriEnv();
@@ -637,10 +650,11 @@ export default function WorkshopScreen() {
     try {
       const picked = !isTauriEnv()
         ? await pickLocalPath({
+            purpose: "workshop-output",
             mode: "folder",
             title: tr("fpkg.pickOutputHost", undefined, "Choose an output folder on the engine host"),
           })
-        : await pickPath({ mode: "folder", title: tr("fpkg.pickOutput", undefined, "Choose an output folder") });
+        : await pickPath({ purpose: "workshop-output", mode: "folder", title: tr("fpkg.pickOutput", undefined, "Choose an output folder") });
       return picked || null;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -964,6 +978,7 @@ export default function WorkshopScreen() {
   }, [src]);
   const browseMerge = async () => {
     const picked = await pickPath({
+      purpose: "workshop-source",
       mode: "any",
       title:
         role === "patch"
@@ -1004,8 +1019,8 @@ export default function WorkshopScreen() {
       const title = tr("workshop_to_folder_where", undefined, "Choose where to put the folder");
       try {
         const picked = !isTauriEnv()
-          ? await pickLocalPath({ mode: "folder", title })
-          : await pickPath({ mode: "folder", title });
+          ? await pickLocalPath({ purpose: "workshop-output", mode: "folder", title })
+          : await pickPath({ purpose: "workshop-output", mode: "folder", title });
         if (!picked) return;
         dest = picked;
       } catch (e) {
@@ -1409,6 +1424,8 @@ export default function WorkshopScreen() {
             shownTitle={pipeline.phase === "done" && pipeline.swap ? pipeline.swap.titleId : null}
           />
 
+          <UncheckedPackages outputDir={outputDir} />
+
           {error && (
             <Callout tone="error" title={tr("fpkg.error", undefined, "Conversion error")}>
               {error}
@@ -1483,12 +1500,12 @@ export default function WorkshopScreen() {
               // One way to make a .ffpfsc: the level chosen, numbered when the name is taken.
               void buildImage(src, out.outputDir, true, imageFormatOf(src), undefined, undefined, undefined, out.keepBoth);
             }}
-            onCancel={() => void cancel()}
+            onCancel={stopRun}
             onCancelAndStop={
               queueRunning && queueItems.some((i) => i.status === "pending")
                 ? () => {
                     useConvertQueue.getState().holdNext();
-                    void cancel();
+                    stopRun();
                   }
                 : undefined
             }

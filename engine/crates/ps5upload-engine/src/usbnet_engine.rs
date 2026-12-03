@@ -23,6 +23,12 @@
 //!   uses it (`Pool::forget_idle_if_moved`), so the next handshake takes the new path; a
 //!   running transfer keeps the session it has. One log line and one `usbnet` event per change.
 //! * All of it is in memory: `GET /api/ps5/usbnet` adds `route` to the helper's answer.
+//! * Large packets (experimental, off unless the user turns them on): nothing here depends on
+//!   them. What the helper says of the adapter's packets (its MTU, whether large packets are in
+//!   use and why not, its counters) is kept for a bug report ([`Table::diag`]), with where the
+//!   adapter's last busy stretch spent its time (`perf`, #986); while the brief says the adapter
+//!   serves, the engine reads the full status itself every [`PACKETS_EVERY`], so the report's
+//!   figures are recent.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
@@ -44,6 +50,8 @@ pub const HOLD_MAX: Duration = Duration::from_secs(5 * 60);
 pub const ASK_SERVING: Duration = Duration::from_secs(15);
 pub const ASK_IDLE: Duration = Duration::from_secs(60);
 pub const ASK_OLD: Duration = Duration::from_secs(10 * 60);
+/// How often the engine reads the adapter's packet counters and stage timings while it serves.
+pub const PACKETS_EVERY: Duration = Duration::from_secs(60);
 
 /// What the router knows about one console's adapter at a moment: the pure input of
 /// [`decide`].
@@ -67,6 +75,32 @@ pub fn decide(i: Inputs) -> Option<SocketAddr> {
     } else {
         None
     }
+}
+
+/// Why [`decide`] keeps the console's own address, in words for the log (None: the adapter is
+/// chosen). The first reason that holds, in the order `decide` checks them (#986: a report has to
+/// say why an upload went over the console's own port).
+pub fn why_not(i: Inputs, hold_left: Option<Duration>) -> Option<String> {
+    if decide(i).is_some() {
+        return None;
+    }
+    Some(if !i.home {
+        "the console is reached away from home (the tailnet's route stands)".into()
+    } else if i.addr.is_none() {
+        "the adapter has no address yet (not serving)".into()
+    } else if i.held {
+        match hold_left {
+            Some(d) => format!(
+                "held back {} s more after a connection through it failed",
+                d.as_secs().max(1)
+            ),
+            None => "held back after a connection through it failed".into(),
+        }
+    } else if i.reachable.is_none() {
+        "this computer has not tried the adapter's address yet".into()
+    } else {
+        "this computer could not connect to the adapter's address".into()
+    })
 }
 
 /// Where to dial `port` given the decision: only the helper's AVA1 port over TCP is routed.
@@ -100,6 +134,11 @@ struct State {
     ask_every: Duration,
     /// node.status carries the brief: no read of its own is needed.
     in_status: bool,
+    /// What the helper last said of the adapter's packets, and when its full status (with the
+    /// setting and the counters) was last read or asked for.
+    packets: Option<un::Packets>,
+    packets_at: Option<Instant>,
+    packets_asked: Option<Instant>,
 }
 
 impl State {
@@ -142,6 +181,8 @@ impl Table {
         let consoles: Vec<Value> = m
             .values()
             .map(|st| {
+                let p = st.packets.as_ref();
+                let count = |i: usize| p.and_then(|p| p.counts).map(|c| c[i]);
                 json!({
                     "serving": st.brief.is_some(),
                     "chip": st.brief.as_ref().map(|b| b.chip.clone()),
@@ -151,6 +192,20 @@ impl Table {
                     "fails": st.fails,
                     "held": st.held(now),
                     "preferred": st.preferred,
+                    // Large packets (experimental): null where the helper did not say.
+                    "mtu": p.map(|p| p.mtu),
+                    "large_packets": p.and_then(|p| p.wanted),
+                    "large_active": p.map(|p| p.active),
+                    "large_error": p.map(|p| p.error.clone()),
+                    "rx_too_large": count(0),
+                    "rx_checksum_chip": count(1),
+                    "rx_checksum_software": count(2),
+                    "packets_age_s": st.packets_at.map(|t| now.saturating_duration_since(t).as_secs()),
+                    // Where the adapter's last busy stretch spent its time (#986): null before one.
+                    "perf": p.and_then(|p| p.perf.clone()),
+                    // The receive path (#986): the tuning setting and what the adapter runs.
+                    "receive": p.and_then(|p| p.receive.clone()),
+                    "small_frames": p.map(un::small_frames),
                 })
             })
             .collect();
@@ -181,6 +236,13 @@ impl Table {
             s.brief = brief;
             let now = s.addr();
             if now != before {
+                crate::log_at!(
+                    Info,
+                    "usbnet",
+                    "usbnet: {host}: adapter address {} (was {})",
+                    now.map_or("none".into(), |a| a.to_string()),
+                    before.map_or("none".into(), |a| a.to_string())
+                );
                 // A new address says nothing of the old one's probe or failures.
                 s.reachable = None;
                 s.checked = None;
@@ -195,6 +257,14 @@ impl Table {
     pub fn probed(&self, host: &str, addr: SocketAddr, ok: bool) {
         self.with(host, |s| {
             if s.addr() == Some(addr) {
+                if s.reachable != Some(ok) {
+                    crate::log_at!(
+                        Info,
+                        "usbnet",
+                        "usbnet: {host}: this computer {} the adapter at {addr}",
+                        if ok { "reaches" } else { "cannot connect to" }
+                    );
+                }
                 s.reachable = Some(ok);
                 s.checked = Some(Instant::now());
             }
@@ -216,6 +286,14 @@ impl Table {
                 s.reachable = Some(false);
                 s.checked = Some(now);
                 s.held_until = Some(now + hold_for(s.fails));
+                crate::log_at!(
+                    Info,
+                    "usbnet",
+                    "usbnet: {host}: a connection through the adapter at {to} failed or ended \
+                     ({} in a row): held back {} s",
+                    s.fails,
+                    hold_for(s.fails).as_secs()
+                );
             }
         });
     }
@@ -223,6 +301,19 @@ impl Table {
     /// Where the router dials the console's AVA1 port now (None: its own address).
     pub fn pick(&self, host: &str, home: bool, now: Instant) -> Option<SocketAddr> {
         self.get(host, |s| decide(s.inputs(home, now))).flatten()
+    }
+
+    /// The adapter's AVA1 address while the router would send through it now, or why not (in
+    /// words for the log). Stream & Install's relay asks this (`install::relay`).
+    pub fn choice(&self, host: &str, home: bool, now: Instant) -> Result<SocketAddr, String> {
+        let s = self.get(host, Clone::clone).unwrap_or_default();
+        if !s.seen && s.brief.is_none() {
+            return Err("no USB adapter has served on this console".into());
+        }
+        let i = s.inputs(home, now);
+        decide(i).ok_or_else(|| {
+            why_not(i, s.held_until.map(|t| t.saturating_duration_since(now))).unwrap_or_default()
+        })
     }
 
     pub fn usb(&self, host: &str) -> Option<UsbLink> {
@@ -253,13 +344,16 @@ impl Table {
             .collect()
     }
 
-    /// Records the choice now; `Some(new)` when it changed.
-    fn settle(&self, host: &str, home: bool, now: Instant) -> Option<bool> {
+    /// Records the choice now; `Some((new, why not))` when it changed, with the reason the
+    /// adapter is not used when it is not.
+    fn settle(&self, host: &str, home: bool, now: Instant) -> Option<(bool, Option<String>)> {
         self.with(host, |s| {
-            let p = decide(s.inputs(home, now)).is_some();
+            let i = s.inputs(home, now);
+            let p = decide(i).is_some();
             (p != s.preferred).then(|| {
                 s.preferred = p;
-                p
+                let left = s.held_until.map(|t| t.saturating_duration_since(now));
+                (p, why_not(i, left))
             })
         })
     }
@@ -278,6 +372,54 @@ impl Table {
 
     fn asked(&self, host: &str, every: Duration) {
         self.with(host, |s| s.ask_every = every);
+    }
+
+    /// The `usbnet` method's own word on the adapter's packets (the setting and the counters).
+    fn packets_read(&self, host: &str, p: Option<un::Packets>, now: Instant) {
+        self.with(host, |s| {
+            // The PC sent small frames over a large-packet lane (#986): said once per change, so
+            // the log of a slow upload names the likely cause (its Jumbo Packet setting).
+            let small = p.as_ref().is_some_and(un::small_frames);
+            if small != s.packets.as_ref().is_some_and(un::small_frames) && small {
+                crate::log_at!(
+                    Warn,
+                    "usbnet",
+                    "usbnet: {host}: this PC sends small frames over the adapter although large packets are on (frames of {} bytes on average): set Jumbo Packet on the PC's network adapter",
+                    p.as_ref()
+                        .and_then(|p| p.perf.as_ref())
+                        .and_then(|v| v.get("frame_avg"))
+                        .and_then(Value::as_f64)
+                        .map_or(0, |f| f.round() as u64)
+                );
+            }
+            s.packets = p;
+            s.packets_at = Some(now);
+        });
+    }
+
+    /// node.status's brief: the MTU and whether large packets are in use. The setting, the reason
+    /// and the counters of the last full read stay. Returns whether a full read is due: while the
+    /// adapter serves (the brief is there), every [`PACKETS_EVERY`] (and is then marked as
+    /// started), so the report has the counters and where the last busy stretch's time went.
+    fn packets_brief(&self, host: &str, brief: Option<un::Packets>, now: Instant) -> bool {
+        self.with(host, |s| {
+            let Some(b) = brief else {
+                return false;
+            };
+            match s.packets.as_mut() {
+                Some(p) => {
+                    p.mtu = b.mtu;
+                    p.active = b.active;
+                }
+                None => s.packets = Some(b),
+            }
+            let last = s.packets_at.max(s.packets_asked);
+            let due = last.is_none_or(|t| now >= t + PACKETS_EVERY);
+            if due {
+                s.packets_asked = Some(now);
+            }
+            due
+        })
     }
 
     /// The engine's view for the usbnet route: `{reachable, preferred, checked_ms_ago}`.
@@ -304,6 +446,12 @@ fn home(host: &str) -> bool {
 /// The router's question (`TailnetEngine::dial` while the console is at home).
 pub fn dial(host: &str, port: u16, udp: bool) -> Option<SocketAddr> {
     dial_for(port, udp, table().pick(host, true, Instant::now()))
+}
+
+/// Stream & Install's question (`install::relay`): the adapter's address while transfers to `host`
+/// go through it now, or why they do not.
+pub fn adapter_now(host: &str) -> Result<SocketAddr, String> {
+    table().choice(host, home(host), Instant::now())
 }
 
 fn probe(addr: SocketAddr) -> bool {
@@ -350,7 +498,7 @@ fn probe_all() {
 /// every tick until it can be).
 fn settle(host: &str) {
     let t = table();
-    if let Some(on) = t.settle(host, home(host), Instant::now()) {
+    if let Some((on, why)) = t.settle(host, home(host), Instant::now()) {
         let u = t.usb(host);
         let (addr, chip, mbps) = u
             .as_ref()
@@ -367,7 +515,8 @@ fn settle(host: &str) {
             crate::log_at!(
                 Info,
                 "usbnet",
-                "usbnet: {host}: transfers use its own address"
+                "usbnet: {host}: transfers use its own address: {}",
+                why.unwrap_or_default()
             );
         }
         crate::event_bus::bus().publish_json(
@@ -413,21 +562,12 @@ pub fn note_answer(host: &str, answer: &Value) {
         ASK_IDLE
     };
     table().asked(host, every);
+    table().packets_read(host, un::packets_from_status(answer), Instant::now());
     learned(host, &seen);
 }
 
-/// After a status check that answered (`lib.rs::ps5_status`): node.status's brief where the
-/// helper sends one; else the engine's own `usbnet` read when one is due (in the background).
-pub fn after_status(console: &str, status: &Value) {
-    let seen = un::from_node_status(status);
-    if seen != Seen::Absent {
-        table().with(console, |s| s.in_status = true);
-        learned(console, &seen);
-        return;
-    }
-    if !table().ask_due(console, Instant::now()) {
-        return;
-    }
+/// The engine's own read of the helper's `usbnet` status, in the background.
+fn ask(console: &str) {
     let console = console.to_string();
     let _ = std::thread::Builder::new()
         .name("usbnet-ask".into())
@@ -441,6 +581,25 @@ pub fn after_status(console: &str, status: &Value) {
                 "usbnet: {console}: status read failed ({e:#})"
             ),
         });
+}
+
+/// After a status check that answered (`lib.rs::ps5_status`): node.status's brief where the
+/// helper sends one; else the engine's own `usbnet` read when one is due (in the background).
+pub fn after_status(console: &str, status: &Value) {
+    let seen = un::from_node_status(status);
+    if seen != Seen::Absent {
+        table().with(console, |s| s.in_status = true);
+        learned(console, &seen);
+        // With large packets in use, the counters a bug report carries are read now and then.
+        let brief = un::packets_from_node_status(status);
+        if table().packets_brief(console, brief, Instant::now()) {
+            ask(console);
+        }
+        return;
+    }
+    if table().ask_due(console, Instant::now()) {
+        ask(console);
+    }
 }
 
 /// `GET /api/ps5/usbnet`'s `route`.
@@ -465,6 +624,49 @@ mod tests {
 
     fn adapter() -> SocketAddr {
         "198.51.100.20:9120".parse().unwrap()
+    }
+
+    #[test]
+    fn the_log_says_why_the_adapter_was_not_chosen() {
+        let base = Inputs {
+            home: true,
+            addr: Some(adapter()),
+            reachable: Some(true),
+            held: false,
+        };
+        assert_eq!(why_not(base, None), None);
+        let w = |i: Inputs, left| why_not(i, left).unwrap();
+        assert!(w(Inputs { addr: None, ..base }, None).contains("no address yet"));
+        assert!(w(
+            Inputs {
+                reachable: None,
+                ..base
+            },
+            None
+        )
+        .contains("not tried"));
+        assert!(w(
+            Inputs {
+                reachable: Some(false),
+                ..base
+            },
+            None
+        )
+        .contains("could not connect"));
+        assert_eq!(
+            w(Inputs { held: true, ..base }, Some(Duration::from_secs(40))),
+            "held back 40 s more after a connection through it failed"
+        );
+        // Away from home wins over everything else.
+        assert!(w(
+            Inputs {
+                home: false,
+                held: true,
+                ..base
+            },
+            None
+        )
+        .contains("away from home"));
     }
 
     #[test]
@@ -577,9 +779,15 @@ mod tests {
         t.learn(AT, &brief("198.51.100.20"));
         assert_eq!(t.settle(AT, true, now), None, "not probed: unchanged");
         t.probed(AT, adapter(), true);
-        assert_eq!(t.settle(AT, true, now), Some(true));
+        assert_eq!(t.settle(AT, true, now), Some((true, None)));
         assert_eq!(t.settle(AT, true, now), None);
-        assert_eq!(t.settle(AT, false, now), Some(false));
+        assert_eq!(
+            t.settle(AT, false, now),
+            Some((
+                false,
+                Some("the console is reached away from home (the tailnet's route stands)".into())
+            ))
+        );
         let v = t.route_json(AT, true, now);
         assert_eq!(v["reachable"], true);
         assert_eq!(v["preferred"], true);
@@ -587,6 +795,58 @@ mod tests {
         let none = t.route_json("192.0.2.41", true, now);
         assert_eq!(none["reachable"], false);
         assert!(none["checked_ms_ago"].is_null());
+    }
+
+    #[test]
+    fn packet_counters_are_read_every_minute_while_the_adapter_serves() {
+        let t = Table::default();
+        let now = Instant::now();
+        let brief = |mtu: u64, large: bool| {
+            un::packets_from_node_status(
+                &json!({ "usbnet": { "ip": "198.51.100.20", "mtu": mtu, "large": large } }),
+            )
+        };
+        // An older helper's brief (or none: not serving): never a read of the engine's own.
+        assert!(!t.packets_brief(AT, None, now));
+        // Serving, large packets off: read too (#986: where an upload's time went is kept with
+        // either packet size), one read now, the next a minute later.
+        assert!(t.packets_brief(AT, brief(1500, false), now));
+        assert_eq!(t.diag()["consoles"][0]["mtu"], 1500);
+        assert_eq!(t.diag()["consoles"][0]["large_active"], false);
+        assert!(t.diag()["consoles"][0]["rx_too_large"].is_null());
+        assert!(t.diag()["consoles"][0]["perf"].is_null());
+        assert!(!t.packets_brief(AT, brief(9000, true), now + Duration::from_secs(5)));
+        t.packets_read(
+            AT,
+            un::packets_from_status(&json!({
+                "mtu": 9000, "large_packets": true, "large_active": true, "large_error": "",
+                "rx_too_large": 1, "rx_csum_chip": 900, "rx_csum_soft": 12,
+                "perf": { "secs": 64, "ago_s": 3, "rx_mb_s": 221.4, "rx_lwip_pct": 38.5 },
+            })),
+            now + Duration::from_secs(6),
+        );
+        assert_eq!(t.diag()["consoles"][0]["perf"]["rx_mb_s"], 221.4);
+        assert_eq!(t.diag()["consoles"][0]["perf"]["secs"], 64);
+        assert!(!t.packets_brief(AT, brief(9000, true), now + Duration::from_secs(30)));
+        assert!(t.packets_brief(
+            AT,
+            brief(9000, true),
+            now + Duration::from_secs(6) + PACKETS_EVERY
+        ));
+        let d = t.diag();
+        let c = &d["consoles"][0];
+        assert_eq!(c["mtu"], 9000);
+        assert_eq!(c["large_packets"], true);
+        assert_eq!(c["large_active"], true);
+        assert_eq!(c["rx_too_large"], 1);
+        assert_eq!(c["rx_checksum_chip"], 900);
+        assert_eq!(c["rx_checksum_software"], 12);
+        // The brief moves the MTU; the counters of the last read stay until the next.
+        assert!(!t.packets_brief(AT, brief(1500, false), now + Duration::from_secs(40)));
+        let d = t.diag();
+        assert_eq!(d["consoles"][0]["mtu"], 1500);
+        assert_eq!(d["consoles"][0]["large_active"], false);
+        assert_eq!(d["consoles"][0]["rx_checksum_chip"], 900);
     }
 
     #[test]

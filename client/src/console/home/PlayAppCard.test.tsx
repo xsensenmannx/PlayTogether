@@ -86,6 +86,18 @@ describe("PlayAppCardView", () => {
     expect(html).toContain(t("cw_play_installing", { pct: 25 }));
     expect(html).not.toContain("data-action=");
   });
+  it("says the console stopped answering instead of a progress that no longer moves", () => {
+    const state = st({ staged: { version: "13.001.000" }, install: { state: "copying", done: 50, total: 200 } });
+    const html = render({ state, lost: true });
+    expect(html).toContain(t("cw_home_err_offline"));
+    expect(html).toContain("data-play-lost");
+    expect(html).not.toContain(t("cw_play_installing", { pct: 25 }));
+    expect(html).not.toContain("data-action=");
+    // nothing running: what the card last read still stands
+    const idleHtml = render({ lost: true });
+    expect(idleHtml).not.toContain("data-play-lost");
+    expect(idleHtml).toContain('data-action="play-app-open"');
+  });
   it("holds Install while another app is installing it", () => {
     const html = render({ state: st({ installed: null, store_busy: true }) });
     expect(html).toContain(t("cw_play_store_busy"));
@@ -114,8 +126,34 @@ describe("PlayAppCardView: friends", () => {
   });
 });
 
+describe("PlayAppCardView: installed from its package", () => {
+  const pkg = (version: string, staged = "13.000.020") =>
+    st({ installed: { kind: "pkg", version, path: "/user/app/FAKE99261/app.pkg", registered: true }, staged: { version: staged } });
+  it("never offers a folder install or update over it", () => {
+    expect(playAppView(pkg("13.000.019")).action).toBeNull();
+    expect(playAppView(pkg("13.000.020")).action).toBeNull();
+    expect(playAppView(pkg("")).action).toBeNull();
+    expect(playAppView(pkg("13.000.019")).canOpen).toBe(true);
+  });
+  it("says it came from its package, and how a newer version gets on", () => {
+    const older = render({ state: pkg("13.000.019") });
+    expect(older).toContain(t("cw_play_pkg_installed", { version: "13.0.19" }));
+    expect(older).toContain("data-play-pkg");
+    expect(older).not.toContain("play-app-update");
+    expect(older).not.toContain("play-app-install");
+    expect(older).toContain('data-action="play-app-open"');
+    const same = render({ state: pkg("13.000.020") });
+    expect(same).not.toContain("data-play-pkg");
+    expect(render({ state: pkg("") })).toContain(t("cw_play_pkg_installed_plain"));
+  });
+  it("a helper from before it (no kind) is a folder install, as before", () => {
+    expect(playAppView(st({ staged: { version: "13.001.000" } })).action).toBe("update");
+  });
+});
+
 describe("playAppErrorText", () => {
   it("names the cases people can act on", () => {
+    expect(playAppErrorText(new ApiError(409, "pkg_installed"))).toBe(t("cw_play_pkg_update_note"));
     expect(playAppErrorText(new ApiError(409, "store_busy"))).toBe(t("cw_play_store_busy"));
     expect(playAppErrorText(new ApiError(409, "other_game_running"))).toBe(t("cw_games_err_other_running"));
     expect(playAppErrorText(new ApiError(0, "offline"))).toBe(t("cw_home_err_offline"));

@@ -507,6 +507,171 @@ fn a_build_never_overwrites_an_existing_package() {
     assert_eq!(std::fs::read(&first.path).unwrap(), original);
 }
 
+/// An Output folder the engine can't write (a read-only Docker mount, a folder of another
+/// user): the build stops at its plan with the package's exact path and what to change, not a
+/// bare "Read-only file system (os error 30)", and the source is never written.
+#[cfg(unix)]
+#[test]
+fn an_output_folder_it_cannot_write_is_named_with_the_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let source_dir = TempDir::new("locked-source");
+    let output_dir = TempDir::new("locked-out");
+    write_tree(source_dir.path());
+    let before: Vec<_> = std::fs::read_dir(source_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let locked = output_dir.path();
+    std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root writes anyway: nothing to prove then.
+    let probe = locked.join("probe");
+    let as_root = std::fs::write(&probe, b"x").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    let request = BuildRequest::new(source_dir.path(), locked);
+    let result = build::build(&request, &mut |_| {});
+    std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if as_root {
+        return;
+    }
+    let error = result.err().expect("the build must fail").to_string();
+    assert!(error.starts_with("Cannot write "), "{error}");
+    assert!(
+        error.contains(&locked.join(CONTENT_ID).display().to_string()),
+        "{error}"
+    );
+    assert!(error.contains(".pkg.partial"), "{error}");
+    assert!(error.contains("Output folder"), "{error}");
+    let after: Vec<_> = std::fs::read_dir(source_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after, "nothing was written into the source");
+}
+
+/// A file takes the package's name while the package is being made: the finished, checked
+/// package is kept under its `.partial` name (hours of work), not removed with the error.
+#[test]
+fn a_package_whose_name_was_taken_meanwhile_is_kept() {
+    use ps5upload_fpkg::build::{BuildControl, Stage};
+    let source_dir = TempDir::new("taken-source");
+    let named = TempDir::new("taken-name");
+    let out = TempDir::new("taken-out");
+    write_tree(source_dir.path());
+    let name = build::build(
+        &BuildRequest::new(source_dir.path(), named.path()),
+        &mut |_| {},
+    )
+    .unwrap()
+    .path
+    .file_name()
+    .unwrap()
+    .to_owned();
+    let taken = out.path().join(&name);
+    let request = BuildRequest::new(source_dir.path(), out.path());
+    let mut on_stage = |s: Stage| {
+        if s == Stage::Verify {
+            std::fs::write(&taken, b"someone else's file").unwrap();
+        }
+    };
+    let mut control = BuildControl {
+        stage: Some(&mut on_stage),
+        ..BuildControl::default()
+    };
+    let error = build::build_controlled(&request, &mut |_| {}, &mut control)
+        .err()
+        .unwrap()
+        .to_string();
+    let _ = control;
+    let partial = out
+        .path()
+        .join(format!("{}.partial", name.to_string_lossy()));
+    assert!(error.contains("kept"), "{error}");
+    assert!(
+        partial.is_file(),
+        "the finished package was removed: {error}"
+    );
+    assert!(ps5upload_fpkg::verify::written_in_full(&partial));
+    assert!(ps5upload_fpkg::finish::is_kept(&partial));
+    assert_eq!(std::fs::read(&taken).unwrap(), b"someone else's file");
+}
+
+/// #1002: a build that stopped during its read-back left a whole package under its `.partial`
+/// name. It is told from one that stopped while writing, and checking it alone finishes it.
+#[test]
+fn a_written_but_unchecked_package_is_checked_and_named() {
+    let source_dir = TempDir::new("finish-source");
+    let output_dir = TempDir::new("finish-out");
+    write_tree(source_dir.path());
+    let built = build::build(
+        &BuildRequest::new(source_dir.path(), output_dir.path()),
+        &mut |_| {},
+    )
+    .unwrap();
+    let bytes = std::fs::read(&built.path).unwrap();
+    let partial = output_dir.path().join(format!("{CONTENT_ID}.pkg.partial"));
+    // As the engine's death during Verify leaves it.
+    std::fs::rename(&built.path, &partial).unwrap();
+    assert_eq!(build::final_name_of(&partial), Some(built.path.clone()));
+    assert_eq!(build::final_name_of(&built.path), None);
+    assert_eq!(
+        build::final_name_of(&output_dir.path().join("Game.exfat.partial")),
+        None
+    );
+    assert!(verify::written_in_full(&partial));
+
+    // Stopped while writing: the end is missing, or the header (written last) is.
+    let cut = output_dir.path().join("Cut.pkg.partial");
+    std::fs::write(&cut, &bytes[..bytes.len() - 4096]).unwrap();
+    assert!(!verify::written_in_full(&cut));
+    let headless = output_dir.path().join("Headless.pkg.partial");
+    let mut no_head = bytes.clone();
+    no_head[..0x10000].fill(0);
+    std::fs::write(&headless, &no_head).unwrap();
+    assert!(!verify::written_in_full(&headless));
+    let error = build::finish_written(&cut, DEFAULT_PASSCODE, None, None, &mut |_, _| {})
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("not written to its end"),
+        "{error}"
+    );
+    assert!(cut.exists(), "never removed here");
+
+    // Written whole but with a damaged block: said, and the file stays for the user to decide.
+    let damaged = output_dir.path().join("Damaged.pkg.partial");
+    let mut bad = bytes.clone();
+    bad[0x10000 + 100] ^= 0xFF;
+    std::fs::write(&damaged, &bad).unwrap();
+    assert!(verify::written_in_full(&damaged));
+    let error = build::finish_written(&damaged, DEFAULT_PASSCODE, None, None, &mut |_, _| {})
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("failed verification"), "{error}");
+    assert!(damaged.exists());
+    assert!(!output_dir.path().join("Damaged.pkg").exists());
+
+    let mut seen = 0u64;
+    let report = build::finish_written(&partial, DEFAULT_PASSCODE, None, None, &mut |done, _| {
+        seen = done
+    })
+    .unwrap();
+    assert!(report.verify.ok(), "{}", report.verify);
+    assert_eq!(report.path, built.path);
+    assert_eq!(report.content_id, CONTENT_ID);
+    assert_eq!(report.size, bytes.len() as u64);
+    assert!(seen > 0);
+    assert!(!partial.exists());
+    assert_eq!(std::fs::read(&built.path).unwrap(), bytes);
+
+    // A package already under the final name is never replaced.
+    std::fs::write(&partial, &bytes).unwrap();
+    let error = build::finish_written(&partial, DEFAULT_PASSCODE, None, None, &mut |_, _| {})
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert!(partial.exists());
+}
+
 #[test]
 fn a_source_without_a_content_id_is_refused() {
     let source_dir = TempDir::new("bad-source");

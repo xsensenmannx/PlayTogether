@@ -18,12 +18,12 @@ enum rtl_result {
     RTL_OK = 0, RTL_EINVAL = -1, RTL_ETRUNC = -2,
     RTL_EFORMAT = -3, RTL_ENOSPC = -4, RTL_EUNSUPPORTED = -5
 };
-#define RTL_MAX_FRAME 9216u /* Ethernet bytes, excluding FCS. */
+#define RTL_MAX_FRAME 16384u /* Ethernet bytes, excluding FCS: the chips' 16 KiB receive size (frame.h HUGE_FRAME). */
 struct rtl_frame { const uint8_t *data; size_t len; };
 struct rtl_frame_view {
     const uint8_t *data; size_t len; /* borrowed until input buffer changes */
     uint8_t vlan_present; uint16_t vlan_tci;
-    uint32_t status[6]; /* raw host-endian descriptor words; never trust HW csum */
+    uint32_t status[6]; /* raw host-endian descriptor words; rtl_rx_csum reads the checksum flags */
 };
 struct rtl_format {
     size_t rx_header, tx_header, rx_align, tx_align;
@@ -84,6 +84,9 @@ int rtl_parse_config(const uint8_t *data, size_t len,
  * closed. */
 int rtl_identify_target(const struct rtl_usb_device *device,
     uint16_t chip_version, enum rtl_chip *out);
+/* The chip a PLA_TCR0 version names (any Realtek USB Ethernet chip Linux's r8152 knows), for
+ * saying which one was found; NULL for a version no driver knows. */
+const char *rtl_version_chip(uint16_t chip_version);
 /* Pure 8-byte USB SETUP data for the upstream read-only PLA_TCR0 version
  * request (c0 05 10 e6 00 01 04 00). Does not issue the request. Reply helper
  * requires all four bytes and extracts (little-endian word >> 16) & 0x7cf0. */
@@ -117,6 +120,17 @@ int rtl_tx_header(enum rtl_chip chip, uint8_t *header, size_t len);
  * descriptor is published, so one bad frame costs only what follows it. `count` is
  * always set. Returns 0 if the whole buffer was walked, else why it stopped. */
 int rtl_rx_scan(enum rtl_chip chip, const uint8_t *data, size_t len, struct rtl_frame_view *frames, size_t capacity, size_t *count);
+/* What the chip's receive descriptor says of a frame's checksums (PS5Upload, large packets): the
+ * flag for the kind of packet the chip saw, set only when it checked an IPv4 header and that
+ * packet's own checksum and found both good. 0: bad, not checked, or not IPv4 TCP/UDP. The bits
+ * are the ones Linux's r8152 reads (rx_desc opts2/opts3 on the RTL8156B: IPv4 checked bit 19, TCP
+ * bit 22, UDP bit 23 in opts2, and the failures IP bit 23, UDP bit 22, TCP bit 21 in opts3;
+ * rx_desc_v2 opts3 on the RTL8157 and RTL8159: IPv4 checked bit 14, TCP bit 10, UDP bit 11, and
+ * the failures IP bit 26, UDP bit 25, TCP bit 24). `view` is one rtl_rx_scan or rtl_rx_decode
+ * gave. */
+#define RTL_CSUM_TCP 1u
+#define RTL_CSUM_UDP 2u
+unsigned rtl_rx_csum(enum rtl_chip chip, const struct rtl_frame_view *view);
 int rtl_tally_reply(const uint8_t *data, size_t len, struct rtl_tally *out);
 int rtl_phy_status_request(uint8_t setup[8]);
 int rtl_phy_status_reply(const uint8_t *data, size_t len, uint16_t *status);

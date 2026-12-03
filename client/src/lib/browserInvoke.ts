@@ -17,6 +17,7 @@
 
 import { resumeForget, resumeLookup, resumeRemember, type ResumeKey } from "./resumeTxidBrowser";
 import { trStatic } from "./trStatic";
+import { heardFromEngine } from "./engineUnreachable";
 import { getEngineUrl } from "../state/engine";
 import { consoleAddr } from "./addr";
 import { WORDED_ERROR_CODES } from "./payloadErrors";
@@ -219,7 +220,7 @@ export function payloadSendReply(code: number, body: string): Record<string, unk
 
 async function getJson<T>(path: string): Promise<T> {
   const url = `${getEngineUrl()}${path}`;
-  const r = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_STANDARD) });
+  const r = heardFromEngine(await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_STANDARD) }));
   if (!r.ok) throw new Error(await extractEngineError(r));
   return r.json() as Promise<T>;
 }
@@ -236,6 +237,7 @@ async function postJson<T>(
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(long ? TIMEOUT_LONG : TIMEOUT_STANDARD),
   });
+  heardFromEngine(r);
   if (!r.ok) throw new Error(await extractEngineError(r));
   return r.json() as Promise<T>;
 }
@@ -1001,6 +1003,18 @@ export async function browserInvoke<T>(
     }
     case "fpkg_delete": {
       return postJson<T>("/api/fpkg/delete", { path: args["path"] });
+    }
+    case "fpkg_finish": {
+      return postJson<T>("/api/fpkg/finish", {
+        path: args["path"],
+        full_verify: args["fullVerify"] ?? false,
+      });
+    }
+    case "fpkg_unchecked": {
+      const dir = args["outputDir"];
+      return getJson<T>(
+        typeof dir === "string" && dir.trim() ? `/api/fpkg/unchecked?dir=${uenc(dir)}` : "/api/fpkg/unchecked",
+      );
     }
     case "fpkg_zstd_runtime":
       return postJson<T>("/api/fpkg/zstd-runtime", { source: args["source"] });

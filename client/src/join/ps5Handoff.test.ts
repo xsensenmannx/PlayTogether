@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { parsePs5Fragment, type Ps5Target } from "../lib/joinProtocol";
 import {
+  canWatchOnPs5,
   freshInvite,
   freshTarget,
   hubAllowed,
@@ -20,6 +21,7 @@ const KEY = "0f".repeat(16);
 const FP = Array.from({ length: 32 }, () => "AB").join(":");
 const NET_LINK = `https://ps5upload.phantomptr.com/join/#room=${"r".repeat(22)}&k=${KEY}&fp=${FP}&hub=hub.example.net&n=Alex`;
 const LAN_LINK = `http://192.168.1.10:18800/join#i=${KEY}&n=Sam`;
+const ROOM_LINK = `https://ps5upload.phantomptr.com/join/#lobby=${"L".repeat(22)}&hub=hub.example.net&via=rooms&n=Alex&tag=1A2B&pw=1`;
 const TARGET: Ps5Target = { room: ROOM, t: NONCE, hub: "hub.phantomptr.com" };
 
 describe("the QR code on PS5Upload Play's screen", () => {
@@ -85,6 +87,14 @@ describe("what the phone remembers", () => {
     expect(freshInvite(10)).toBeNull();
   });
 
+  it("a Play Room from the Rooms page too (no key: Play knocks on its lobby)", () => {
+    expect(saveInvite(ROOM_LINK, 1_000)).toEqual({ link: ROOM_LINK, name: "Alex" });
+    expect(freshInvite(2_000)).toEqual({ link: ROOM_LINK, name: "Alex" });
+    // A link that is neither an invite nor a room is not kept (the last one stays).
+    expect(saveInvite("https://ps5upload.phantomptr.com/join/#lobby=short&hub=hub.phantomptr.com", 3_000)).toBeNull();
+    expect(freshInvite(3_000)?.link).toBe(ROOM_LINK);
+  });
+
   it("works without storage", () => {
     vi.stubGlobal("window", {
       localStorage: {
@@ -111,6 +121,9 @@ describe("which hub a QR code may name", () => {
     expect(hubAllowed({ ...TARGET, hub: "hub.example.net" }, NET_LINK)).toBe(true);
     expect(hubAllowed({ ...TARGET, hub: "hub.example.net" }, LAN_LINK)).toBe(false);
     expect(hubAllowed({ ...TARGET, hub: "evil.example" }, NET_LINK)).toBe(false);
+    // A room's own hub, as an invite's.
+    expect(hubAllowed({ ...TARGET, hub: "hub.example.net" }, ROOM_LINK)).toBe(true);
+    expect(hubAllowed({ ...TARGET, hub: "evil.example" }, ROOM_LINK)).toBe(false);
     expect(hubAllowed({ ...TARGET, hub: "hub.phantomptr.com:8443" }, LAN_LINK)).toBe(false);
   });
 });
@@ -183,6 +196,24 @@ describe("sending the invite to the PS5", () => {
     await expect(done).resolves.toBe("refused");
   });
 
+  it('"Watch on my PS5" adds role viewer; Play sends no role (a player, for every app version)', async () => {
+    const watchLink = `${ROOM_LINK}&watch=1`;
+    let done = sendToPs5(TARGET, { link: watchLink, name: "Alex" }, { WebSocketImpl: WS, role: "viewer" });
+    let ws = FakeWs.last!;
+    ws.open();
+    ws.hub({ t: "joined", gid: "g" });
+    expect(ws.sent[1]).toEqual({ v: 1, t: "signal", to: "host", data: { invite: { link: watchLink, name: "Alex", t: NONCE, role: "viewer" } } });
+    ws.hub({ t: "signal", from: "host", data: { invite_ok: true } });
+    await expect(done).resolves.toBe("ok");
+    done = sendToPs5(TARGET, { link: watchLink, name: "Alex" }, { WebSocketImpl: WS });
+    ws = FakeWs.last!;
+    ws.open();
+    ws.hub({ t: "joined", gid: "g" });
+    expect((ws.sent[1] as { data: { invite: object } }).data.invite).not.toHaveProperty("role");
+    ws.hub({ t: "signal", from: "host", data: { invite_ok: true } });
+    await expect(done).resolves.toBe("ok");
+  });
+
   it("an expired code, and a hub that goes away", async () => {
     let done = sendToPs5(TARGET, { link: LAN_LINK, name: null }, { WebSocketImpl: WS });
     FakeWs.last!.open();
@@ -218,5 +249,19 @@ describe("sending the invite to the PS5", () => {
     await expect(sendToPs5({ ...TARGET, hub: "evil.example" }, { link: LAN_LINK, name: null }, { WebSocketImpl: WS })).resolves.toBe("hint");
     await expect(sendToPs5(null, { link: LAN_LINK, name: null }, { WebSocketImpl: WS })).resolves.toBe("hint");
     expect(FakeWs.made).toEqual([]);
+  });
+});
+
+describe('"Watch on my PS5"', () => {
+  it("only for a Play Room whose card said it takes viewers", () => {
+    expect(canWatchOnPs5(`${ROOM_LINK}&watch=1`)).toBe(true);
+    expect(canWatchOnPs5(`${ROOM_LINK}&watch=2`)).toBe(true);
+    expect(canWatchOnPs5(` ${ROOM_LINK}&watch=1 `)).toBe(true);
+    expect(canWatchOnPs5(ROOM_LINK)).toBe(false);
+    expect(canWatchOnPs5(`${ROOM_LINK}&watch=7`)).toBe(false);
+    // an invite says nothing about viewers
+    expect(canWatchOnPs5(`${NET_LINK}&watch=1`)).toBe(false);
+    expect(canWatchOnPs5(`${LAN_LINK}&watch=1`)).toBe(false);
+    expect(canWatchOnPs5("not a link")).toBe(false);
   });
 });

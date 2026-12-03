@@ -18,6 +18,15 @@
 //!   The grant is used up by any try; one that does not pair gets `{"auth": "grant_invalid",
 //!   "why": "unknown" | "expired" | "wrong_console"}`. An older helper ("unknown method") is left
 //!   alone (asked again in 30 minutes).
+//! * **An engine in a container** (Docker Desktop on a Mac or Windows rewrites every connection,
+//!   host networking too, to loopback or its VM's 192.168.65.x; a bridge network's published
+//!   port, to the gateway) cannot tell consoles apart by address ([`container_nat_peer`]). An app
+//!   coming that way is told which console it is only by what it holds: a token acts on the
+//!   console it was paired on, a grant pairs the console whose helper was handed it. Nothing it
+//!   says about itself counts, and it cannot pair with a code (`{"done": "pair", "ok": false,
+//!   "error": "address_hidden"}`; its minimal doc says `"address_hidden": true`). A console
+//!   that moved is not followed there (its address is not seen): pairing again through the
+//!   helper makes a new pairing.
 //! * without a valid token the app gets only `{"doc": {"engine": true, "version", "paired":
 //!   false}}` (no invite, no names), plus `{"auth": "invalid" | "other_console" | "revoked" |
 //!   "confirm_move"}` when the token it sent does not work here, or stopped working.
@@ -39,7 +48,13 @@
 //!   changes (round trips and the invite's time left refresh every 10 s at most). `helper` is
 //!   `{"present", "version", "app_api"}`: the helper's version from its hello answer, and whether
 //!   it serves the app's loopback API (what it said, else version 13.0.0 or newer); null when not
-//!   known.
+//!   known. `remote_play` is `{"paired", "users": [{"name", "chosen"}], "host": true}`: the PS5
+//!   users Remote Play is paired as here (names only), and that the `host` intent is taken.
+//! * **Hosting from the couch:** `{"host": {"set"?: {…the `room` intent's fields}, "user"?}}`
+//!   applies the room's settings, starts Remote Play for this console with no page anywhere (as
+//!   `POST /api/ps5/rp/start`, its refusals by the same words) and opens Play Together with an
+//!   invite once the first picture comes. Answered at once; then `{"hosting": {"req", "stage":
+//!   "passcode" | "room" | "open" | "failed", "error"?}}` as it goes (see [`host`]).
 //! * intents, each with an optional `"req"` number echoed in the answer `{"done": kind, "req",
 //!   "ok", "error"?}`: `{"decide": {"ask", "allow"}}` (the first answer to an ask wins, from here
 //!   or PS5Upload: a later one gets `already_answered`), `{"kick": {"player"}}`, `{"invite":
@@ -432,6 +447,8 @@ enum ToApp {
     },
     /// PS5Upload said the console at the new address is not the one that paired.
     MoveRefused,
+    /// A message for the app from work its intent started (the `host` intent's progress).
+    Say(Value),
 }
 
 /// A paired app's console at a new address that nothing proved (no AVA1 key to compare), waiting
@@ -632,6 +649,8 @@ struct Hub {
     grants: HashMap<String, Grant>,
     /// By console: its helper is too old for `play.grant` (asked again after this).
     grant_old_helper: HashMap<String, Instant>,
+    /// Consoles (`host_key`) whose app's `host` intent is still on its way (one at a time).
+    hosting: HashSet<String>,
 }
 
 /// A one-time grant this engine handed a console's helper: the console's PS5Upload Play sends it
@@ -757,11 +776,13 @@ impl Hub {
 
     /// The grant an app on `console` (whose pinned AVA1 key is `here_key`) sent. Every grant is
     /// compared, in constant time each; the one that matches is used up whatever the outcome
-    /// (Ok: the console it was handed to).
+    /// (Ok: the console it was handed to). `console` None: the app's address says nothing about
+    /// which console it is ([`container_nat_peer`]), so the grant alone says it: only that
+    /// console's helper was ever handed it, and it serves it on the console's own loopback.
     fn take_grant(
         &mut self,
         grant: &str,
-        console: &str,
+        console: Option<&str>,
         here_key: Option<&str>,
         now: Instant,
     ) -> Result<String, GrantErr> {
@@ -777,6 +798,9 @@ impl Hub {
         if g.until <= now {
             return Err(GrantErr::Expired);
         }
+        let Some(console) = console else {
+            return Ok(g.console);
+        };
         let same_key_there =
             matches!((g.key.as_deref(), here_key), (Some(a), Some(b)) if same_key(a, b));
         if g.console != host_key(console) && !same_key_there {
@@ -869,11 +893,80 @@ pub(crate) fn console_of(ip: IpAddr) -> String {
     host_key(&ip.to_string())
 }
 
+#[cfg(test)]
+static TEST_IN_CONTAINER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an app socket from `ip` comes through the container's address translation, so its
+/// address is not the console's: the engine runs in a container and the peer is loopback, Docker
+/// Desktop's virtual machine (192.168.65.0/24: it rewrites every connection on a Mac or Windows,
+/// host networking too) or the container's own gateway (a published port on a bridge network).
+/// Such an app is only ever told which console it is by what it holds: its token (the console it
+/// was paired on) or its helper's grant (the console it was handed to). Its address is never
+/// trusted for it, and it cannot pair with a code (a code would pair whatever console it named).
+pub(crate) fn container_nat_peer(ip: IpAddr) -> bool {
+    #[cfg(test)]
+    let inside = TEST_IN_CONTAINER.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    let inside = crate::pkg_install::in_container();
+    inside && nat_address(ip, container_gateway())
+}
+
+/// [`container_nat_peer`]'s address test, inside a container whose default gateway is `gateway`.
+fn nat_address(ip: IpAddr, gateway: Option<IpAddr>) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback()
+        || matches!(ip, IpAddr::V4(v4) if v4.octets()[..3] == [192, 168, 65])
+        || gateway == Some(ip)
+}
+
+/// The container's default gateway (Linux: `/proc/net/route`), read once.
+fn container_gateway() -> Option<IpAddr> {
+    static GW: std::sync::OnceLock<Option<IpAddr>> = std::sync::OnceLock::new();
+    *GW.get_or_init(|| {
+        std::fs::read_to_string("/proc/net/route")
+            .ok()
+            .and_then(|t| default_gateway(&t))
+    })
+}
+
+/// The default route's gateway in a `/proc/net/route` table (hex, in the kernel's byte order).
+fn default_gateway(table: &str) -> Option<IpAddr> {
+    table.lines().skip(1).find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 3 || f[1] != "00000000" {
+            return None;
+        }
+        let g = u32::from_str_radix(f[2], 16).ok().filter(|g| *g != 0)?;
+        Some(IpAddr::V4(std::net::Ipv4Addr::from(g.to_le_bytes())))
+    })
+}
+
+/// Whether a console key (`host_key`) is one of the container's translated addresses: no
+/// console's.
+fn is_nat_console(c: &str) -> bool {
+    c.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| nat_address(ip, container_gateway()))
+}
+
+/// The console a token was paired on (None: not a token this engine knows). Blocking.
+fn token_console(token: &str) -> Option<String> {
+    with_hub(|h| h.store().check(token).map(|a| a.console.clone()))
+}
+
 // ── The status document ──────────────────────────────────────────────────────────────────────────
 
-/// What an app without a valid token is told: the engine is there, and its version.
-fn minimal_doc() -> Value {
-    json!({"doc": {"engine": true, "version": env!("CARGO_PKG_VERSION"), "paired": false}})
+/// What an app without a valid token is told: the engine is there, and its version. `hidden`:
+/// its address does not say which console it is ([`container_nat_peer`]): it can pair only
+/// through its helper's grant, never with a code (`"address_hidden": true`).
+fn minimal_doc(hidden: bool) -> Value {
+    let mut d =
+        json!({"doc": {"engine": true, "version": env!("CARGO_PKG_VERSION"), "paired": false}});
+    if hidden {
+        d["doc"]["address_hidden"] = true.into();
+    }
+    d
 }
 
 /// The status of `console`: the session, Play Together (`secrets`: with the invite's code and
@@ -904,7 +997,13 @@ fn status(console: &str, secrets: bool) -> Value {
         "session": session,
         "together": crate::join::app_view(console, secrets),
         // Remote Play paired with this console on this engine; the helper heard from lately.
-        "remote_play": {"paired": crate::consoles_api::rp_paired(console)},
+        // `users`: the PS5 users it is paired as (`[{name, chosen}]`, names only), and `host`:
+        // this engine takes the `host` intent (starting Remote Play and the room from the TV).
+        "remote_play": {
+            "paired": crate::consoles_api::rp_paired(console),
+            "users": crate::consoles_api::rp_users_brief(console),
+            "host": true,
+        },
         // `version` and `app_api` (it serves the app's 127.0.0.1:9181) from its last hello
         // answer, null when not known: the app tells "no helper" from "an older helper".
         "helper": {
@@ -1158,28 +1257,36 @@ async fn check_token(hello: &Hello, console: &str, tx: &mpsc::Sender<ToApp>) -> 
 }
 
 /// The grant `grant` sent by the app on `console`: a new pairing, exactly as a typed code makes
-/// one (`(id, token)`), and the grant is used up.
+/// one (`(id, token, console)`), and the grant is used up. `hidden`: the app's address
+/// (`console`) is not its console's ([`container_nat_peer`]): the grant's own console is the one
+/// paired.
 async fn redeem(
     grant: &str,
     console: &str,
+    hidden: bool,
     app_id: Option<String>,
-) -> Result<(String, String), GrantErr> {
+) -> Result<(String, String, String), GrantErr> {
     let (g, c) = (grant.to_string(), console.to_string());
     let taken = tokio::task::spawn_blocking(move || {
-        let here_key = key_at(&c);
-        with_hub(|h| h.take_grant(&g, &c, here_key.as_deref(), Instant::now()))
+        let here_key = if hidden { None } else { key_at(&c) };
+        let at = (!hidden).then_some(c.as_str());
+        with_hub(|h| h.take_grant(&g, at, here_key.as_deref(), Instant::now()))
     })
     .await
     .map_err(|_| GrantErr::Unknown)?;
-    if let Err(e) = taken {
-        crate::log_at!(
-            Info,
-            "together",
-            "play app: a grant from the app on {console} did not pair ({})",
-            e.word()
-        );
-        return Err(e);
-    }
+    let console = match taken {
+        Ok(c) => c,
+        Err(e) => {
+            crate::log_at!(
+                Info,
+                "together",
+                "play app: a grant from the app on {console} did not pair ({})",
+                e.word()
+            );
+            return Err(e);
+        }
+    };
+    let console = console.as_str();
     match issue(console, app_id).await {
         Ok((id, token, _)) => {
             // Paired anew here: a move this console waited on is moot.
@@ -1190,7 +1297,7 @@ async fn redeem(
                 "together",
                 "play app: paired PS5Upload Play on {console} (through the helper, id {id})"
             );
-            Ok((id, token))
+            Ok((id, token, console.to_string()))
         }
         Err(e) => {
             crate::log_at!(Warn, "together", "play app: pairing not saved: {e:#}");
@@ -1206,18 +1313,39 @@ async fn session(mut socket: WebSocket, ip: IpAddr) {
             .await;
         return;
     };
-    let console = console_of(ip);
+    let mut console = console_of(ip);
+    // Behind the container's address translation every app comes from the same address: what it
+    // holds says which console it is (its token's own console; its grant's, below), never its
+    // address or anything it says about itself.
+    // A token paired on a translated address itself (a code typed before this engine knew)
+    // names no console at all: it does not work, so the app pairs again through its helper.
+    let hidden = container_nat_peer(ip);
+    let mut stale = false;
+    if hidden {
+        if let Some(t) = hello.token.clone() {
+            match tokio::task::spawn_blocking(move || token_console(&t)).await {
+                Ok(Some(c)) if is_nat_console(&c) => stale = true,
+                Ok(Some(c)) => console = c,
+                _ => {}
+            }
+        }
+    }
     let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<ToApp>(4);
-    let auth = check_token(&hello, &console, &tx).await;
+    let auth = if stale {
+        Auth::Invalid
+    } else {
+        check_token(&hello, &console, &tx).await
+    };
     // Not paired by its token: a grant from the console's helper pairs it at once.
     let granted = match (&auth, &hello.grant) {
         (Auth::Paired(_), _) | (_, None) => None,
-        (_, Some(g)) => Some(redeem(g, &console, hello.app_id.clone()).await),
+        (_, Some(g)) => Some(redeem(g, &console, hidden, hello.app_id.clone()).await),
     };
     let mut paired = match (auth, granted) {
         (Auth::Paired(id), _) => Some(id),
-        (_, Some(Ok((id, token)))) => {
+        (_, Some(Ok((id, token, at)))) => {
+            console = at;
             if socket
                 .send(say(json!({"paired": {"id": id, "token": token}})))
                 .await
@@ -1261,7 +1389,14 @@ async fn session(mut socket: WebSocket, ip: IpAddr) {
             },
         )
     });
-    if paired.is_none() && socket.send(say(minimal_doc())).await.is_err() {
+    if hidden && paired.is_none() {
+        crate::log_at!(
+            Info,
+            "together",
+            "play app: an app came through the container's address translation ({ip}) with no token or grant that works here; it pairs only through the helper on its PS5"
+        );
+    }
+    if paired.is_none() && socket.send(say(minimal_doc(hidden))).await.is_err() {
         end(conn, &console, false);
         return;
     }
@@ -1305,11 +1440,18 @@ async fn session(mut socket: WebSocket, ip: IpAddr) {
                         break;
                     }
                 }
+                Some(ToApp::Say(v)) => {
+                    if socket.send(say(v)).await.is_err() {
+                        break;
+                    }
+                    force = true;
+                    tick.reset_immediately();
+                }
                 Some(ToApp::Revoked) => {
                     paired = None;
                     last = None;
                     if socket.send(say(json!({"auth": "revoked"}))).await.is_err()
-                        || socket.send(say(minimal_doc())).await.is_err()
+                        || socket.send(say(minimal_doc(hidden))).await.is_err()
                     {
                         break;
                     }
@@ -1446,6 +1588,11 @@ async fn handle(
         if paired {
             return Some(done("pair", req, Err("already_paired".into())));
         }
+        // A code would pair whatever console this socket's address names, and that address is
+        // the container's, not the console's (container_nat_peer).
+        if container_nat_peer(ip) {
+            return Some(done("pair", req, Err("address_hidden".into())));
+        }
         let now = Instant::now();
         let r = with_hub(|h| h.pairing.request(console, ip, conn, tx.clone(), now));
         return Some(match r {
@@ -1469,8 +1616,182 @@ async fn handle(
     if !paired {
         return Some(done(kind, req, Err("not_paired".into())));
     }
+    if kind == "host" {
+        let r = host(body, console, req.filter(|r| r.is_u64()).cloned(), tx).await;
+        return Some(done(kind, req, r));
+    }
     let r = act(kind, body, console).await;
     Some(done(kind, req, r))
+}
+
+/// How long a couch start waits for the first picture (or the passcode typed in PS5Upload)
+/// before it gives up and says so.
+const HOST_START_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 90 });
+
+/// `{"host": {"set": {…}, "user"?}}`: hosting from the couch in one go. The room's settings
+/// (`set`, the `room` intent's fields: `visibility`, `size`, `viewers`, `password`, …) are applied
+/// first, so a refusal there (`public_needs_anywhere`, `password_short`) comes before anything
+/// starts. Then Remote Play for this console with no page anywhere (`user`: a paired user's name
+/// from `remote_play.users`, else the chosen one; refusals as `POST /api/ps5/rp/start`:
+/// `no_credentials`, `no_such_user`, `busy_other`, `busy_user`, `busy`), or the session that
+/// already runs here. Answered at once with `{"stage": "starting" | "room", "started", "user"}`;
+/// then `{"hosting": {"req", "stage"}}` as it goes: `passcode` (type the PS5 user's passcode in
+/// PS5Upload), `room` (the stream runs: opening Play Together), `open` (the room is open, with an
+/// invite), or `failed` with `error`: the start's end code (`asleep`: the console is in rest
+/// mode, `rp_off`, `in_use`, `busy`, …, or `timeout`) or why the room did not open
+/// (`old_helper`, `unreachable`, `not_playing`).
+async fn host(
+    b: &Value,
+    console: &str,
+    req: Option<Value>,
+    tx: &mpsc::Sender<ToApp>,
+) -> Result<Value, String> {
+    let mut set = b.get("set").cloned().unwrap_or_else(|| json!({}));
+    if !set.is_object() {
+        return Err("set".into());
+    }
+    let user = match b.get("user") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(u)) if !u.trim().is_empty() && u.len() <= 64 => Some(u.clone()),
+        Some(_) => return Err("user".into()),
+    };
+    set["addr"] = console.into();
+    let body: crate::join::room_api::RoomBody =
+        serde_json::from_value(set).map_err(|_| "set".to_string())?;
+    let key = host_key(console);
+    if !with_hub(|h| h.hosting.insert(key.clone())) {
+        return Err("starting".into());
+    }
+    // From here on the console's `hosting` mark is taken: every way out gives it back.
+    let give_back = |k: &str| with_hub(|h| h.hosting.remove(k));
+    let applied =
+        tokio::task::spawn_blocking(move || crate::join::room_api::apply_room(&body)).await;
+    match applied {
+        Ok(Ok(())) => {}
+        Ok(Err(r)) => {
+            give_back(&key);
+            return Err(outcome(*r).await.err().unwrap_or_else(|| "refused".into()));
+        }
+        Err(_) => {
+            give_back(&key);
+            return Err("failed".into());
+        }
+    }
+    let s = match crate::rp_stream_api::control::start_for_couch(console, user.as_deref()).await {
+        Ok(s) => s,
+        Err((code, _)) => {
+            give_back(&key);
+            crate::log_at!(
+                Info,
+                "together",
+                "play app: hosting from the couch on {console} refused: {code}"
+            );
+            return Err(code);
+        }
+    };
+    crate::log_at!(
+        Info,
+        "together",
+        "play app: hosting from the couch on {console}: Remote Play {} (session {})",
+        if s.started {
+            "starting"
+        } else {
+            "already running"
+        },
+        s.session
+    );
+    let (c, tx) = (console.to_string(), tx.clone());
+    let (session, started) = (s.session, s.started);
+    tokio::spawn(async move {
+        host_follow(&c, session, started, req, &tx).await;
+        with_hub(|h| h.hosting.remove(&host_key(&c)));
+    });
+    let stage = if crate::rp_stream_api::control::couch_progress(console, session)
+        == crate::rp_stream_api::control::CouchProgress::Playing
+    {
+        "room"
+    } else {
+        "starting"
+    };
+    Ok(json!({"stage": stage, "started": s.started, "user": s.user}))
+}
+
+/// The rest of a `host` intent: waits for the stream, opens Play Together with an invite, and
+/// tells the app each step. A stream it `started` that comes to nothing is ended again.
+async fn host_follow(
+    console: &str,
+    session: u64,
+    started: bool,
+    req: Option<Value>,
+    tx: &mpsc::Sender<ToApp>,
+) {
+    use crate::rp_stream_api::control::{couch_progress, stop_couch, CouchProgress};
+    let give_up = || {
+        if started {
+            stop_couch(console, session);
+        }
+    };
+    let tell = |stage: &str, error: Option<&str>| {
+        let mut v = json!({"stage": stage});
+        if let Some(e) = error {
+            v["error"] = e.into();
+        }
+        if let Some(r) = &req {
+            v["req"] = r.clone();
+        }
+        json!({ "hosting": v })
+    };
+    let until = Instant::now() + HOST_START_WAIT;
+    let mut asked = false;
+    loop {
+        match couch_progress(console, session) {
+            CouchProgress::Playing => break,
+            CouchProgress::Passcode if !asked => {
+                asked = true;
+                let _ = tx.send(ToApp::Say(tell("passcode", None))).await;
+            }
+            CouchProgress::Ended(code) => {
+                crate::log_at!(
+                    Info,
+                    "together",
+                    "play app: hosting from the couch on {console}: Remote Play ended first ({code})"
+                );
+                let _ = tx.send(ToApp::Say(tell("failed", Some(&code)))).await;
+                return;
+            }
+            _ => {}
+        }
+        if Instant::now() >= until {
+            give_up();
+            let _ = tx.send(ToApp::Say(tell("failed", Some("timeout")))).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = tx.send(ToApp::Say(tell("room", None))).await;
+    let opened = match crate::join::open_party(console).await {
+        Ok(()) => outcome(crate::join::make_invite(console, false, false, true))
+            .await
+            .map(|_| ()),
+        Err(crate::join::OpenErr::NotPlaying) => Err("not_playing".into()),
+        Err(crate::join::OpenErr::Refused(_, why)) => {
+            Err(why.split(':').next().unwrap_or("failed").to_string())
+        }
+    };
+    match opened {
+        Ok(()) => {
+            crate::log_at!(
+                Info,
+                "together",
+                "play app: hosting from the couch on {console}: the room is open"
+            );
+            let _ = tx.send(ToApp::Say(tell("open", None))).await;
+        }
+        Err(e) => {
+            give_up();
+            let _ = tx.send(ToApp::Say(tell("failed", Some(&e)))).await;
+        }
+    }
 }
 
 /// An intent from a paired app on `console`.
@@ -1485,10 +1806,8 @@ async fn act(kind: &str, b: &Value, console: &str) -> Result<Value, String> {
             Ok(json!({}))
         }
         "kick" => {
-            let player = b["player"]
-                .as_u64()
-                .and_then(|p| u8::try_from(p).ok())
-                .ok_or("player")?;
+            // `player`, or `id` (a viewer has no player number).
+            let who = crate::join::room_api::Sel::from_json(b).ok_or("player")?;
             // Play Rooms: "Don't let them back in this room" / "Block on this computer".
             let block = match b["block"].as_str() {
                 None | Some("") => None,
@@ -1496,7 +1815,7 @@ async fn act(kind: &str, b: &Value, console: &str) -> Result<Value, String> {
                 Some("always") => Some(true),
                 Some(_) => return Err("block".into()),
             };
-            if crate::join::room_api::kick_and_block(console, player, block) {
+            if crate::join::room_api::kick_sel(console, who, block) {
                 Ok(json!({}))
             } else {
                 Err("no_player".into())
@@ -1522,6 +1841,9 @@ async fn act(kind: &str, b: &Value, console: &str) -> Result<Value, String> {
         "mute" => {
             let target = if b["all"].as_bool().is_some() {
                 crate::join_comms::Target::All
+            } else if let Some(id) = b["id"].as_u64() {
+                // A viewer (no player number), or a player, by guest id.
+                crate::join_comms::Target::Id(id)
             } else {
                 crate::join_comms::Target::Player(
                     b["player"]
@@ -1540,15 +1862,38 @@ async fn act(kind: &str, b: &Value, console: &str) -> Result<Value, String> {
             Ok(json!({}))
         }
         // Move to Player N, Give Player 1, Take Player 1 back.
+        // …and viewers: `to: "watch"` (a player to watching), `to: "seat"` or 2-4 with a
+        // viewer's `id` (a seat for them).
         "seat" => {
-            let player = b["player"]
-                .as_u64()
-                .and_then(|p| u8::try_from(p).ok())
-                .ok_or("player")?;
-            let to = crate::join::room_api::move_seat(console, player, &b["to"])
+            let who = crate::join::room_api::Sel::from_json(b).ok_or("player")?;
+            let to = crate::join::room_api::move_sel(console, who, &b["to"])
                 .await
                 .map_err(str::to_string)?;
             Ok(json!({"player": to}))
+        }
+        // A viewer's pause and talk, as `POST /api/join/viewer` (`id`, or `all: true`).
+        "viewer" => {
+            let who = match (b["all"].as_bool(), b["id"].as_u64()) {
+                (Some(true), _) => None,
+                (_, Some(id)) => Some(id),
+                _ => return Err("id".into()),
+            };
+            let (pause, talk) = (b["pause"].as_bool(), b["talk"].as_bool());
+            // `seat_ask: false`: "not now" to this viewer's ask for a seat.
+            let decline = b["seat_ask"].as_bool() == Some(false);
+            if pause.is_none() && talk.is_none() && !decline {
+                return Err("nothing".into());
+            }
+            if decline {
+                let id = who.ok_or("id")?;
+                crate::join::room_api::decline_seat_ask(console, id).map_err(str::to_string)?;
+                if pause.is_none() && talk.is_none() {
+                    return Ok(json!({"changed": 1}));
+                }
+            }
+            let n = crate::join::room_api::set_viewer(console, who, pause, talk)
+                .map_err(str::to_string)?;
+            Ok(json!({"changed": n}))
         }
         // The host's own chat line (join_comms.rs; the notice accepted on the TV when `notice`).
         "chat" => {

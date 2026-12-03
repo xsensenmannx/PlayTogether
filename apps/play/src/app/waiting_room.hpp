@@ -7,11 +7,13 @@
 // kOpenFor at a stretch), the app sends nothing but `host`, its answers and `leave`, and the hub's
 // pings keep it; the link closes when the screen goes or the time is up.
 //
-// This is the app's only connection to the hub (net::HubLink). Playing an internet invite never
-// opens another: this home's PS5Upload talks to the hub for the bridge (docs/ROUTES.md §6).
+// This is the app's only long-lived connection to the hub (net::HubLink). Playing over the
+// internet opens a second one for the introduction only (app/guest_rtc.cpp), or, through the
+// bridge, this home's PS5Upload talks to the hub (docs/ROUTES.md §6).
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "../core/invite.hpp"
+#include "../core/quiet.hpp"
 #include "../net/hub.hpp"
 #include "../net/net.hpp"
 
@@ -26,6 +28,11 @@ class WaitingRoom
   public:
     static constexpr std::uint64_t kOpenForUs = 5ull * 60 * 1000000; // per stretch
     static constexpr const char *kHubUrl = "wss://hub.phantomptr.com/ws";
+    // The hub it uses (the app's own internet way signals through the same one).
+    const char *url() const noexcept
+    {
+        return url_;
+    }
     static constexpr const char *kPage = "https://ps5upload.phantomptr.com/join/";
 
     struct View
@@ -76,6 +83,15 @@ class WaitingRoom
         bridge_ = b;
     }
     void stop() noexcept;
+    // The hub pings a room it has not heard from every 20 s. Nothing at all for this long: the
+    // link is dead (the network changed under it) though nothing closed it, and the room is
+    // opened again, so the code on the TV is not one that no longer works.
+    static constexpr unsigned kQuietMs = 65000;
+    // Tests: a shorter wait.
+    void set_quiet_ms(unsigned ms) noexcept
+    {
+        quiet_ms_.store(ms);
+    }
     // The room this app hosts and its hub's host: for the hello's `inbox`, so a host can send an
     // invite later. Empty until init().
     const char *room() const noexcept
@@ -100,6 +116,7 @@ class WaitingRoom
     pthread_mutex_t lock_;
     std::atomic<bool> run_{false}, busy_{false}, bridge_{false};
     std::atomic<std::uint64_t> armed_until_{0};
+    std::atomic<unsigned> quiet_ms_{kQuietMs};
     View view_;
     char url_[128] = {};
     char secret_[48] = {};

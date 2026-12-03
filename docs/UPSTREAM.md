@@ -7,7 +7,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="branding/png/lockup-horizontal-white.png" />
-    <img src="../logo.png" alt="PS5Upload" width="440" />
+    <img src="logo.png" alt="PS5Upload" width="440" />
   </picture>
 </p>
 
@@ -17,10 +17,15 @@
 
 <p align="center">
   <a href="https://github.com/phantomptr/ps5upload/releases"><img alt="release" src="https://img.shields.io/github/v/release/phantomptr/ps5upload?display_name=tag&sort=semver&color=blue" /></a>
-  <a href="../LICENSE"><img alt="license" src="https://img.shields.io/badge/license-GPL--3-green" /></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-GPL--3-green" /></a>
   <img alt="platforms" src="https://img.shields.io/badge/platforms-macOS_·_Linux_·_Windows_·_Android_·_iPhone_·_Web-lightgrey" />
   <img alt="firmware" src="https://img.shields.io/badge/PS5_firmware-1.00_–_14.10_supported_•_5.10,_9.60_&_13.60_tested-brightgreen" />
   <a href="https://discord.gg/fzK3xddtrM"><img alt="UndefinedLab on Discord" src="https://img.shields.io/badge/discord-UndefinedLab-5865F2" /></a>
+</p>
+
+<p align="center">
+  <b>Looking for a game to join?</b> See the open Play Rooms at
+  <a href="https://ps5upload.phantomptr.com/rooms/">ps5upload.phantomptr.com/rooms</a>, from any browser.
 </p>
 
 ---
@@ -77,7 +82,10 @@
   - Play with a controller connected to this device, the keyboard (keys you can remap) or an
     on-screen controller on phones and tablets; the controller vibrates with the game.
     Third-party controllers (8BitDo, Switch Pro, Logitech and more) are mapped for you, and
-    **Check your controller** sets up the buttons of any other.
+    **Check your controller** sets up the buttons of any other. There is always a way to press PS,
+    even when the system takes a controller's home button: the PS button on the stream's bar, the
+    H key, or PS on the on-screen controller (tap for the control center, hold for the home
+    screen).
   - **Away from home:** Tailscale is built in. Put the PS5 on your tailnet from its card in
     **Connection** and sign in on each device under **Settings › Tailscale**, with no Tailscale
     app needed. A phone that was never at home finds the PS5 on Tailscale by itself; only
@@ -97,7 +105,10 @@
   - **Play Rooms:** open a room for the game you're playing and friends join as Player 2, 3 and
     4, each with their own controller on the PS5. Keep it **Private** (only people you invite),
     **Friends** (people you've played with see it's open) or **Public** (anyone finds it in
-    **Rooms**, in the app and on the website), with an optional password; you still decide who
+    **Rooms**, in the app and [on the website](https://ps5upload.phantomptr.com/rooms/)), with an
+    optional password. Rooms has a Public and a Private tab; a Private or Friends room shows there
+    only as a locked card (the game and the player count). People can also watch a room without
+    taking a seat. You still decide who
     plays, and can remove, block, move or lock. Friends join from a link, a QR code, a short code,
     the Rooms list, **Play again**, or nearby on your Wi-Fi; from any browser (a phone, a TV
     with its remote, Android TV), the PS5Upload app, or their own PS5 with **PS5Upload Play**.
@@ -109,17 +120,19 @@
     them off) and pings per player, and the app asks before anything ends friends' game. Phone
     controllers and watch links work over the internet too. The hub only introduces you: picture,
     sound, chat and voice go straight between you.
-- **PS5Upload Play** (new in 13.0.0): a native app on the PS5. On a friend's PS5 it joins your Play
+- **PS5Upload Play:** a native app on the PS5. On a friend's PS5 it joins your Play
   Room full screen with their own controller (picture, sound, rumble, chat and voice with the
   DualSense mic), several controllers on one PS5 if they like; on your own PS5 it runs your room
   from the couch (who's asking, who's playing, the invite QR code). Install it from ProsperoStore,
   or from PS5Upload (Settings › This PS5, the Play Room screen, or Minion on the PS5), which also
-  updates and removes it. It pairs with PS5Upload by itself when the helper runs.
+  updates and removes it. It pairs with PS5Upload by itself when the helper runs. Each release
+  also has it as a PS5 package (`PS5Upload-Play-FAKE99261-<version>.pkg`) for consoles that install
+  fake packages; ProsperoStore and PS5Upload's own install stay the main way.
   - **Go live** to YouTube, Twitch, Kick, Facebook or any RTMP/SRT server, several at once,
     straight from Play (desktop apps and the web UI), or add the stream to **OBS** for your own
     scenes and overlays.
   - A script or AI agent on the engine's computer can watch and play a running session
-    ([AUTOMATION.md](../AUTOMATION.md)), and drive everything else too ([API and AI agents](#api-and-ai-agents)).
+    ([AUTOMATION.md](AUTOMATION.md)), and drive everything else too ([API and AI agents](#api-and-ai-agents)).
 - **Cheats, fan curve, hardware view,** payload sender with a payload guide and playlists, and
   backport tools. The payload guide links to each project page; add a GitHub, Gitea or Forgejo
   project as your own payload source and the app downloads the file you picked when you ask, shows
@@ -140,9 +153,13 @@
   extracting can **delete the archive as it unpacks** so a game needs about its own size of free
   space; and it installs PS5Upload Play, shows your Play Room and has Thanks & Support.
 - **USB Ethernet adapter (experimental).** Plug a USB 2.5G, 5G or 10G adapter (Realtek RTL8156B,
-  RTL8157, RTL8159) into the PS5 and transfers from your computer go through it when they can,
-  through the PS5's own network otherwise. Not yet tried with an adapter on a PS5: use it at your
-  own risk.
+  RTL8157, RTL8159) into the PS5 and uploads and Stream & install from your computer go through it
+  when they can, through the PS5's own network otherwise. It hasn't been tried with every adapter
+  or PS5: use it at your own risk. A separate **Large packets** switch (off unless you turn it on)
+  uses 9000-byte packets for more speed where your computer's network adapter and the switch
+  between them have jumbo frames turned on; Settings › This PS5 › USB Ethernet adapter has more
+  speed settings to try. Slow uploads in general: see "Why is my upload slow?" in the
+  [FAQ](FAQ.md).
 - **Your PS5s on one page.** **Connection** shows each PS5 as a card: online or not, how this
   device reaches it, its helper and firmware. **Add a PS5** scans your home network and your
   Tailscale network, opens an invite, or takes an address. **Invite a device** gives a new phone
@@ -157,7 +174,7 @@
   **Mesh Drive** keeps a folder the same on all of them, at home on the
   console, with an optional join password and every device's state visible from any of them.
 - **Runs everywhere:** macOS, Windows, Linux, Android (phones, tablets, Android TV and Google TV), iPhone (sideloaded), or any browser through the self-hosted
-  Docker web UI ([compose file](../engine/compose.yaml), see
+  Docker web UI ([compose file](engine/compose.yaml), see
   [Self-hosted engine and web UI](#self-hosted-engine-and-web-ui)). 21 languages.
 
 ## What it doesn't do
@@ -169,9 +186,9 @@
 
 ## A quick look
 
-<img width="1080" alt="Play: a PS5 game streaming in the app, with the stream's controls on the picture." src="../site/assets/shots/play-dark.webp" />
-<img width="1080" alt="Play Room: friends joining a game from a link or a QR code." src="../site/assets/shots/together-net-dark.webp" />
-<img width="1080" alt="Games: a grid of game covers with their sizes and where they are." src="../site/assets/shots/games-dark.webp" />
+<img width="1080" alt="Play: a PS5 game streaming in the app, with the stream's controls on the picture." src="site/assets/shots/play-dark.webp" />
+<img width="1080" alt="Play Room: friends joining a game from a link or a QR code." src="site/assets/shots/together-net-dark.webp" />
+<img width="1080" alt="Games: a grid of game covers with their sizes and where they are." src="site/assets/shots/games-dark.webp" />
 
 ## Install
 
@@ -188,7 +205,8 @@ Pre-built downloads land on the
 | Linux — AppImage (x64 / ARM64) | `PS5Upload-<ver>-linux-{x64,arm64}.AppImage` | The bare AppImage, for AppImage managers (Gear Lever, AppImageLauncher). `chmod +x` and run it. On Wayland with an NVIDIA card it restarts itself once with the system `libwayland-client`, which is what the `.zip`'s `PS5Upload.sh` does. |
 | Linux — NixOS (x64 / ARM64) | no release artifact | Packaged in [NUR](https://github.com/GriefNorth/nur-packages) as `ps5upload` — see **NixOS** below. |
 | Android | `PS5Upload-<ver>-android.apk` (older 32-bit phones: `-android-armv7.apk`) | Enable "install unknown apps" for your browser/file manager, then open the `.apk`. Same interface, mobile-friendly; connects to and manages your PS5 over Wi-Fi. On Android 17, allow local network access ("nearby devices") when asked. |
-| iPhone | `PS5Upload-<ver>-ios-unsigned.ipa` | Sideload with AltStore or Sideloadly and an Apple ID (a free one works; it is re-signed every 7 days). AltStore, SideStore and Feather can also add the source `https://ps5upload.phantomptr.com/altstore.json` and update the app from there (a raw GitHub link doesn't work; see the FAQ). Turn on Developer Mode and trust your Apple ID on the iPhone; see the FAQ. Copy games into the app's folder with the Files app. |
+| iPhone | `PS5Upload-<ver>-ios-unsigned.ipa` | iOS 15 or later; Play needs iOS 16 or later (on iOS 15 it has no sound and controllers may not work). Sideload with AltStore or Sideloadly and an Apple ID (a free one works; it is re-signed every 7 days). AltStore, SideStore and Feather can also add the source `https://ps5upload.phantomptr.com/altstore.json` and update the app from there (a raw GitHub link doesn't work; see the FAQ). Turn on Developer Mode and trust your Apple ID on the iPhone; see the FAQ. Copy games into the app's folder with the Files app. |
+| PS5Upload Play (on the PS5) | `PS5Upload-Play-FAKE99261-<ver>.pkg` | Usually installed from ProsperoStore or from PS5Upload (Settings › This PS5), which also update it. The `.pkg` is for consoles set up to install packages. |
 | Engine only (servers, Docker, advanced) | `ps5upload-engine-<ver>-<system>` | Not the app: the engine on its own, with no window. See [Self-hosted engine and web UI](#self-hosted-engine-and-web-ui). For the app, use the files above. |
 
 ### NixOS
@@ -287,7 +305,7 @@ has blocked this file (os error 4551)":
 - Otherwise you can turn Smart App Control off in **Windows Security** →
   **App & browser control**. Once off, Windows can only turn it back on
   after a reset, so decide first. Or run the Docker version
-  ([engine/README.md](../engine/README.md)) on another computer and use it
+  ([engine/README.md](engine/README.md)) on another computer and use it
   from a browser.
 
 **Linux** — no equivalent warning. Just `chmod +x` and launch.
@@ -308,7 +326,7 @@ has blocked this file (os error 4551)":
   and takes glibc, X11 or Wayland client libraries and FUSE from the host;
   install commands for a stripped-down system on
   Debian/Ubuntu/Fedora/RHEL/Arch are in
-  [the FAQ](../FAQ.md#prerequisites).
+  [the FAQ](FAQ.md#prerequisites).
   **Minimum distro version:** all three Linux artifacts are built against
   **glibc 2.39**, so they need a reasonably recent distro — **Ubuntu
   24.04+, Debian 13+ (trixie), Fedora 40+, RHEL/Rocky/Alma 10+**, or equivalent. (This is a
@@ -405,10 +423,6 @@ client/ (Tauri 2 · React · TypeScript)   Android and iPhone apps · Docker web
   transfer protocol (its own repository, checked out as `third_party/ava1`).
 - **`engine/`**: Rust workspace with the AVA1 client, transfer logic, HTTP API and lab tools.
 - **`client/`**: Tauri 2 desktop app (and the Android, iPhone and web builds), talking to the engine.
-- **`ps4/`**: native C/OpenOrbis Play Together, Remote Play and games-library client for a
-  jailbroken PS4 or PS4 Pro. It is a separate app, not part of the Tauri/engine stack; see
-  [ps4/README.md](../ps4/README.md) and the German
-  [step-by-step guide](../ps4/BENUTZERANLEITUNG.md).
 
 ## Build and test
 
@@ -417,16 +431,14 @@ All workflows go through the root `Makefile` (`make help`).
 | Command | What it does |
 |---|---|
 | `make build` | Payload + engine + client |
-| `make ps4-check` | Check the native PS4 client's external toolchain and libraries |
-| `make ps4-build` | Build the PS4 Play Together / Remote Play PKG/ELF (see [ps4/README.md](../ps4/README.md)) |
 | `make run-client` | Tauri dev app |
-| `make run-engine` | Engine on port 19113 (binds all interfaces; see [SECURITY.md](../SECURITY.md) for who it answers) |
+| `make run-engine` | Engine on port 19113 (binds all interfaces; see [SECURITY.md](SECURITY.md) for who it answers) |
 | `make test-engine` | Rust tests, no PS5 needed |
 | `make test-payload` | Console C code compiled and run on the host |
-| `npm run validate` | The main non-hardware gate; [TESTING.md](../TESTING.md) has what it leaves out |
+| `npm run validate` | The main non-hardware gate; [TESTING.md](TESTING.md) has what it leaves out |
 | `make dist` | Tauri bundle |
 
-See [`TESTING.md`](../TESTING.md) for the full workflow, and [`CONTRIBUTING.md`](../CONTRIBUTING.md).
+See [`TESTING.md`](TESTING.md) for the full workflow, and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Tech stack
 
@@ -440,9 +452,10 @@ See [`TESTING.md`](../TESTING.md) for the full workflow, and [`CONTRIBUTING.md`]
 - **Desktop:** macOS, Linux and Windows, x64 and arm64.
 - **Android:** the `.apk` from Releases.
 - **iPhone:** the unsigned `.ipa` from Releases, sideloaded with AltStore or Sideloadly (see the
-  FAQ). New and not yet widely tested.
-- **Web UI:** the self-hosted Docker image, in any browser on your LAN (see below). Play in a
-  browser needs an `https://` page, so over plain `http://` play with an app instead.
+  FAQ). iOS 15 or later; Play needs iOS 16 or later. New and not yet widely tested.
+- **Web UI:** the self-hosted Docker image, in any browser on your LAN (see below). Play,
+  controllers and the microphone in a browser need an `https://` page: open
+  `https://<its IP>:19114/` (the engine's own certificate; the browser warns once, see the FAQ).
 - **PS5 firmware:** 1.00 through 14.10 on every model; one payload binary for all. Tested on
   5.10, 9.60 and 13.60 (14.00 and 14.10 are new in SDK v0.45 and not tested yet). In practice the limit is your jailbreak's ELF loader on port 9021.
 
@@ -457,7 +470,7 @@ with **Settings → Engine URL**.
 - Images: `ghcr.io/phantomptr/ps5upload-engine-webui` (full web UI) and
   `ghcr.io/phantomptr/ps5upload-engine` (engine only). Every release tag pushes `:<version>`;
   `:latest` and `:<major.minor>` move only when a pre-release is promoted to a release.
-- Start from [`engine/compose.yaml`](../engine/compose.yaml). It uses host networking (stream
+- Start from [`engine/compose.yaml`](engine/compose.yaml). It uses host networking (stream
   installs need the PS5 to reach the engine). `PS5UPLOAD_ALLOW_IP` (who may use the page) is required
   for a web UI used from other devices on the LAN; without it every browser but the host's own gets
   a `403`. `PS5_ADDR` (the console) is listed for the first browser, so it need not be typed in again.
@@ -471,11 +484,11 @@ with **Settings → Engine URL**.
   LAN, never on the internet.
 - For a dedicated reverse-proxy hostname, leave `PS5UPLOAD_BASE_URL` unset. It is a **path prefix**,
   not a full URL, and the web page is built with it, so a prefix needs its own image build. The
-  variables a self-hoster may need are in [engine/README.md](../engine/README.md#environment-variables). See [reverse-proxy setup](../REVERSE_PROXY.md) for nginx,
+  variables a self-hoster may need are in [engine/README.md](engine/README.md#environment-variables). See [reverse-proxy setup](REVERSE_PROXY.md) for nginx,
   proxy authentication, Docker bridge networking, and sub-path hosting.
 - **Play Rooms through your own name:** the engine can run the invite hub and guest pages
   itself, published on their own port while the engine stays on the LAN. See
-  [SELF_HOSTING.md](../SELF_HOSTING.md).
+  [SELF_HOSTING.md](SELF_HOSTING.md).
 - **Scripting it:** see [API and AI agents](#api-and-ai-agents) below. [ps5upctl](https://github.com/yuanzhengze/ps5upctl)
   is a community command-line client for the engine API (unofficial; the API can change between
   versions).
@@ -485,12 +498,12 @@ with **Settings → Engine URL**.
 Everything the app does with a console also works from a script or an AI agent, with nothing extra
 to install. The engine, in the desktop app or the Docker image, serves all of this itself:
 
-- **[HTTP API](../API.md):** `http://127.0.0.1:19113`, described route by route at `GET /api/openapi.json`
+- **[HTTP API](API.md):** `http://127.0.0.1:19113`, described route by route at `GET /api/openapi.json`
   (OpenAPI 3.1). The guide covers who it answers, errors, long calls and events.
-- **[MCP server](../MCP.md):** `http://127.0.0.1:19113/mcp`, for Claude, Cursor, Codex, Gemini CLI and
+- **[MCP server](MCP.md):** `http://127.0.0.1:19113/mcp`, for Claude, Cursor, Codex, Gemini CLI and
   other MCP clients: more than 120 tools, including a generic one for any route.
   `claude mcp add --transport http ps5upload http://127.0.0.1:19113/mcp` and you're connected.
-- **[Remote Play automation](../AUTOMATION.md):** watch and play a session from a script, without taking
+- **[Remote Play automation](AUTOMATION.md):** watch and play a session from a script, without taking
   it over.
 
 There is no password, by design: it answers only the engine's own computer unless you open it with
@@ -501,14 +514,14 @@ it to look.
 ## FAQ
 
 Common questions (connection problems, install errors, USB drives, firmware) are in
-[`FAQ.md`](../FAQ.md), also available inside the app.
+[`FAQ.md`](FAQ.md), also available inside the app.
 
 ## Contributing
 
 - Report bugs:
   [GitHub Issues](https://github.com/phantomptr/ps5upload/issues)
-- Pull requests welcome. Read [`CONTRIBUTING.md`](../CONTRIBUTING.md) and run the checks in
-  [`TESTING.md`](../TESTING.md) before opening.
+- Pull requests welcome. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and run the checks in
+  [`TESTING.md`](TESTING.md) before opening.
 
 ## How this project is built
 
@@ -520,7 +533,7 @@ requests and enhancements are usually turned around in days, not months.
 The trade-off is that the code has not had the slow, line-by-line human
 review a hand-written project of this size would get. Every release is
 tested on hardware, but you should expect rough edges, read the
-[disclaimer](../DISCLAIMER.md), keep backups of anything you care about on
+[disclaimer](DISCLAIMER.md), keep backups of anything you care about on
 the console, and use the tool at your own discretion.
 
 ## Disclaimer
@@ -536,7 +549,7 @@ the console, and use the tool at your own discretion.
 > including but not limited to warranties of merchantability, fitness
 > for a particular purpose, and non-infringement.
 
-**➡ Full terms: [DISCLAIMER.md](../DISCLAIMER.md).** By downloading,
+**➡ Full terms: [DISCLAIMER.md](DISCLAIMER.md).** By downloading,
 building, installing, or using this software you accept them in full.
 If you do not agree, do not use it.
 
@@ -601,8 +614,8 @@ acknowledge and accept that:
   internet: it sees their network addresses and a listed room's card,
   keeps them in memory only for as long as needed, logs no addresses or
   names, and never carries chat, voice or video. Details:
-  [DISCLAIMER.md § 9](../DISCLAIMER.md#9-privacy) and the
-  [hub's privacy notes](../engine/crates/ps5upload-hub/PROTOCOL.md#privacy).
+  [DISCLAIMER.md § 9](DISCLAIMER.md#9-privacy) and the
+  [hub's privacy notes](engine/crates/ps5upload-hub/PROTOCOL.md#privacy).
 - **Experimental features** (such as the USB Ethernet adapter) are barely
   tested and may not work. Use them at your own risk.
 - **Other people's tools and services.** Payloads, cheats, artwork and
@@ -612,9 +625,9 @@ acknowledge and accept that:
   unlocks nothing, creates no obligation and isn't refundable.
 - **Contact.** Legal questions and copyright or takedown requests:
   phantomptr@gmail.com or a [GitHub issue](https://github.com/phantomptr/ps5upload/issues).
-  Security problems: [SECURITY.md](../SECURITY.md).
+  Security problems: [SECURITY.md](SECURITY.md).
 
-This section and [DISCLAIMER.md](../DISCLAIMER.md) are a plain-language
+This section and [DISCLAIMER.md](DISCLAIMER.md) are a plain-language
 summary, not legal advice.
 
 If any of the above is not acceptable to you, do not use this
@@ -629,17 +642,17 @@ adapted file by file), **library** (a dependency the build pulls in), **fetched 
 **reference** (read to learn how something works; no code taken).
 
 **Included code:**
-* [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk) (John Törnblom) — builds every payload; its startup code is in [`payload/third_party/sdk-crt`](../payload/third_party/sdk-crt) with one fix so payloads start on firmware where two kernel lookups fail (FW 5.50)
-* [elfldr](https://github.com/ps5-payload-dev/elfldr) (John Törnblom) — the ELF loader, in [`third_party/elfldr`](../third_party/elfldr) with a fix for a loader that hangs on a silent client; the app sends this build to the console
+* [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk) (John Törnblom) — builds every payload; its startup code is in [`payload/third_party/sdk-crt`](payload/third_party/sdk-crt) with one fix so payloads start on firmware where two kernel lookups fail (FW 5.50)
+* [elfldr](https://github.com/ps5-payload-dev/elfldr) (John Törnblom) — the ELF loader, in [`third_party/elfldr`](third_party/elfldr) with a fix for a loader that hangs on a silent client; the app sends this build to the console
 * [PS5 Dump Forge](https://github.com/quer3q/ps5-dump-forge) (quer3q) — the zstd asset pack writer and reader (`engine/crates/ps5-dump-forge-zstd`), the UFS2 (`.ffpkg`) and PFS (`.ffpfs`) image writers and the streaming `.ffpfsc` container, in `engine/crates/ps5-dump-forge-ufs2` and `-pfs`; quer3q also contributed reader and safety fixes to the package crates, the fake-signing of unsigned executables and the reading of more package layouts (ported from Forge), and the ideas behind hash-checked images and spare space for read-write mounts
-* [Monocypher](https://github.com/LoupVaillant/Monocypher) (Loup Vaillant et al.) and [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) — AVA1's cryptography and file verification on the console, in [`third_party/ava1/c/third_party`](../third_party/ava1/c/third_party)
-* [SQLite](https://sqlite.org/) — reading the console's app database, in [`payload/third_party/sqlite3`](../payload/third_party/sqlite3)
-* [tiny-AES-c](https://github.com/kokke/tiny-AES-c) (kokke) — MC4 cheat decryption, in [`payload/third_party/tiny_aes`](../payload/third_party/tiny_aes)
-* [libsmb2](https://github.com/sahlberg/libsmb2) (Ronnie Sahlberg) — network shares on the console's own Files page, in [`payload/third_party/libsmb2`](../payload/third_party/libsmb2), built into a separate on-demand daemon (`payload/smb/`), never into the helper
-* [7-Zip](https://7-zip.org) (Igor Pavlov) — the decoders of the on-console archive extractor, in [`payload/third_party/7zip`](../payload/third_party/7zip) (no RAR code), built into a separate on-demand payload (`payload/extractor/`)
-* [libarchive](https://github.com/libarchive/libarchive) — that extractor's RAR and RAR5 readers, in [`payload/third_party/libarchive`](../payload/third_party/libarchive)
-* [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) — `.7z` extraction, in [`third_party/sevenz-rust2`](../third_party/sevenz-rust2) with a fix for archives over 4 GiB on 32-bit Android
-* [unrar](https://crates.io/crates/unrar) — the Rust wrapper for `.rar` extraction, in [`third_party/unrar`](../third_party/unrar) with a fix for an out-of-bounds read on multi-volume archives (see the UnRAR library entry below)
+* [Monocypher](https://github.com/LoupVaillant/Monocypher) (Loup Vaillant et al.) and [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) — AVA1's cryptography and file verification on the console, in [`third_party/ava1/c/third_party`](third_party/ava1/c/third_party)
+* [SQLite](https://sqlite.org/) — reading the console's app database, in [`payload/third_party/sqlite3`](payload/third_party/sqlite3)
+* [tiny-AES-c](https://github.com/kokke/tiny-AES-c) (kokke) — MC4 cheat decryption, in [`payload/third_party/tiny_aes`](payload/third_party/tiny_aes)
+* [libsmb2](https://github.com/sahlberg/libsmb2) (Ronnie Sahlberg) — network shares on the console's own Files page, in [`payload/third_party/libsmb2`](payload/third_party/libsmb2), built into a separate on-demand daemon (`payload/smb/`), never into the helper
+* [7-Zip](https://7-zip.org) (Igor Pavlov) — the decoders of the on-console archive extractor, in [`payload/third_party/7zip`](payload/third_party/7zip) (no RAR code), built into a separate on-demand payload (`payload/extractor/`)
+* [libarchive](https://github.com/libarchive/libarchive) — that extractor's RAR and RAR5 readers, in [`payload/third_party/libarchive`](payload/third_party/libarchive)
+* [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) — `.7z` extraction, in [`third_party/sevenz-rust2`](third_party/sevenz-rust2) with a fix for archives over 4 GiB on 32-bit Android
+* [unrar](https://crates.io/crates/unrar) — the Rust wrapper for `.rar` extraction, in [`third_party/unrar`](third_party/unrar) with a fix for an out-of-bounds read on multi-volume archives (see the UnRAR library entry below)
 * Brad Conte's [crypto-algorithms](https://github.com/B-Con/crypto-algorithms) SHA-256 — in `payload/src/app_dump_sha256.c`, as ps5-app-dumper carries it
 * FreeBSD `newfs` — portions of its cylinder-group arithmetic, in `engine/crates/ps5-dump-forge-ufs2/src/geom.rs`
 * [Noto Sans](https://fonts.google.com/noto) (Google, Adobe) — font subsets in `client/src/assets/fonts`
@@ -655,10 +668,11 @@ adapted file by file), **library** (a dependency the build pulls in), **fetched 
 * [ampr_emu](https://github.com/drakmor/ampr_emu) (drakmor) — the LZ4 asset packer is a Rust port of its `ampr_pack.py`, and "Measure how it plays" of `ampr_pack_profile.py`; the index writer follows the format `build_ampr_index.py` writes
 * [playactor](https://github.com/dhleong/playactor) (Daniel Leong) — Remote Play registration (with its key tables) and the control session that wakes a console and signs its user in, ported to Rust in `engine/crates/ps5upload-core/src/rp_regist*.rs` and `rp_session.rs`
 * [ProsperoSunshine](https://github.com/Darkatek7/ProsperoSunshine) (Darkatek7, from ps5-mcp's RemoteEye) — the `/dev/hid` requests that make Play Rooms' virtual controllers (add, insert, delete, output, and the state block layout), written anew in `payload/src/vpad.c` (GPL-3.0-only, as its source)
-* [tom-ps5-usbnet](https://github.com/wujiezero/tom-ps5-usbnet) (wujiezero) — the user-space driver for USB 2.5G/5G/10G Ethernet adapters (Realtek RTL8156B/8157/8159, after Linux's `r8152`), its lwIP setup and connection joining, adapted file by file into the experimental adapter daemon `payload/usbnet/` (GPL-3.0-or-later; [NOTICE](../payload/usbnet/NOTICE.md))
-* [chiaki-ng](https://github.com/chiaki-ng/chiaki-ng) (Streetpea and the Chiaki authors) — Remote Play streaming: its session, control, Takion, crypto, FEC, video and audio receiving code, ported to Rust in `engine/crates/ps5upload-core/src/rp_stream/`; the native PS4 client in `ps4/` links libchiaki-ng directly.
-* [Tailscale](https://github.com/tailscale/tailscale) (Tailscale Inc & contributors, BSD-3-Clause) and [wireguard-go](https://git.zx2c4.com/wireguard-go) (WireGuard LLC, MIT) — the tailnet core in `tailnet/` (its Noise IK client, control, netmap, DERP, disco and WireGuard handshake) ports their protocol code to C; no Go code is linked ([tailnet/NOTICE](../tailnet/NOTICE))
-* PS5Term (its native app boilerplate is by BlackBearReloaded; GPL-3.0-or-later) — PS5Upload Play's native app boilerplate, toolchain and clean-room libc, its tiled framebuffer and pad structures, and its font, asset and translation tools, adapted in `apps/play/` ([apps/play/NOTICE.md](../apps/play/NOTICE.md))
+* [ps5-restart-dashboard](https://github.com/gangouskhan/ps5-restart-dashboard) (gangouskhan) — "Restart home screen": its way of restarting the home screen (find the one home screen process in the process table, keep its pid and start time, ask it to quit, and end it only when it is still that same process), written anew in `payload/src/home_restart.c` with the helper's own locks and refusals (GPL-3.0-or-later, as its source files say)
+* [tom-ps5-usbnet](https://github.com/wujiezero/tom-ps5-usbnet) (wujiezero) — the user-space driver for USB 2.5G/5G/10G Ethernet adapters (Realtek RTL8156B/8157/8159, after Linux's `r8152`), its lwIP setup and connection joining, adapted file by file into the experimental adapter daemon `payload/usbnet/` (GPL-3.0-or-later; [NOTICE](payload/usbnet/NOTICE.md))
+* [chiaki-ng](https://github.com/chiaki-ng/chiaki-ng) (Streetpea and the Chiaki authors) — Remote Play streaming: its session, control, Takion, crypto, FEC, video and audio receiving code, ported to Rust in `engine/crates/ps5upload-core/src/rp_stream/`
+* [Tailscale](https://github.com/tailscale/tailscale) (Tailscale Inc & contributors, BSD-3-Clause) and [wireguard-go](https://git.zx2c4.com/wireguard-go) (WireGuard LLC, MIT) — the tailnet core in `tailnet/` (its Noise IK client, control, netmap, DERP, disco and WireGuard handshake) ports their protocol code to C; no Go code is linked ([tailnet/NOTICE](tailnet/NOTICE))
+* PS5Term (its native app boilerplate is by BlackBearReloaded; GPL-3.0-or-later) — PS5Upload Play's native app boilerplate, toolchain and clean-room libc, its tiled framebuffer and pad structures, and its font, asset and translation tools, adapted in `apps/play/` ([apps/play/NOTICE.md](apps/play/NOTICE.md))
 
 **Libraries:**
 * Desktop client: [Tauri](https://tauri.app/), [React](https://react.dev/), [react-router](https://reactrouter.com/), [Zustand](https://github.com/pmndrs/zustand), [lucide-react](https://lucide.dev/) icons, built with [Vite](https://vitejs.dev/) and [Tailwind CSS](https://tailwindcss.com/)
@@ -688,9 +702,10 @@ adapted file by file), **library** (a dependency the build pulls in), **fetched 
 * [TMDB](https://www.themoviedb.org/) — cover art in earlier versions (no longer used)
 * The PS5 [VLC port](https://github.com/ZiZc3/VLC) (GPL-2.0-or-later) — the libSceVideodec2 structure layouts and call order PS5Upload Play's decoder follows
 * [shadPS4](https://github.com/shadps4-emu/shadPS4) (GPL-2.0-or-later), renan-marcel's PS5_PayloadSDK pull request #1 and ThatRetiredDude's TokenStation5 pull request #19 — the libSceAudioIn call signatures behind PS5Upload Play's microphone (no code copied)
+* [BlurHash](https://github.com/woltapp/blurhash) (Wolt) and [ThumbHash](https://github.com/evanw/thumbhash) (Evan Wallace) — the idea behind the blurred game covers on Play Rooms cards: a picture described by its average colour and a few low-frequency cosine components, luminance apart from colour, in a couple of dozen bytes. Our code's layout, integer encoder and decoder are written anew (`engine/crates/ps5upload-engine/src/room_art.rs`, `client/src/lib/room/roomArt.ts`); no code taken, and the codes are not compatible with either
 * [ProsperoStore](https://github.com/darkxex/ProsperoStore) (darkxex) — how it installs a homebrew app, which PS5Upload follows so either one can update or remove the other's copy of PS5Upload Play
 
-License texts and the notices these projects require are in [`LICENSES/`](../LICENSES/).
+License texts and the notices these projects require are in [`LICENSES/`](LICENSES/).
 
 ## Thanks
 
@@ -712,7 +727,7 @@ lives alongside deserve the same thanks. **Please support them too.**
 ## License
 
 GNU General Public License v3.0 (GPLv3).
-Free to use, free to modify. See [`LICENSE`](../LICENSE).
+Free to use, free to modify. See [`LICENSE`](LICENSE).
 
 **`.rar` support / UnRAR:** the desktop and Docker builds ship the UnRAR source
 compiled into a separate program, `ps5upload-unrar`, that contains only
@@ -720,14 +735,14 @@ ps5upload's own code and UnRAR (used only to *extract* RAR — never to compress
 build a RAR-compatible archiver). The engine starts it and talks to it over pipes;
 it does not link UnRAR. A GPLv3 §7 exception covers combining ps5upload's code
 with UnRAR in that program, and UnRAR's own license is reproduced as required. See
-[`LICENSES/UnRAR-exception.md`](../LICENSES/UnRAR-exception.md) and
-[`LICENSES/UnRAR-license.txt`](../LICENSES/UnRAR-license.txt).
+[`LICENSES/UnRAR-exception.md`](LICENSES/UnRAR-exception.md) and
+[`LICENSES/UnRAR-license.txt`](LICENSES/UnRAR-license.txt).
 
 **Remote Play streaming:** the code ported from chiaki-ng
 (`engine/crates/ps5upload-core/src/rp_stream/`) is under the GNU Affero General Public License
-v3.0, which GPLv3 §13 allows combining with; see [`LICENSES/AGPL-3.0.txt`](../LICENSES/AGPL-3.0.txt).
+v3.0, which GPLv3 §13 allows combining with; see [`LICENSES/AGPL-3.0.txt`](LICENSES/AGPL-3.0.txt).
 
-Included third-party code keeps its own license, next to the code or in [`LICENSES/`](../LICENSES/);
+Included third-party code keeps its own license, next to the code or in [`LICENSES/`](LICENSES/);
 see [Credits](#credits).
 
 **Source code.** Every release's complete source (the apps, the engine and its Docker images,
@@ -775,7 +790,7 @@ Thank you to everyone who has supported PS5Upload. Every coffee keeps it going. 
 the website list you too, under Thanks & Support.)
 
 <!-- supporters:start (scripts/supporters.mjs) -->
-Sponge Bob · BigPapii420 · clincher · Heng · Ice · Marv530e · mikekay1 · San · Dennis · gabuscus · Slappula · b1ackcoffee · Bud · DM · drsam · f0d · GorFMan · Jasx316 · Joe Szymkowicz · John Malpas · Khairul Hazziq Zufar Che Zulkifly · kheops · LEO · Lucky · MagneTo · Peejay571 · PS5FOREVA · Ronnie K. · The One Piece Is Real · Mohd Rahimi Samsuddin · B3aver08 · Beetle · David Rabilero · Florian · Gr33k420 · hernanr1993 · JB · Joey Lam · kuttenkop de kutjelikker · Mehmet · Niko · Ry · StrijderNL · thanks · TOPMUSICMAN8 · Ferko · GerardoPTC · AciDFliX · Angry Cj · Bakasur · giorgen71 · Griffdaddy · K3n1ch1V · here · Kornakkel · Marc · Mayankk! · Pedro Madureira · reo · Rubén · Snowcone Wizard · Turcan Vadim · Zeiko
+Sponge Bob · Niftyas · BigPapii420 · clincher · Heng · Ice · Marv530e · mikekay1 · San · aazzawe · TheOnlyDRAGooN (z3rounit) · Dennis · gabuscus · Slappula · b1ackcoffee · Bud · DM · drsam · f0d · GorFMan · Jasx316 · Joe Szymkowicz · John Malpas · Khairul Hazziq Zufar Che Zulkifly · kheops · LEO · Lucky · MagneTo · Peejay571 · PS5FOREVA · Ronnie K. · The One Piece Is Real · Mohd Rahimi Samsuddin · KreeD · Moleculdoooo · SailorJill · Waleed · B3aver08 · Beetle · David Rabilero · Florian · Gr33k420 · hernanr1993 · JB · Joey Lam · kuttenkop de kutjelikker · Mehmet · Niko · Ry · StrijderNL · thanks · TOPMUSICMAN8 · Ferko · GerardoPTC · AciDFliX · Angry Cj · Bakasur · giorgen71 · Griffdaddy · K3n1ch1V · here · Kornakkel · Marc · Mayankk! · Pedro Madureira · reo · Rubén · Snowcone Wizard · Turcan Vadim · Zeiko · Christian · peter
 
 …and 11 anonymous supporters. Thank you all! 💛
 

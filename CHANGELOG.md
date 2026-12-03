@@ -3,20 +3,22 @@
 Play Together for PS4 and PS4 Pro. The detailed console changelog is in
 [ps4/CHANGELOG.md](ps4/CHANGELOG.md).
 
-## Unreleased
-
-- Licence and credits are now consistent: the host components are
-  GPL-3.0-or-later, and the native PS4 client is AGPL-3.0 because it links
-  libchiaki-ng.
-- The legal notice, licence overview and source links use the Play Together
-  name and the current repository.
-
 ## 0.5.0
 
+- Host components synchronised with upstream v13.0.22 (engine 13.0.21): the
+  join signal, relay and bridge routes, the rooms page with private-room cards,
+  the controller, DualSense light-bar and mouse fixes, the Tailscale failover,
+  the faster USB-adapter uploads with read-back checks, the screenshot/clip
+  downloads and the PS5 Play package handling are included. The existing
+  `/api/join/ws` path stays available, so the PS4 client joins the current host
+  without a protocol change.
 - Internet join over TLS: `https://` and `wss://` addresses, port 443,
   certificate verification against the bundled CA store, SNI and prefixed
   reverse-proxy paths are supported. The client derives `/api/join/ws` from a
   host or join link automatically.
+- Join addresses may be IPv4, IPv6 or DNS names. IPv6 literals use the usual
+  bracket form, for example `[2001:db8::1]:19113`, and the client tries every
+  address the resolver returns.
 - Hardware HEVC: libSceVideodec2 is initialised for HEVC Main with the required
   extra configuration, 64-pixel alignment and a six-frame DPB. The hello
   advertises `caps.hevc` only after a real decoder probe succeeds; FFmpeg
@@ -25,7 +27,12 @@ Play Together for PS4 and PS4 Pro. The detailed console changelog is in
   camera and shows a live preview. Without a camera, `playtogether-join.png`
   (or `.jpg`/`.bmp`) on a USB stick is decoded instead.
 - New join setup with five rows, QR status and clearer internet guidance.
-- Version 0.5.0, package version 01.08.
+- Licence and credits are now consistent: the host components are
+  GPL-3.0-or-later, and the native PS4 client is AGPL-3.0 because it links
+  libchiaki-ng. The legal notice, licence overview and source links use the
+  Play Together name and the current repository.
+- Version 0.5.0, package version 01.08. Host components remain at upstream
+  version 13.0.21.
 
 ## 0.4.4
 

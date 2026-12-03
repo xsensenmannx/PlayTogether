@@ -1,6 +1,6 @@
 import { writeClipboard } from "../../lib/clipboard";
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Gamepad2, RefreshCw, Share2, Smartphone, Users, X } from "lucide-react";
+import { BadgeCheck, Check, Copy, Gamepad2, RefreshCw, Share2, Smartphone, TriangleAlert, UserPlus, Users, X } from "lucide-react";
 
 import { Button, Callout, Toggle } from "../../components";
 import { SendHelperButton } from "../../components/SendHelperButton";
@@ -23,26 +23,32 @@ import {
   shareOf,
   slowFriend,
   streamSeatFriend,
+  viewersIn,
   type CodecWarning,
   type JoinAsk,
   type JoinGuest,
   type JoinHostState,
+  type JoinViewer,
   type NetPeer,
 } from "./playTogetherState";
 import { InternetHint, netInviteNote, NetworkChoice, routerNote, saveNetwork, savedNetwork, splitByNetwork, urlHost, type NetworkKind } from "./NetworkChoice";
 import { clock } from "../../lib/clockText";
 import { tierLabel } from "../../join/routeTier";
+import { hostWhyText } from "../../lib/room/netWhyText";
 import { PingBars } from "../../components/PingBars";
 import { RoomChatBox, type ChatBoxLine } from "../../components/RoomChatBox";
-import { peopleIn, roomApi } from "../../lib/room/room";
+import { askTrust, peopleIn, roomApi } from "../../lib/room/room";
 import { useLangStore } from "../../state/lang";
 import { PlayerMenu } from "./PlayRoom/PlayerMenu";
 import { PlayAppPairing } from "./PlayAppPairing";
+import { hostNotLocalText } from "../../lib/hostRefusalText";
 import { RoomHeader } from "./PlayRoom/RoomHeader";
 import { HostVoice } from "./PlayRoom/HostVoice";
 import { useRoomNotice } from "./PlayRoom/RoomNotice";
 import { RoomSettings, viaText } from "./PlayRoom/RoomSettings";
-import { useRoomActions, type RoomActions } from "./PlayRoom/useRoomActions";
+import { refusalText, useRoomActions, type RoomActions } from "./PlayRoom/useRoomActions";
+import { pushNotification } from "../../state/notifications";
+import { ViewersGroup, ViewersTrustNote } from "./PlayRoom/Viewers";
 
 type Tr = ReturnType<typeof useTr>;
 
@@ -253,10 +259,21 @@ function PlayerCard({
               </span>
             )}
           </div>
-          {guest.room.source && guest.room.source !== "invite" && (
-            <p className="text-xs text-[var(--color-muted)]" data-testid="pt-player-source" data-source={guest.room.source}>
-              {viaText(tr, guest.room.source)}
+          {/* "Played with you before" only with the engine's proof (their friend pass); "Friends"
+              and "played before" as mere words of their app are not repeated here. */}
+          {guest.room.friend ? (
+            <p className="text-xs text-[var(--color-muted)]" data-testid="pt-player-friend">
+              {tr("room_ask_friend", undefined, "Played with you before")}
             </p>
+          ) : (
+            guest.room.source &&
+            guest.room.source !== "invite" &&
+            guest.room.source !== "friends" &&
+            guest.room.source !== "again" && (
+              <p className="text-xs text-[var(--color-muted)]" data-testid="pt-player-source" data-source={guest.room.source}>
+                {viaText(tr, guest.room.source)}
+              </p>
+            )
           )}
           {onSeat && (
             <p className="text-xs text-[var(--color-muted)]" data-testid="pt-player-stream-seat">
@@ -516,6 +533,12 @@ export function PlayTogetherPanel({
   // service is down); or the settings keep invites on the Wi-Fi.
   const wifiWhy = !onNet && netOffered && invite ? (anywhere ? (one?.why === "offline" ? "offline" : null) : "setting") : null;
   const peers = netPeersView(state.netPeers, dismissed);
+  // Players with the host (the room's size counts them too).
+  const roomSize = state.room.known ? state.room.size : 1 + state.settings.maxPlayers;
+  // A viewer's place is free (never with an engine from before viewers).
+  const watchPlace = state.room.viewersMax != null && viewersIn(state).length < state.room.viewersMax;
+  // Why the last friend could not connect, when the engine could tell.
+  const failedWhy = hostWhyText(tr, [...peers.failed].reverse().find((p) => p.reason && p.reason !== "unknown")?.reason ?? null);
   const slow = slowFriend(state);
   // A guest whose connection has stayed under the stream's rate: a lower rate that fits everyone,
   // offered once per guest (never applied on its own: every guest shares the PS5's one stream).
@@ -606,11 +629,7 @@ export function PlayTogetherPanel({
       {failed && (
         <p className="text-sm text-[var(--color-warn)] [overflow-wrap:anywhere]" data-testid="pt-failed">
           {why === "host_not_local"
-            ? tr(
-                "pt_host_not_local",
-                undefined,
-                "A reverse proxy on the engine's computer is in the way. On the engine, set PS5UPLOAD_ALLOW_HOST to this page's name, and PS5UPLOAD_TRUSTED_PROXY to the proxy's address.",
-              )
+            ? hostNotLocalText(tr)
             : tr("pt_unavailable", undefined, "Your Play Room could not start. Check that the engine is up to date.")}
           {why && why !== "host_not_local" ? ` (${why})` : ""}
         </p>
@@ -779,6 +798,7 @@ export function PlayTogetherPanel({
                 {state.asks.map((a) => (
                   <li key={a.id} className="flex flex-wrap items-center gap-2 text-sm" data-testid="pt-ask-row">
                     <span className="min-w-0 flex-1 truncate font-medium">{friendName(tr, a.name)}</span>
+                    <AskWhat ask={a} />
                     <AskFacts ask={a} />
                     {a.onPs5 && (
                       <span className="rounded-full bg-[var(--color-accent-soft)] px-2 py-0.5 text-xs font-medium" data-testid="pt-ask-ps5">
@@ -795,18 +815,24 @@ export function PlayTogetherPanel({
                         {tr("room_ask_own", undefined, "Your device")}
                       </span>
                     )}
-                    {a.room?.own && (
+                    {a.room?.own && askSeat(a) && (
                       <Button size="sm" variant="primary" onClick={() => void actions.itsMe(a.id)} data-testid="pt-ask-its-me">
                         {tr("room_its_me", undefined, "It's me (Player 1)")}
                       </Button>
                     )}
-                    {a.room?.group && a.room.group > 1 ? (
+                    {a.room?.group && a.room.group > 1 && askSeat(a) ? (
                       <Button size="sm" variant="primary" onClick={() => void actions.allowGroup(a.id)} data-testid="pt-ask-allow-group">
                         {tr("room_let_all_in", undefined, "Let all from that PS5 in")}
                       </Button>
                     ) : (
                       <Button size="sm" variant="primary" onClick={() => void joinApi.decide(addr, a.id, true)} data-testid="pt-ask-allow">
                         {tr("room_let_in", undefined, "Let in")}
+                      </Button>
+                    )}
+                    {a.room?.canWatch && watchPlace && (
+                      // They asked to play: a viewer's place instead (no seat, no controller).
+                      <Button size="sm" variant="secondary" onClick={() => void actions.letWatch(a.id)} data-testid="pt-ask-let-watch">
+                        {tr("room_let_watch", undefined, "Let them watch")}
                       </Button>
                     )}
                     <Button size="sm" variant="ghost" onClick={() => void joinApi.decide(addr, a.id, false)} data-testid="pt-ask-deny">
@@ -816,8 +842,9 @@ export function PlayTogetherPanel({
                 ))}
               </ul>
             )}
-            {state.asks.length > 0 && state.seatNext && <SeatNextNote name={friendName(tr, state.asks[0].name)} />}
-            {state.asks.length > 0 && !state.seatNext && state.nextProfile && (
+            <ViewersTrustNote when={state.asks.some((a) => a.room?.role === "viewer" || (a.room?.canWatch && watchPlace))} testId="pt-ask-viewers-trust" />
+            {state.asks.length > 0 && askSeat(state.asks[0]) && state.seatNext && <SeatNextNote name={friendName(tr, state.asks[0].name)} />}
+            {state.asks.length > 0 && askSeat(state.asks[0]) && !state.seatNext && state.nextProfile && (
               <ProfileNextNote name={friendName(tr, state.asks[0].name)} profile={state.nextProfile.name} />
             )}
           </Step>
@@ -842,6 +869,11 @@ export function PlayTogetherPanel({
       )}
 
       {helperOk && !failed && (
+        <h3 className="text-sm font-semibold" data-testid="pt-players-title">
+          {tr("room_players_count", { n: 1 + friendsIn(state).length, max: roomSize }, `Players (${1 + friendsIn(state).length} of ${roomSize})`)}
+        </h3>
+      )}
+      {helperOk && !failed && (
         <ul className="flex flex-wrap gap-2" data-testid="pt-players">
           {playerSlots(state).map(({ player, guest }) => (
             <PlayerCard
@@ -850,7 +882,8 @@ export function PlayTogetherPanel({
               guest={guest}
               actions={actions}
               menu={{
-                size: state.room.known ? state.room.size : 1 + state.settings.maxPlayers,
+                size: roomSize,
+                viewerPlace: watchPlace,
                 taken: friendsIn(state).map((g) => g.player),
                 streamSeatAllowed: state.settings.streamSeat,
                 pictureHere,
@@ -861,6 +894,8 @@ export function PlayTogetherPanel({
           ))}
         </ul>
       )}
+
+      {helperOk && !failed && <ViewersGroup state={state} actions={actions} />}
 
       {helperOk && !failed && state.room.known && <HostVoice voiceMode={state.room.voice} ensureNotice={() => notice.ask("voice")} />}
 
@@ -897,6 +932,11 @@ export function PlayTogetherPanel({
         >
           <span className="flex-1">
             {tr("pt_net_peer_failed", undefined, "Couldn't connect from their network")}
+            {failedWhy && (
+              <span className="mt-0.5 block" data-testid="pt-net-peer-failed-why">
+                {failedWhy}
+              </span>
+            )}
             <span className="mt-0.5 block text-[var(--color-muted)]" data-testid="pt-net-peer-failed-hint">
               {tr(
                 "pt_net_peer_failed_hint",
@@ -1040,6 +1080,89 @@ export function hostChatLines(state: JoinHostState): ChatBoxLine[] {
   return state.room.chatLog.map((l) => ({ n: l.n, from: l.from, mine: l.host, quick: l.quick, text: l.text, times: l.x }));
 }
 
+/**
+ * Who is asking, as far as it can be known. "Played with you before" shows only when their
+ * device proved it with the friend pass this computer gave it (the engine checks; a name, a tag
+ * or a word in the ask never counts), with when they last played and what. A name like a
+ * friend's without that proof is pointed out; anyone else who found the room by themselves
+ * (Rooms, Friends, Nearby) is "New here". An invite the host handed out, the host's own device
+ * and another controller of a PS5 already in get no note.
+ */
+export function AskTrustChip({ ask, onDark = false }: { ask: JoinAsk; onDark?: boolean }) {
+  const tr = useTr();
+  const t = askTrust(ask.room);
+  if (!t) return null;
+  const base = "inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium";
+  if (t.kind === "friend") {
+    const when = t.proof.lastUnix ? new Date(t.proof.lastUnix * 1000).toLocaleDateString() : null;
+    const more = [when, t.proof.game].filter(Boolean).join(" · ");
+    return (
+      <span
+        className={`${base} ${onDark ? "bg-emerald-400/20 text-emerald-200" : "bg-[var(--color-good-soft)] text-[var(--color-good)]"}`}
+        title={tr("room_ask_friend_hint", undefined, "Their device showed the pass your PS5Upload gave it the last time you let them in. A name alone never gets this mark.")}
+        data-testid="pt-ask-friend"
+      >
+        <BadgeCheck size={12} className="shrink-0" aria-hidden />
+        <span className="min-w-0 truncate">
+          {tr("room_ask_friend", undefined, "Played with you before")}
+          {more ? ` · ${more}` : ""}
+        </span>
+      </span>
+    );
+  }
+  if (t.kind === "impostor") {
+    return (
+      <span
+        className={`${base} ${onDark ? "bg-amber-400/20 text-amber-200" : "bg-[var(--color-warn-soft)] text-[var(--color-warn)]"}`}
+        title={tr("room_ask_new_hint", undefined, "Nothing shows this device played with you before. Anyone can type any name.")}
+        data-testid="pt-ask-not-friend"
+      >
+        <TriangleAlert size={12} className="shrink-0" aria-hidden />
+        <span className="min-w-0 truncate">{tr("room_ask_not_friend", { name: t.name }, `Not the ${t.name} you played with`)}</span>
+      </span>
+    );
+  }
+  return (
+    <span
+      className={`${base} ${onDark ? "bg-white/15 text-white/85" : "bg-[var(--color-surface)] text-[var(--color-muted)]"}`}
+      title={tr("room_ask_new_hint", undefined, "Nothing shows this device played with you before. Anyone can type any name.")}
+      data-testid="pt-ask-new"
+    >
+      <UserPlus size={12} className="shrink-0" aria-hidden />
+      {tr("room_ask_new", undefined, "New here")}
+    </span>
+  );
+}
+
+/** The ask is for a player's seat from outside the room (the plain ask): what "It's me", "Let all
+ *  from that PS5 in" and the next seat's notes are about. Not an ask to watch, nor one of a kind
+ *  this app does not know. */
+export function askSeat(a: JoinAsk): boolean {
+  return a.room?.role !== "viewer" && !a.room?.kind;
+}
+
+/** What an ask is for, in a line over the picture. Any ask is told by its `role`, so one of a
+ *  `kind` the engine adds later still shows, and is answered yes or no like the rest. (A viewer's
+ *  ask for a seat is no ask to come in: it is on their viewer row, [`seatAskLine`].) */
+export function askLine(tr: Tr, a: JoinAsk): string {
+  const name = friendName(tr, a.name);
+  if (a.room?.role === "viewer") return tr("pt_asks_watch", { name }, `${name} wants to watch`);
+  return a.onPs5 ? tr("pt_asks_ps5", { name }, `${name} wants to play with you on a PS5`) : tr("pt_asks", { name }, `${name} wants to play with you`);
+}
+
+/** "Wants to watch" / "Asks for a seat" on an ask's row (nothing for a plain ask to play). */
+function AskWhat({ ask }: { ask: JoinAsk }) {
+  const tr = useTr();
+  const r = ask.room;
+  const text = r?.role === "viewer" ? tr("room_ask_watch", undefined, "Wants to watch") : null;
+  if (!text) return null;
+  return (
+    <span className="rounded-full bg-[var(--color-accent-soft)] px-2 py-0.5 text-xs font-medium" data-testid="pt-ask-what" data-role={r?.role} data-kind={r?.kind ?? ""}>
+      {text}
+    </span>
+  );
+}
+
 /** "Jo · 9C11 · from Rooms · password ✓ · about 70 ms" (design 5). */
 function AskFacts({ ask }: { ask: JoinAsk }) {
   const tr = useTr();
@@ -1048,11 +1171,66 @@ function AskFacts({ ask }: { ask: JoinAsk }) {
   return (
     <span className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--color-muted)]" data-testid="pt-ask-facts">
       {r.tag && <span className="font-mono">{r.tag}</span>}
-      {r.source && r.source !== "invite" && <span data-testid="pt-ask-source">{viaText(tr, r.source)}</span>}
+      <AskTrustChip ask={ask} />
+      {/* "Friends" and "played before" are words anyone's app can say: the mark above is what
+          was checked, so only the other ways in are named here. */}
+      {r.source && r.source !== "invite" && r.source !== "friends" && r.source !== "again" && (
+        <span data-testid="pt-ask-source">{viaText(tr, r.source)}</span>
+      )}
       {r.passwordOk === true && <span data-testid="pt-ask-password">{tr("room_password_ok", undefined, "password ✓")}</span>}
       {r.group && r.group > 1 && <span>{tr("room_group_n", { n: r.group }, `${r.group} players`)}</span>}
       {r.rttHint != null && <PingBars compact estimate tier={null} ms={r.rttHint} testId="pt-ask-ping" />}
     </span>
+  );
+}
+
+/** "Vic is watching and asks for a seat": a viewer's ask, in a line (over the picture, and as a
+ *  notification). */
+export function seatAskLine(tr: Tr, v: Pick<JoinViewer, "name">): string {
+  const name = friendName(tr, v.name);
+  return tr("pt_asks_seat", { name }, `${name} is watching and asks for a seat`);
+}
+
+/** The host's answers to a viewer's ask for a seat: the lowest free seat, or "not now" (they are
+ *  told, and may ask again after a while). A refusal is told; an ask that is already gone needs
+ *  no "not now". */
+export async function answerSeatAsk(tr: Tr, addr: string, id: number, yes: boolean): Promise<boolean> {
+  const r = yes ? await roomApi.toSeat(addr, id, "seat") : await roomApi.declineSeat(addr, id);
+  if (!r.ok && r.error !== "no_ask") pushNotification("warning", refusalText(tr, r.error));
+  return r.ok;
+}
+
+/** A viewer's ask for a seat over the picture: Give a seat, or Not now. */
+function SeatAskOverlay({ addr, viewer }: { addr: string; viewer: JoinViewer }) {
+  const tr = useTr();
+  return (
+    <div
+      className="pointer-events-auto absolute left-1/2 top-28 z-40 flex w-max max-w-[min(32rem,calc(100%-2rem))] -translate-x-1/2 flex-wrap items-center gap-2 rounded-full bg-black/85 px-4 py-2 text-sm text-white shadow-lg phone:top-2 phone:max-w-[calc(100%-1rem)] phone:justify-center phone:gap-x-2 phone:gap-y-1 phone:rounded-2xl phone:px-3 phone:py-1.5 phone:text-xs"
+      data-testid="pt-seat-ask"
+      data-viewer={viewer.id}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <Users size={14} />
+      <span data-testid="pt-seat-ask-line">{seatAskLine(tr, viewer)}</span>
+      <button
+        type="button"
+        className="rounded-full bg-white px-3 py-1 text-xs font-medium text-black"
+        onClick={() => void answerSeatAsk(tr, addr, viewer.id, true)}
+        data-testid="pt-seat-ask-give"
+      >
+        {tr("room_give_seat", undefined, "Give a seat")}
+      </button>
+      <button
+        type="button"
+        className="rounded-full bg-white/15 px-3 py-1 text-xs"
+        onClick={() => void answerSeatAsk(tr, addr, viewer.id, false)}
+        data-testid="pt-seat-ask-no"
+      >
+        {tr("room_seat_not_now", undefined, "Not now")}
+      </button>
+    </div>
   );
 }
 
@@ -1062,6 +1240,7 @@ export function JoinAsks({
   asks,
   seatNext = false,
   nextProfile = null,
+  seatAsks = [],
 }: {
   addr: string | null;
   asks: JoinHostState["asks"];
@@ -1069,17 +1248,21 @@ export function JoinAsks({
   seatNext?: boolean;
   /** Allowing the first one seats them in this PS5 profile (the host's choice for their player). */
   nextProfile?: string | null;
+  /** Viewers asking for a seat ([`seatAsks`]): shown once no ask to come in waits. */
+  seatAsks?: JoinViewer[];
 }) {
   const tr = useTr();
-  if (!asks.length || !addr) return null;
+  if (!addr) return null;
+  if (!asks.length) return seatAsks.length ? <SeatAskOverlay addr={addr} viewer={seatAsks[0]} /> : null;
   const a = asks[0];
+  const seat = askSeat(a);
   return (
     <div
       // On a phone the picture is small (about 190 px tall): the request starts at its top and
       // may be nearly as wide, so its two buttons stay inside the picture (German wrapped them
       // out of it).
       className={`pointer-events-auto absolute left-1/2 top-28 z-40 flex w-max max-w-[min(32rem,calc(100%-2rem))] -translate-x-1/2 flex-wrap items-center gap-2 bg-black/85 px-4 py-2 text-sm text-white shadow-lg phone:top-2 phone:max-w-[calc(100%-1rem)] phone:justify-center phone:gap-x-2 phone:gap-y-1 phone:rounded-2xl phone:px-3 phone:py-1.5 phone:text-xs ${
-        seatNext || nextProfile || a.codecWarning ? "rounded-2xl" : "rounded-full"
+        seatNext || nextProfile || a.codecWarning || askTrust(a.room) || a.room?.role === "viewer" ? "rounded-2xl" : "rounded-full"
       }`}
       data-testid="pt-ask"
       onClick={(e) => e.stopPropagation()}
@@ -1087,21 +1270,24 @@ export function JoinAsks({
       onPointerDown={(e) => e.stopPropagation()}
     >
       <Users size={14} />
-      <span>
-        {a.onPs5
-          ? tr("pt_asks_ps5", { name: friendName(tr, a.name) }, `${friendName(tr, a.name)} wants to play with you on a PS5`)
-          : tr("pt_asks", { name: friendName(tr, a.name) }, `${friendName(tr, a.name)} wants to play with you`)}
-      </span>
+      <span data-testid="pt-ask-line">{askLine(tr, a)}</span>
+      <ViewersTrustNote when={a.room?.role === "viewer"} onDark testId="pt-ask-overlay-viewers-trust" />
+      {askTrust(a.room) && (
+        // Who it is, as far as it was checked, before the host presses Let in.
+        <span className="order-last flex w-full" data-testid="pt-ask-overlay-trust">
+          <AskTrustChip ask={a} onDark />
+        </span>
+      )}
       {a.codecWarning && (
         <span className="order-last w-full text-xs text-amber-200" data-testid="pt-ask-overlay-codec">
           {codecWarningText(tr, a.codecWarning)}
         </span>
       )}
-      {seatNext && <SeatNextNote name={friendName(tr, a.name)} className="order-last w-full text-xs text-white/75" />}
-      {!seatNext && nextProfile && (
+      {seat && seatNext && <SeatNextNote name={friendName(tr, a.name)} className="order-last w-full text-xs text-white/75" />}
+      {seat && !seatNext && nextProfile && (
         <ProfileNextNote name={friendName(tr, a.name)} profile={nextProfile} className="order-last w-full text-xs text-white/75" />
       )}
-      {a.room?.own && (
+      {a.room?.own && seat && (
         // The host's own device (another screen of theirs): in as Player 1.
         <button
           type="button"
@@ -1112,7 +1298,7 @@ export function JoinAsks({
           {tr("room_its_me", undefined, "It's me (Player 1)")}
         </button>
       )}
-      {a.room?.group && a.room.group > 1 ? (
+      {a.room?.group && a.room.group > 1 && seat ? (
         // Another controller of a PS5 already in: the same choice as in the panel.
         <button
           type="button"
@@ -1125,7 +1311,7 @@ export function JoinAsks({
       ) : (
         <button
           type="button"
-          className={`rounded-full px-3 py-1 text-xs font-medium ${a.room?.own ? "bg-white/15 text-white" : "bg-white text-black"}`}
+          className={`rounded-full px-3 py-1 text-xs font-medium ${a.room?.own && seat ? "bg-white/15 text-white" : "bg-white text-black"}`}
           onClick={() => void joinApi.decide(addr, a.id, true)}
           data-testid="pt-allow"
         >

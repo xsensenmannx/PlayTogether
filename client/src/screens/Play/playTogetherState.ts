@@ -8,7 +8,9 @@ import type { MeshJoin } from "../../api/mesh";
 import type { GuestState } from "../../lib/joinProtocol";
 import { getEngineUrl } from "../../state/engine";
 import { readTier, slowEnough, tierOfMs, type Tier } from "../../join/routeTier";
-import { engineBody, readRoom, readRoomAsk, readRoomPlayer, roomApi, DEFAULT_ROOM, type RoomAsk, type RoomBody, type RoomInfo, type RoomPlayer } from "../../lib/room/room";
+import { engineBody, readRoom, readRoomAsk, readRoomPlayer, readSavedRoom, roomApi, DEFAULT_ROOM, type RoomAsk, type RoomBody, type RoomInfo, type RoomPlayer, type SavedRoom } from "../../lib/room/room";
+import { readReason, type NetReason } from "../../lib/room/netWhy";
+import { useRoomDraft } from "../../state/roomDraft";
 
 export interface JoinGuest {
   id: number;
@@ -60,6 +62,33 @@ export interface JoinGuest {
    *  null when it can, or it didn't say. */
   codecWarning: CodecWarning;
   /** The room's facts about them (Play Rooms, 13.0.0): where they came from, tag, mutes. */
+  room: RoomPlayer;
+  /** The host may move them to watching: the engine's `can_watch` (their app or page knows
+   *  viewers and they are no PS5's extra controller); from `caps` for an engine without it. */
+  canWatch: boolean;
+}
+
+/** Someone who watches and hears the game with no seat and no controller (the engine's
+ *  `viewers`). Named by `id` everywhere: they have no player number. */
+export interface JoinViewer {
+  id: number;
+  name: string;
+  status: "watching" | "paused" | "reconnecting" | "left";
+  /** Why their picture is paused: "players" (the engine, to keep the game smooth: it comes back
+   *  by itself) or "host" (until the host resumes it); null while it plays. */
+  pause: "players" | "host" | null;
+  /** The host lets them talk in the room's voice (a viewer only listens otherwise). */
+  talk: boolean;
+  /** Their app or page can take a seat without reconnecting. */
+  canPlay: boolean;
+  /** They asked the host for a seat (the engine's `asks_seat`, shown for 120 s; any move ends
+   *  it). The answer is the seat move, or "Not now". */
+  asksSeat: boolean;
+  /** Seconds since that ask; null while there is none. */
+  asksSeatS: number | null;
+  /** Seconds left of a dropped viewer's window to come back. */
+  reconnectingLeftS: number | null;
+  onPs5: boolean;
   room: RoomPlayer;
 }
 
@@ -125,6 +154,8 @@ export interface NetPeer {
   /** "connecting", "direct", "failed" or "closed". */
   path: string;
   rttMs: number | null;
+  /** A connection that could not be made: why, when the engine could tell (lib/room/netWhy). */
+  reason: NetReason | null;
 }
 
 /** The internet half of an invite (POST /api/join/invite with `internet`). */
@@ -222,7 +253,12 @@ export interface JoinHostState {
     /** The one link (null: an engine from before it, see `shareOf`). */
     share: ShareLink | null;
   } | null;
+  /** The players (never the viewers). */
   guests: JoinGuest[];
+  /** Who watches; empty from an engine before viewers. */
+  viewers: JoinViewer[];
+  /** A player's connection shows trouble now: the engine pauses viewers, newest first. */
+  playersTrouble: boolean;
   asks: JoinAsk[];
   settings: { blockSystemButtons: boolean; maxPlayers: number; streamSeat: boolean } & NetSettings;
   /** Internet guests' connections, those not in the game yet (connecting, failed) too. */
@@ -237,12 +273,16 @@ export interface JoinHostState {
   ws: string | null;
   /** The Play Room this party is (13.0.0): Private with the defaults from an older engine. */
   room: RoomInfo;
+  /** What the next room opens with (kept by the engine); null from an engine before 13.0.2. */
+  roomSaved: SavedRoom | null;
 }
 
 export const EMPTY_JOIN: JoinHostState = {
   open: false,
   invite: null,
   guests: [],
+  viewers: [],
+  playersTrouble: false,
   asks: [],
   settings: { blockSystemButtons: true, maxPlayers: 3, streamSeat: false, internetInvites: null, invites: null, hubUrl: "", pageBase: null, stun: [], sources: null, builtInHub: null, upnp: true, port: null, videoTrack: true, playDiscovery: true },
   netPeers: [],
@@ -252,6 +292,7 @@ export const EMPTY_JOIN: JoinHostState = {
   reason: null,
   ws: null,
   room: DEFAULT_ROOM,
+  roomSaved: null,
 };
 
 const STATES: ReadonlySet<string> = new Set(["asking", "picking_user", "playing", "reconnecting", "left"]);
@@ -292,7 +333,7 @@ export function shareOf(invite: NonNullable<JoinHostState["invite"]>): ShareLink
 export function readPeers(v: unknown): NetPeer[] {
   return (Array.isArray(v) ? v : [])
     .filter((p): p is Record<string, unknown> => !!p && typeof p === "object" && typeof p.gid === "string")
-    .map((p) => ({ gid: p.gid as string, path: str(p.path) ?? "connecting", rttMs: num(p.rtt_ms) }));
+    .map((p) => ({ gid: p.gid as string, path: str(p.path) ?? "connecting", rttMs: num(p.rtt_ms), reason: readReason(p.reason) }));
 }
 
 /** A guest's picture in a word, as the engine says it (anything else: unknown). */
@@ -409,6 +450,8 @@ export function readJoinState(v: unknown): JoinHostState {
   const guests = (Array.isArray(o.guests) ? o.guests : [])
     .filter((g): g is Record<string, unknown> => !!g && typeof g === "object")
     .filter((g) => typeof g.id === "number" || typeof g.id === "string")
+    // A viewer has no seat: never among the players, even if an engine listed one there.
+    .filter((g) => g.role !== "viewer")
     .map((g) => ({
       id: Number(g.id),
       // Empty: they gave no name, the panel says "Friend" in this app's language.
@@ -439,6 +482,7 @@ export function readJoinState(v: unknown): JoinHostState {
       onPs5: g.client_kind === "ps5",
       codecWarning: readCodecWarning(g.codec_warning),
       room: readRoomPlayer(g),
+      canWatch: typeof g.can_watch === "boolean" ? g.can_watch : Array.isArray(g.caps) && g.caps.includes("viewers"),
     }))
     .sort((a, b) => a.player - b.player);
   // Friends asking to join: the engine's `pending` (`asks` kept for an older one).
@@ -456,6 +500,8 @@ export function readJoinState(v: unknown): JoinHostState {
     open: o.open === true,
     invite,
     guests,
+    viewers: readViewers(o.viewers),
+    playersTrouble: o.players_trouble === true,
     asks,
     settings: {
       blockSystemButtons: s.block_system_buttons === true,
@@ -487,7 +533,64 @@ export function readJoinState(v: unknown): JoinHostState {
     reason: typeof o.reason === "string" && o.reason ? o.reason : null,
     ws: typeof o.ws === "string" && /^wss?:\/\//.test(o.ws) ? o.ws : invite ? socketOf(invite.url) : null,
     room: readRoom(o.room),
+    roomSaved: readSavedRoom(o.room_saved),
   };
+}
+
+/** The engine's `viewers` rows, oldest first as it sends them. */
+export function readViewers(v: unknown): JoinViewer[] {
+  return (Array.isArray(v) ? v : [])
+    .filter((g): g is Record<string, unknown> => !!g && typeof g === "object" && typeof (g as { id?: unknown }).id === "number")
+    .map((g) => {
+      const state = g.state;
+      const pause = g.pause === "players" || g.pause === "host" ? g.pause : null;
+      return {
+        id: g.id as number,
+        name: typeof g.name === "string" ? g.name : "",
+        // An unknown word counts as watching (never hides someone who sees the screen).
+        status:
+          state === "left" || state === "reconnecting"
+            ? state
+            : state === "paused" || g.paused === true || pause
+              ? ("paused" as const)
+              : ("watching" as const),
+        pause,
+        talk: g.talk === true,
+        canPlay: g.can_play === true,
+        asksSeat: g.asks_seat === true,
+        asksSeatS: g.asks_seat === true ? num(g.asks_seat_s) : null,
+        reconnectingLeftS: num(g.reconnect_left_s),
+        onPs5: g.client_kind === "ps5",
+        room: readRoomPlayer(g),
+      };
+    });
+}
+
+/** A viewer's ask for a seat the host can answer now: they asked, their app takes a seat, and
+ *  they are still in. */
+export function asksSeatNow(v: Pick<JoinViewer, "asksSeat" | "canPlay" | "status">): boolean {
+  return v.asksSeat && v.canPlay && v.status !== "left";
+}
+
+/** Viewers asking the host for a seat now, oldest ask first: only those the host can give one
+ *  (their app takes a seat without reconnecting). */
+export function seatAsks(s: Pick<JoinHostState, "viewers">): JoinViewer[] {
+  return s.viewers
+    .filter(asksSeatNow)
+    .sort((a, b) => (b.asksSeatS ?? 0) - (a.asksSeatS ?? 0));
+}
+
+/** Viewers who are in (watching, paused, or keeping their place while they reconnect). */
+export function viewersIn(s: Pick<JoinHostState, "viewers">): JoinViewer[] {
+  return s.viewers.filter((v) => v.status !== "left");
+}
+
+/** The seats a viewer can be given: free ones from Player 2 up to the room's size (never
+ *  Player 1, the stream's own controller). */
+export function freeSeats(size: number, taken: readonly number[]): number[] {
+  const out: number[] = [];
+  for (let p = 2; p <= Math.max(2, Math.min(4, size)); p++) if (!taken.includes(p)) out.push(p);
+  return out;
 }
 
 /** The profile the next friend plays as (`next_profile`), or null. */
@@ -856,21 +959,32 @@ export function parseStun(text: string): string[] | null {
   return list.every(ok) ? list : null;
 }
 
-/** "Create a Play Room"'s choices, for the next open (state/roomDraft hands them over). */
-let pendingRoom: RoomBody | null = null;
-export function setPendingRoom(room: RoomBody | null): void {
-  pendingRoom = room && Object.keys(room).length ? room : null;
+/** "Create a Play Room"'s choices, for the next open of that console's room (state/roomDraft
+ *  hands them over). Kept with the console they were made for: another console's room never
+ *  opens with them (they hold a password, and may say Public). */
+let pendingRoom: { addr: string; room: RoomBody } | null = null;
+export function setPendingRoom(addr: string | null, room: RoomBody | null): void {
+  pendingRoom = addr && room && Object.keys(room).length ? { addr, room } : null;
+}
+/** The start those choices were for failed or was left: a later one carries nothing of it. */
+export function clearPendingRoom(): void {
+  pendingRoom = null;
 }
 
 export const joinApi = {
   read,
-  /** Opens the room; the first open after "Create a Play Room" carries what the host picked
-   *  (`room`; an engine before rooms ignores it). Kept for a retry until an open answers. */
+  /** Opens the room; the first open after "Create a Play Room" on this console carries what the
+   *  host picked (`room`; an engine before rooms ignores it). Kept for a retry until an open
+   *  answers. */
   open: async (addr: string) => {
-    const room = pendingRoom;
+    const pending = pendingRoom?.addr === addr ? pendingRoom : null;
+    const room = pending?.room ?? null;
     const r = await whole("/api/join/open", addr, room ? { room: engineBody(room) } : {});
-    if (r.state && pendingRoom === room) {
+    if (r.state && pending && pendingRoom === pending) {
       pendingRoom = null;
+      // The room is open with these choices and the engine keeps them: the form starts from what
+      // is kept next time (and a typed password is not held here any longer).
+      useRoomDraft.getState().clear(addr);
       // Chat and voice modes have their own route (join_comms).
       if (room && (room.chat || room.voice || room.start_muted !== undefined)) {
         await roomApi.comms(addr, { chat: room.chat, voice: room.voice, start_muted: room.start_muted });

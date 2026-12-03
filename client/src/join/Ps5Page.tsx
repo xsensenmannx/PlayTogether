@@ -1,8 +1,8 @@
 import { useState } from "react";
 
 import { useTr } from "../state/lang";
-import { parseJoinLink, type Ps5Target } from "../lib/joinProtocol";
-import { freshInvite, freshTarget, saveInvite, sendToPs5, SITE, type HandoffResult, type SavedInvite } from "./ps5Handoff";
+import type { Ps5Target } from "../lib/joinProtocol";
+import { canWatchOnPs5, freshInvite, freshTarget, handoffLink, saveInvite, sendToPs5, SITE, type HandoffResult, type SavedInvite } from "./ps5Handoff";
 
 type Tr = ReturnType<typeof useTr>;
 
@@ -23,15 +23,15 @@ function resultText(tr: Tr, r: HandoffResult): string {
 }
 
 /** One hand-off at a time, and what it said. */
-function useHandoff(): [string | null, boolean, (t: Ps5Target | null, inv: SavedInvite) => void, (s: string) => void] {
+function useHandoff(): [string | null, boolean, (t: Ps5Target | null, inv: SavedInvite, role?: "viewer") => void, (s: string) => void] {
   const tr = useTr();
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const send = (t: Ps5Target | null, inv: SavedInvite) => {
+  const send = (t: Ps5Target | null, inv: SavedInvite, role?: "viewer") => {
     if (busy) return;
     setBusy(true);
     setNote(null);
-    void sendToPs5(t, inv).then((r) => {
+    void sendToPs5(t, inv, role ? { role } : {}).then((r) => {
       setBusy(false);
       setNote(resultText(tr, r));
     });
@@ -50,15 +50,29 @@ export function Ps5Page({ target }: { target: Ps5Target | null }) {
   const [note, busy, send] = useHandoff();
   const host = invite?.name ?? tr("join_host_fallback", undefined, "your friend");
   return (
-    <div className="flex min-h-[100dvh] items-center justify-center bg-black px-6 text-white" data-testid="ps5-page" data-join-ui="">
+    <div className="flex min-h-[100dvh] items-center justify-center bg-black px-6 py-6 text-white" data-testid="ps5-page" data-join-ui="">
       <div className="w-full max-w-sm space-y-4 rounded-2xl border border-white/10 bg-neutral-900 p-6">
         <h1 className="text-lg font-semibold">{tr("join_ps5_play", undefined, "Play on my PS5")}</h1>
         {!target ? (
           <p className="text-sm text-white/60">{resultText(tr, "hint")}</p>
         ) : invite ? (
-          <button type="button" disabled={busy} className={BUTTON} onClick={() => send(target, invite)} data-testid="ps5-send">
-            {tr("join_ps5_play_game", { host }, `Play ${host}'s game on your PS5`)}
-          </button>
+          <>
+            <button type="button" disabled={busy} className={BUTTON} onClick={() => send(target, invite)} data-testid="ps5-send">
+              {tr("join_ps5_play_game", { host }, `Play ${host}'s game on your PS5`)}
+            </button>
+            {/* Watching instead (no seat, no controller): only for a room that takes viewers. */}
+            {canWatchOnPs5(invite.link) && (
+              <button
+                type="button"
+                disabled={busy}
+                className="w-full rounded-full bg-white/15 py-2.5 text-sm font-semibold text-white disabled:opacity-40"
+                onClick={() => send(target, invite, "viewer")}
+                data-testid="ps5-watch"
+              >
+                {tr("join_ps5_watch_game", { host }, `Watch ${host}'s game on your PS5`)}
+              </button>
+            )}
+          </>
         ) : (
           <form
             className="space-y-4"
@@ -84,7 +98,7 @@ export function Ps5Page({ target }: { target: Ps5Target | null }) {
                 data-testid="ps5-link"
               />
             </label>
-            <button type="submit" disabled={busy || !parseJoinLink(text)?.invite} className={BUTTON} data-testid="ps5-paste-send">
+            <button type="submit" disabled={busy || !handoffLink(text)} className={BUTTON} data-testid="ps5-paste-send">
               {tr("join_ps5_play", undefined, "Play on my PS5")}
             </button>
           </form>

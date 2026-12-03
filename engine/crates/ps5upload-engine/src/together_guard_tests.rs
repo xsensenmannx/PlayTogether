@@ -148,6 +148,8 @@ async fn power_kill_close_and_launch_ask_while_friends_play() {
     let launch = json!({"addr": c, "title_id": "PPSA00001"});
     guarded(&app, c, "/api/ps5/app/launch", launch, ALL).await;
     guarded(&app, c, "/api/play/app/open", json!({"addr": c}), ALL).await;
+    // Restarting the home screen can interrupt the game they play.
+    guarded(&app, c, "/api/ps5/home/restart", json!({"addr": c}), ALL).await;
     // Another console: nobody there.
     let other = json!({"addr": "192.0.2.62", "pid": 1});
     not_guarded(&app, "/api/ps5/process/kill", other).await;
@@ -163,7 +165,7 @@ fn together_guard_party(console: &str) {
 fn helper_elf() -> Vec<u8> {
     let mut b = b"\x7fELF".to_vec();
     b.resize(256, 0);
-    b.extend_from_slice(b"ps5upload helper");
+    b.extend_from_slice(b"PS5UPLOAD_HELPER_VERSION=13.0.9;");
     b.resize(1024, 0);
     b
 }

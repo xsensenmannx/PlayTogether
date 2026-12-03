@@ -15,7 +15,8 @@
 
 import { NET_CLOSE, netFailure, type InternetInvite, type NetWhy, type TrackMedia } from "../lib/joinProtocol";
 import { selectedPath, type NetPath } from "./netPath";
-import { readKnockReply, seal, type KnockSecret } from "../lib/room/knock";
+import { readKnockReply, seal, type KnockPlan } from "../lib/room/knock";
+import { kindWords, kindsOfSdp, noDirectWhy, noKinds, noteCandidate, sideOf, tierFromLetter, tierLetter, whyFailed, type NetTier } from "../lib/room/netWhy";
 
 /** What an internet invite link's fragment carries:
  *  `#room=<id>&k=<invite key>&fp=<SHA-256, upper-case hex with colons>&hub=<host[:port]>`. */
@@ -198,7 +199,11 @@ export interface RtcTransportOptions {
    *  then the offer goes as for an invite. A secret (password, friend pass) is sealed to the room
    *  key over the host's challenge. The host's answers reach the session as its own stages
    *  (`asking`, `refused`). */
-  knock?: { hello: Record<string, unknown>; secret: KnockSecret | null; pk: string | null };
+  knock?: KnockPlan;
+  /** This side's own word for its network, when it has one (the apps: their engine's connection
+   *  check). It goes with the offer, and explains a connection that could not be made. A browser
+   *  has none. */
+  myNet?: () => NetTier;
 }
 
 /** The video codecs the track may use, H.264 first (H.265 only where this browser has it: the
@@ -300,11 +305,13 @@ export function resetPrejoin(): void {
 
 /** The WebSocket-shaped transport for an internet invite. Each instance is one attempt. */
 /** The session's hello after a let-in knock: it resumes the seat the engine holds (`token`), as
- *  join_net/lobby.rs says; any other message goes as it is. */
+ *  join_net/lobby.rs says; any other message goes as it is. A token the session kept from before
+ *  (a dropped connection knocking again, a place saved by an earlier page) is replaced: the
+ *  engine gave that place up when it seated this knock (join.rs seat_guest), and would refuse it. */
 export function withKnockToken(text: string, token: string): string {
   try {
     const m = JSON.parse(text) as { hello?: Record<string, unknown> };
-    if (!m || typeof m !== "object" || !m.hello || typeof m.hello !== "object" || m.hello.resume) return text;
+    if (!m || typeof m !== "object" || !m.hello || typeof m.hello !== "object") return text;
     return JSON.stringify({ ...m, hello: { ...m.hello, resume: token } });
   } catch {
     return text;
@@ -346,10 +353,17 @@ export function rtcTransport(inv: InternetInvite, o: RtcTransportOptions = {}): 
     /** The offer, made while the hub connects (null: it could not be made). */
     private offerSdp: Promise<string | null> | null = null;
     private offerSent = false;
+    /** The kinds of candidates each side had (counts only), and the host's word for its network
+     *  (its answer's `net`): why a connection could not be made is worked out from them. */
+    private mine = noKinds();
+    private theirs = noKinds();
+    private hostNet: NetTier = "unknown";
     /** This page's candidates found before the offer went: sent right behind it. */
     private ownEarly: Record<string, unknown>[] = [];
     /** Play Rooms: knocking (no offer until the host says ok), this page's gid in the lobby. */
     private knocking = false;
+    /** The friend pass was refused as unknown: the plain ask (`knock.stale`) is running. */
+    private knockStale = false;
     private gid = "";
     /** The seat the host's engine holds for a let-in knock: the hello resumes it. */
     private knockToken: string | null = null;
@@ -470,10 +484,20 @@ export function rtcTransport(inv: InternetInvite, o: RtcTransportOptions = {}): 
     private async onKnock(d: Record<string, unknown>): Promise<void> {
       const r = readKnockReply(d);
       if (!r || !o.knock) return;
+      // The host no longer knows this device's friend pass (forgotten, or taken back): the pass
+      // is dropped and the knock goes again as a plain ask, once.
+      if (r.kind === "no" && d.why === "friend" && o.knock.stale && !this.knockStale) {
+        this.knockStale = true;
+        o.knock.stale.drop();
+        log("knock: the friend pass is not known there any more; asking without it");
+        this.signal(o.knock.stale.hello);
+        return;
+      }
+      const secret = this.knockStale ? (o.knock.stale?.secret ?? null) : o.knock.secret;
       switch (r.kind) {
         case "challenge": {
           const pk = r.pk ?? o.knock.pk;
-          const blob = pk && o.knock.secret ? await seal(pk, this.gid, r.c, o.knock.secret) : null;
+          const blob = pk && secret ? await seal(pk, this.gid, r.c, secret) : null;
           // No key or no secret to seal: the host's check says no (a wrong password).
           this.signal(blob ? { knock: "sealed", blob } : { knock: "sealed", blob: "" });
           return;
@@ -515,6 +539,9 @@ export function rtcTransport(inv: InternetInvite, o: RtcTransportOptions = {}): 
       if (!PC) return;
       this.offerSent = false;
       this.ownEarly = [];
+      this.mine = noKinds();
+      this.theirs = noKinds();
+      this.hostNet = "unknown";
       let pc: RTCPeerConnection;
       try {
         pc = new PC({ iceServers: [{ urls: STUN_SERVERS }] });
@@ -566,6 +593,7 @@ export function rtcTransport(inv: InternetInvite, o: RtcTransportOptions = {}): 
         const c = e.candidate;
         // The end of gathering (null or empty) needs nothing: the engine takes what came.
         if (!c || !c.candidate) return;
+        noteCandidate(this.mine, c.candidate);
         if (!usefulCandidate(c.candidate)) return;
         const data = { type: "candidate", candidate: c.candidate, sdpMid: c.sdpMid ?? "0" };
         // Found while the hub was still connecting: right behind the offer (never ahead of it).
@@ -577,7 +605,7 @@ export function rtcTransport(inv: InternetInvite, o: RtcTransportOptions = {}): 
         const s = pc.iceConnectionState;
         log(`ice: ${s}`);
         if (s === "failed") {
-          if (this.readyState === 0) this.fail("no_direct");
+          if (this.readyState === 0) this.failNoDirect();
           else this.dropped();
         }
       };
@@ -600,11 +628,12 @@ export function rtcTransport(inv: InternetInvite, o: RtcTransportOptions = {}): 
       this.clearTimer();
       this.timer = setTimeout(() => {
         this.timer = null;
-        if (this.readyState === 0) this.fail("no_direct");
+        if (this.readyState === 0) this.failNoDirect();
       }, iceTimeout);
       const sdp = await made;
       if (this.pc !== pc || sdp === null || this.readyState !== 0) return;
-      this.signal({ type: "offer", sdp });
+      const net = tierLetter(o.myNet?.() ?? "unknown");
+      this.signal(net ? { type: "offer", sdp, net } : { type: "offer", sdp });
       this.offerSent = true;
       for (const c of this.ownEarly.splice(0)) this.signal(c);
     }
@@ -626,6 +655,8 @@ export function rtcTransport(inv: InternetInvite, o: RtcTransportOptions = {}): 
           return;
         }
         this.answered = true;
+        this.theirs = kindsOfSdp(d.sdp);
+        this.hostNet = tierFromLetter(d.net);
         try {
           await pc.setRemoteDescription({ type: "answer", sdp: d.sdp });
           for (const c of this.early.splice(0)) await pc.addIceCandidate(c).catch(() => {});
@@ -635,6 +666,7 @@ export function rtcTransport(inv: InternetInvite, o: RtcTransportOptions = {}): 
         return;
       }
       if (d.type === "candidate" && typeof d.candidate === "string" && d.candidate) {
+        noteCandidate(this.theirs, d.candidate);
         const c: RTCIceCandidateInit = {
           candidate: d.candidate,
           sdpMid: typeof d.sdpMid === "string" ? d.sdpMid : "0",
@@ -786,6 +818,20 @@ export function rtcTransport(inv: InternetInvite, o: RtcTransportOptions = {}): 
     }
 
     /** Could not connect (or must not): close with the reason the session shows. */
+    /** No pair worked: the reason, from the kinds of candidates each side had and each side's
+     *  word for its network (lib/room/netWhy). The log line carries counts and words only (it may
+     *  end up in a bug report). Before the host answered nothing is known of it. */
+    private failNoDirect(): void {
+      if (!this.answered) {
+        this.fail("no_direct");
+        return;
+      }
+      const my = o.myNet?.() ?? "unknown";
+      const reason = whyFailed(sideOf(this.theirs, this.hostNet), sideOf(this.mine, my));
+      log(`no direct path: ${reason} (this side ${kindWords(this.mine)}, ${my}; the host ${kindWords(this.theirs)}, ${this.hostNet})`);
+      this.fail(noDirectWhy(reason));
+    }
+
     private fail(why: NetWhy): void {
       if (this.readyState === 3) return;
       log(`failed: ${why}`);

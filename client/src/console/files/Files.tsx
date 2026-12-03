@@ -462,9 +462,22 @@ export function sheetActions(names: string[], entries: Entry[], pinned: boolean 
   return out;
 }
 
-/** On a network share only Copy works: into the clipboard (to paste on the console) or Copy to… a console folder. */
-export function smbSheetActions(): SheetAction[] {
-  return ["clipcopy", "copy", "queue"];
+/**
+ * On a network share only Copy works: into the clipboard (to paste on the console) or Copy to… a
+ * console folder. A package there can also be installed (#1001): the console's queue brings it
+ * over and installs it, the same way Games installs one it found on a share.
+ */
+export function smbSheetActions(names: string[] = [], entries: Entry[] = []): SheetAction[] {
+  const e = names.length === 1 ? entries.find((x) => x.name === names[0]) : undefined;
+  const out: SheetAction[] = ["clipcopy", "copy", "queue"];
+  if (e && e.kind === "file" && isPkg(e.name)) out.unshift("install");
+  return out;
+}
+
+/** The queue key Games gives a share's package ("<share id>:<path in the share>"), so its page shows an install started in Files. */
+export function shareQueueKey(path: string): string | undefined {
+  const s = smbParts(path);
+  return s && s.rel ? `${s.id}:${s.rel}` : undefined;
 }
 
 /** `names` as bulk rename items, in the order the list shows them (numbering follows it). */
@@ -750,7 +763,7 @@ function askView(p: FilesViewProps) {
       return (
         <ActionsSheet
           title={namesTitle(a.names)}
-          actions={isSmbPath(path) ? smbSheetActions() : sheetActions(a.names, p.dir.entries, pinnedOf(a.names[0]), !!p.remote)}
+          actions={isSmbPath(path) ? smbSheetActions(a.names, p.dir.entries) : sheetActions(a.names, p.dir.entries, pinnedOf(a.names[0]), !!p.remote)}
           busy={p.busy != null}
           note={busyText(p.busy)}
           onClose={p.onDismiss}
@@ -780,6 +793,8 @@ function askView(p: FilesViewProps) {
               case "unpack":
                 return p.onAsk({ kind: "unpack", name });
               case "install":
+                // On a share the package is not read here (no preview): it goes to the queue, which copies and installs it.
+                if (isSmbPath(path)) return p.onQueueInstall?.(joinPath(path, name), name);
                 return p.onAsk({ kind: "pkg", name });
               case "queue":
                 // From a share: a copy into a console folder, picked first. A package here: its install.
@@ -1425,7 +1440,7 @@ export function Files({ ctx }: { ctx: SectionContext }) {
   const [askError, setAskError] = useState<string | null>(null);
   const { prefs, settled: prefsSettled, pin, unpin, visit, forget } = usePrefs();
   /** Files was moved somewhere (or opened at a place): the last location is not restored any more. */
-  const moved = useRef(wanted != null);
+  const moved = useRef(wanted != null || ctx.params?.view === "shares");
   /** The folder restored from the last visit (left for the drive list when it is gone). */
   const restored = useRef<string | null>(null);
   /** The last folder recorded as visited. */
@@ -1519,7 +1534,16 @@ export function Files({ ctx }: { ctx: SectionContext }) {
   // object, not its strings: the PC's "Show on TV" of the folder Files was
   // already opened at must open it again after the user browsed elsewhere.
   const params = ctx.params;
+  /** Focus the Network shares section once the drive list has it (opened at view "shares"). */
+  const sharesFocus = useRef(false);
   useEffect(() => {
+    if (params?.view === "shares") {
+      // The Library's "Network shares" (#994): the drive list, at its shares (add, edit, remove).
+      if (editingRef.current) return;
+      sharesFocus.current = true;
+      go(null, null);
+      return;
+    }
     if (params?.path == null) return;
     // The text editor is open: the PC's "Show on TV" does not take the folder (and the edits)
     // away under it.
@@ -1529,6 +1553,13 @@ export function Files({ ctx }: { ctx: SectionContext }) {
     }
     go(params.path, params.focus ?? "");
   }, [params, go]);
+  useEffect(() => {
+    const el = root.current;
+    if (!sharesFocus.current || path != null || shares == null || !el || topModal()) return;
+    sharesFocus.current = false;
+    const target = el.querySelector<HTMLElement>("[data-share-open]") ?? el.querySelector<HTMLElement>('[data-action="smb-add"]');
+    if (target) restoreFocus(anchorOf(target));
+  }, [path, shares]);
   // Opened by the PC ("Show on TV"): say so, or that the folder is gone.
   useHandoffNotice(ctx.params, setMessage);
   const uploadingHere = useMemo(() => uploadingNames(path, uploading), [path, uploading]);
@@ -2466,7 +2497,7 @@ export function Files({ ctx }: { ctx: SectionContext }) {
         onPicked={onPicked}
         onQueueInstall={(pkg, name) => {
           setAsk(null);
-          addToQueue({ kind: "install", src: pkg, name }).then(
+          addToQueue({ kind: "install", src: pkg, name, key: shareQueueKey(pkg) }).then(
             () => setMessage({ tone: "info", text: t("cw_queue_added", { name }) }),
             (e: unknown) => setMessage({ tone: "error", text: queueErrorText(e) }),
           );

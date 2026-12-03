@@ -15,6 +15,33 @@ enum usbnet_chip_id usbnet_supported(uint16_t vid, uint16_t pid) {
     return USBNET_CHIP_NONE;
 }
 
+const char *usbnet_unsupported_why(uint16_t vid, uint16_t pid) {
+    /* The rest of Linux r8152's device table (drivers/net/usb/r8152.c, rtl8152_table): Realtek's
+     * own IDs of its 100M and gigabit chips, and the adapter makers' own IDs, whose chip only its
+     * version register tells (and that is read only once the adapter is driven). */
+    static const struct {
+        uint16_t vid, pid;
+    } maker[] = {
+        {0x045e, 0x07ab}, {0x045e, 0x07c6}, {0x045e, 0x0927}, {0x045e, 0x0c5e}, {0x04e8, 0xa101},
+        {0x17ef, 0x304f}, {0x17ef, 0x3052}, {0x17ef, 0x3054}, {0x17ef, 0x3057}, {0x17ef, 0x3062},
+        {0x17ef, 0x3069}, {0x17ef, 0x3082}, {0x17ef, 0x3098}, {0x17ef, 0x7205}, {0x17ef, 0x720a},
+        {0x17ef, 0x720b}, {0x17ef, 0x720c}, {0x17ef, 0x7214}, {0x17ef, 0x721e}, {0x17ef, 0x8153},
+        {0x17ef, 0xa359}, {0x17ef, 0xa387}, {0x13b1, 0x0041}, {0x0955, 0x09ff}, {0x2357, 0x0601},
+        {0x2357, 0x0602}, {0x2001, 0xb301}, {0x413c, 0xb097}, {0x0b05, 0x1976}, {0x0b05, 0x1d91},
+        {0x20f4, 0xe02b}, {0x20f4, 0xe02c}, {0x2baf, 0x0012},
+    };
+    size_t i;
+    if (usbnet_supported(vid, pid) != USBNET_CHIP_NONE) return NULL;
+    if (vid == 0x0bda && pid == 0x8152) return "a 100 Mbit RTL8152 adapter, which PS5Upload does not drive";
+    if (vid == 0x0bda && (pid == 0x8050 || pid == 0x8053 || pid == 0x8153 || pid == 0x8155))
+        return "a gigabit RTL8153 adapter, which PS5Upload does not drive";
+    for (i = 0; i < sizeof maker / sizeof maker[0]; i++)
+        if (maker[i].vid == vid && maker[i].pid == pid)
+            return "a Realtek-based adapter with its maker's own USB ID; PS5Upload drives only Realtek's own IDs "
+                   "(0bda:8156, 0bda:8157, 0bda:815a) so far";
+    return NULL;
+}
+
 const char *usbnet_chip_name(enum usbnet_chip_id chip) {
     switch (chip) {
     case USBNET_CHIP_8156B: return "RTL8156B";
@@ -67,6 +94,12 @@ int usbnet_ipv4_ok(const char *s) {
     return *p == '\0';
 }
 
+/* The large packets file (USBNET_LARGE_PATH): on only if it starts with '1'. No file, an empty one
+ * or anything else is off. */
+int usbnet_parse_large(const char *text) {
+    return text && text[0] == '1';
+}
+
 /* Lines: "off" (or "on"), and "ip <a.b.c.d> <mask> <gateway>" with the gateway optional. Anything
  * else is malformed, and the defaults stand. */
 int usbnet_parse_settings(const char *text, int *enabled, char ip[16], char mask[16], char gw[16]) {
@@ -101,4 +134,24 @@ int usbnet_parse_settings(const char *text, int *enabled, char ip[16], char mask
         return -1;
     }
     return 0;
+}
+
+size_t usbnet_perf_object(const char *status, char *out, size_t cap) {
+    const char *p = status ? strstr(status, "\"perf\":{") : NULL, *q;
+    size_t n;
+    if (cap) out[0] = '\0';
+    if (!p || !cap) return 0;
+    p += 7; /* at the '{' */
+    for (q = p + 1; *q && *q != '}'; q++) {
+        char c = *q;
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '"' || c == ':' || c == ',' || c == '.' ||
+              c == '-'))
+            return 0;
+    }
+    if (*q != '}') return 0;
+    n = (size_t)(q - p) + 1;
+    if (n >= cap) return 0;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return n;
 }

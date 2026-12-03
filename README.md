@@ -42,8 +42,8 @@ installer and is only for development.
 - **Play Together.** Join a round hosted on a PC or phone as guest 2–4, over
   the LAN or through the host's public HTTPS endpoint. Video, Opus audio, DS4
   input, touch, motion, rumble and the light bar run on the PS4. The join
-  screen accepts an address, a full link or a QR code; H.264 and HEVC use the
-  PS4 hardware decoder when available.
+  screen accepts IPv4/IPv6 addresses, DNS names, a full link or a QR code;
+  H.264 and HEVC use the PS4 hardware decoder when available.
 - **Remote Play.** Stream directly from a PS5 over LAN or PSN, with 720p or
   1080p at 30 or 60 FPS, hardware H.264 and a visible LAN fallback.
 - **Games.** Open the library of a LAN PS5, start a game, close it, and see
@@ -124,7 +124,9 @@ The full dependency list, build variables and layout are in
 ## Status
 
 The PKG structure, artwork, ELF link, hardware H.264/HEVC path and games client
-compile, and the host checks pass. The WSS and QR paths are covered by build and
+compile, and the host checks pass. Host and engine code are synced to upstream
+v13.0.22 (engine 13.0.21); the PS4 client keeps the compatible `/api/join/ws`
+path. The WSS and QR paths are covered by build and
 offline decoder checks. **Nothing in this release has been run on real PS4
 hardware yet**, so HEVC probe timing, camera capture and TLS handshakes still
 need a console test. If something fails, send the PS4 model, firmware, GoldHEN

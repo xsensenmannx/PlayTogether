@@ -3,12 +3,16 @@ import { Settings2 } from "lucide-react";
 
 import { Button, Input, Toggle } from "../../../components";
 import { useConfirm } from "../../../components/ConfirmDialog";
+import { nameProblem } from "../../../lib/room/names";
+import { nameProblemText } from "../../../lib/room/nameText";
 import { historyApi, peopleIn, sizeChoices, type RecentPlayer, type RoomInfo, type Visibility } from "../../../lib/room/room";
 import { useTr } from "../../../state/lang";
 import type { JoinHostState } from "../playTogetherState";
 import { ApprovalFields, publicGate } from "./CreateRoom";
 import { ChoiceRow, chatChoices, LanguageSelect, RegionSelect, VisibilityPicker, voiceChoices } from "./roomControls";
 import type { RoomActions } from "./useRoomActions";
+import { viewersNeedNote } from "../../../lib/room/viewersNote";
+import { ViewersChoice, ViewersTrustNote } from "./Viewers";
 
 type Tr = ReturnType<typeof useTr>;
 
@@ -55,7 +59,7 @@ export function RoomSettings({
   const set = (b: Parameters<RoomActions["update"]>[0]) => void actions.update(b);
   const pick = async (v: Visibility) => {
     if (v === room.visibility) return;
-    if (v === "public" && !(await publicGate(tr, askNotice, confirm))) return;
+    if (v === "public" && !(await publicGate(tr, askNotice, confirm, state.roomSaved?.publicOk))) return;
     await actions.update(v === "public" ? { visibility: v, public_ok: true } : { visibility: v });
   };
   if (!room.known) {
@@ -86,15 +90,29 @@ export function RoomSettings({
               {tr("room_many_wrong", undefined, "Many wrong passwords. Change it?")}
             </p>
           )}
-          <Input
+          {state.roomSaved && (
+            <NameField
+              label={tr("room_your_name", undefined, "Your name")}
+              saved={state.roomSaved.player ?? ""}
+              placeholder={state.roomSaved.playerDefault}
+              maxLength={24}
+              hint={tr("room_your_name_hint", undefined, "What people in your room see you as.")}
+              // As on "Create a Play Room": an empty one goes back to the default.
+              emptyOk
+              problem={(v) => {
+                const issue = nameProblem(v, 1, 24);
+                return issue ? nameProblemText(tr, issue, false) : null;
+              }}
+              onSave={(v) => actions.update({ player: v })}
+              testId="room-settings-player-name"
+            />
+          )}
+          <NameField
             label={tr("room_name", undefined, "Name")}
-            defaultValue={room.name}
+            saved={room.name}
             maxLength={40}
-            onBlur={(e) => {
-              const v = e.target.value.trim();
-              if (v && v !== room.name) set({ name: v });
-            }}
-            data-testid="room-settings-name"
+            onSave={(v) => actions.update({ name: v })}
+            testId="room-settings-name"
           />
           <ChoiceRow
             label={tr("room_size", undefined, "Size")}
@@ -148,21 +166,23 @@ export function RoomSettings({
             <LanguageSelect value={room.lang} onChange={(l) => set({ lang: l })} />
             <RegionSelect value={room.region} onChange={(r) => set({ region: r })} />
           </div>
-          <ChoiceRow
-            label={tr("room_watching", undefined, "Watching")}
-            value={room.watchers > 0 ? 2 : 0}
-            choices={[
-              { value: 0, label: tr("room_watching_off", undefined, "Off") },
-              { value: 2, label: tr("room_watching_2", undefined, "Up to 2") },
-            ]}
-            onPick={(w) => set({ watchers: w })}
-            testId="room-settings-watching"
-          />
+          {room.viewersMax != null && (
+            <>
+              <ViewersChoice value={room.viewersMax} onPick={(n) => set({ viewers: n })} testId="room-settings-viewers" />
+              <ViewersTrustNote when={viewersNeedNote(room.viewersMax, room.visibility)} />
+            </>
+          )}
           <Toggle
             checked={room.nearby}
             onChange={(on) => set({ nearby: on })}
             label={tr("room_nearby", undefined, "Show on this network")}
             hint={tr("room_nearby_hint", undefined, "PS5s and phones on your Wi-Fi can ask without a code.")}
+          />
+          <Toggle
+            checked={room.coverArt}
+            onChange={(on) => set({ cover_art: on })}
+            label={tr("room_cover_art", undefined, "Show the game's cover (blurred) in the Rooms list")}
+            hint={tr("room_cover_art_hint", undefined, "Only a small blur of the cover is sent, and only for a Public room.")}
           />
           <PreviewShows room={room} set={set} />
           <Blocked room={room} actions={actions} />
@@ -171,6 +191,68 @@ export function RoomSettings({
       )}
       {dialog}
     </section>
+  );
+}
+
+/** What leaving a name field saves: the typed text, trimmed. Null (nothing): the field was not
+ *  typed in, says what is saved already, can't be used, or is empty where a name is needed. */
+export function nameToSave(typed: string | null, saved: string, opts: { emptyOk?: boolean; bad?: boolean } = {}): string | null {
+  if (typed === null || opts.bad) return null;
+  const v = typed.trim();
+  return v === saved || (!v && !opts.emptyOk) ? null : v;
+}
+
+/**
+ * A name saved when its field is left, and only when it was typed in. The field shows the
+ * engine's name until then: left as it was shown, it used to write the name it first showed
+ * over a newer one of the engine's (changed from another window, or by the engine itself).
+ */
+function NameField({
+  label,
+  saved,
+  placeholder,
+  maxLength,
+  hint,
+  emptyOk,
+  problem,
+  onSave,
+  testId,
+}: {
+  label: string;
+  saved: string;
+  placeholder?: string;
+  maxLength: number;
+  hint?: string;
+  emptyOk?: boolean;
+  /** Why this text can't be the name, in words; null when it can. */
+  problem?: (v: string) => string | null;
+  onSave: (v: string) => Promise<unknown>;
+  testId: string;
+}) {
+  // What is being typed; null: nothing, the field shows what is saved.
+  const [typed, setTyped] = useState<string | null>(null);
+  const issue = typed?.trim() ? (problem?.(typed) ?? null) : null;
+  return (
+    <Input
+      label={label}
+      value={typed ?? saved}
+      placeholder={placeholder}
+      maxLength={maxLength}
+      hint={hint}
+      error={issue ?? undefined}
+      onChange={(e) => setTyped(e.target.value)}
+      onBlur={() => {
+        const v = nameToSave(typed, saved, { emptyOk, bad: !!issue });
+        if (v === null) {
+          // One that can't be used stays, with why, to be fixed.
+          if (!issue) setTyped(null);
+          return;
+        }
+        // Shown as typed until the engine has it (or refuses: then its own name shows again).
+        void onSave(v).finally(() => setTyped(null));
+      }}
+      data-testid={testId}
+    />
   );
 }
 

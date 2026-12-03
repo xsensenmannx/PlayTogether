@@ -158,7 +158,8 @@ Three ways, easiest first:
   the same Wi-Fi ("How do I use PS5Upload from my phone or another computer?" walks through it).
   The desktop app can't be used this way: its engine refuses other devices. Play in a browser
   needs a secure page (`https://`, or the computer running the engine): over plain
-  `http://<IP>:19113/` every browser on another device says it cannot play a stream, so play with
+  `http://<IP>:19113/` every browser on another device says it cannot play a stream. Open
+  `https://<its IP>:19114/` instead (see "Why does the web UI have an https address?"), play with
   the app, or put the engine behind an https proxy ([REVERSE_PROXY.md](REVERSE_PROXY.md)).
 - **The console's own page (PS5Upload Minion).** No computer needed: with the helper running,
   turn on **Settings → Allow other devices on the network** on the console's page, then open
@@ -257,7 +258,28 @@ for it. The engine only answers devices it was told to trust: add `100.64.0.0/10
 addresses) to `PS5UPLOAD_ALLOW_IP` in the compose file, for example
 `PS5UPLOAD_ALLOW_IP=192.168.1.0/24,100.64.0.0/10`, and restart the container. The engine at home
 still reaches the PS5 on the home network, so uploads, installs and the console's page all work
-from there. Play in the browser still needs an `https://` page.
+from there. Play in the browser still needs an `https://` page: `https://<the NAS's Tailscale
+address>:19114/`.
+
+**Q: Why does the web UI have an https address, and why does my browser warn about it?**
+Browsers only let a page use controllers, the microphone and fast video decoding when it is a
+secure page: `https://`, or the computer the page comes from. Over plain `http://<IP>:19113/`
+from a phone or another computer, a controller does nothing and Play can't show video. So the
+Docker web UI also answers on `https://<same address>:19114/` (the engine's port plus one).
+Settings › Secure connection on the plain page has an **Open the secure version** link.
+
+The engine makes its own certificate the first time it starts, so the browser warns once that it
+isn't trusted. Check that the fingerprint the browser shows (the certificate's SHA-256) matches the
+one in Settings › Secure connection, or in the engine log's `listening on https://` line, then
+continue: in Chrome and Edge **Advanced › Proceed**, in Safari **Show Details › visit this
+website**, in Firefox **Advanced › Accept the Risk and Continue**. After that the page is a secure
+page in every browser. Chrome asks again after a week, and doesn't keep the page in its cache;
+Firefox and Safari remember your choice. The certificate is made again (with a new warning) when
+the engine gets an address or name it doesn't cover yet, and about every two years.
+
+Plain http keeps working: the PS5 downloads packages from it, and the desktop app uses it. To use
+another port set `PS5UPLOAD_HTTPS_PORT` (with Docker's bridge network, publish it too); to turn
+it off, `PS5UPLOAD_HTTPS=0`. A standalone engine has it off unless `PS5UPLOAD_HTTPS=1` is set.
 
 **Q: How do I play with a friend as Player 2?**
 With a **Play Room** (13.0.0; before that it was called Play Together). Your friend uses their own
@@ -376,8 +398,9 @@ link carries your app's fingerprint, so it can only ever reach you. Most home ro
 are; where yours allows it, the app opens a port on it while an invite is open (UPnP / NAT-PMP /
 PCP). Some strict
 networks (some offices, schools and mobile carriers) can't connect directly, and nothing relays the
-game: the room then says **Couldn't connect from their network**, and Tailscale is the way that
-always gets through. How smooth it is depends on both connections' upload speed (take 720p if it
+game: the room then says **Couldn't connect from their network** with the reason when it can tell
+(13.0.8), and Tailscale is the way that always gets through. "A friend can't connect to my room.
+What can I do?" has the steps. How smooth it is depends on both connections' upload speed (take 720p if it
 stutters). **Settings › App › Play Room** has the hub address, the router port and the other
 options; **Invites work: Only on my Wi-Fi** keeps links to your Wi-Fi (and your Tailscale network).
 
@@ -514,6 +537,9 @@ Things to know:
   24 hours. To try it privately, set the stream to Unlisted or Private in YouTube Studio.
 - **Twitch**: **Test without going public** (on by default when you add Twitch) sends a
   bandwidth test that nobody sees. Turn it off to go live for real.
+- **Playing on the console while you stream**: a controller connected to the PS5 ends the Remote
+  Play stream, and the broadcast with it. Start Play as a second PS5 user and play on the console
+  as your main one: see "Can I play on the PS5 itself while Play (Remote Play) runs?".
 - **A refused key**: "refused the stream" almost always means the key is wrong or was reset
   on the site: copy it again.
 - **Docker image**: it can't run the ffmpeg download (the image has no system libraries), and the
@@ -755,6 +781,15 @@ else owns, the engine names the folder, its own UID:GID and the folder's owner. 
 in the compose file to the folder's owner (`ls -ln` shows the numbers), or run
 `chown -R 65532:65532 <host folder>`. `PS5UPLOAD_DATA_DIR` does not fix this.
 
+**Q: Docker says "Read-only file system" (os error 30) when I make a package or image.**
+The package is written into the Output folder, or next to the source when that is chosen, and
+that folder is mounted into the container read-only. Folder permissions on the host don't change
+this: a read-only mount (`:ro` in the compose file, or Access Mode **Read Only** on Unraid) can't
+be written by anyone in the container. The error names the exact file. Either mount that folder
+read-write (drop `:ro`, or set it to Read/Write), or leave the game folders read-only and choose
+an Output folder the container can write, such as `/data/Downloads/fpkgs` (the default) or another
+folder you mount read-write. Reading the source never needs write access.
+
 **Q: I added consoles in the web UI on one computer. Why doesn't another computer see them?**
 Since 7.4.2 it does: the web UI keeps your consoles (names, addresses, order, notes and Wake
 keys) in the container's `/data`, so every browser that opens it sees the same list, and a change
@@ -778,6 +813,18 @@ so you can go back. A backup holds every part of the game's save, and a restore 
 back. **Restore to another user…** puts a backup into another account's save of the game on the
 same PS5 instead (that account must have a save of the game; its current save is backed up
 first).
+
+**Q: Restoring saves after a factory reset**
+After a reset you sign in as a new user with a new account, so your old backups belong to a user
+the PS5 no longer has. Before restoring, sign in on the PS5, start any PS5 game once and save, then
+close it. Plug in the USB drive with your backups, open **Save Data** and press **Restore from a
+USB backup…**. Every backup on the drive is listed, by game and date; yours show as **From another
+account** with the name you had. Press **Restore to…** on the one you want and pick your user. The
+save is made yours (your user and account are written into it), even for a game you haven't
+played since the reset. If you already have a save of that game, you are asked first, and it is
+backed up before it is replaced. The backup on the drive is never changed or deleted. Close the
+game before you restore. Backups in a folder on your computer or on a server are listed under the
+game's save once you have one, and **Restore to another user…** works the same way there.
 
 The saves of ProsperoEden, the Switch emulator (PPSA99008, or PPSA99016 for "ProsperoEden
 (Mirror)" on ProsperoStore), are backed up too, locally and to a server, and "after a game
@@ -1027,8 +1074,8 @@ reorder. Up to 12. Nothing changes until you pin something.
   **Android** section below for setup, permissions, and uploading from
   your phone.
 - **iPhone** — `-ios-unsigned.ipa` (sideload with AltStore or
-  Sideloadly, iOS 15 or later, arm64). Same interface as Android. See
-  the **iPhone** section below for how to install it.
+  Sideloadly, iOS 15 or later, arm64; Play needs iOS 16 or later). Same interface as Android.
+  See the **iPhone** section below for how to install it.
 
 There is no 32-bit x86 (i386 / i686) build for any desktop OS.
 
@@ -1399,8 +1446,9 @@ screen or in the banner. The
 Yes. Each release has `PS5Upload-<version>-ios-unsigned.ipa`: the same app as on Android, with the
 engine built in, so the phone talks to the PS5 directly. It is not on the App Store, so you
 install ("sideload") it yourself; no jailbreak is needed. You need a computer (Mac or Windows) for
-the install, an Apple ID (a free one works), and iOS 15 or later. The iPhone app is new and has had
-little testing on real phones, so please report what you find.
+the install, an Apple ID (a free one works), and iOS 15 or later; Play needs iOS 16 or later (see
+"Does Play work on iOS 15?"). The iPhone app is new and has had little testing on real phones, so
+please report what you find.
 
 A spare Apple ID made just for sideloading is a good idea: the tool needs your Apple ID password to
 sign the app, and a spare one keeps your main account (iCloud, purchases, payment) out of it. Your
@@ -1486,6 +1534,11 @@ wide screen the app shows the sidebar like the desktop app; held upright, a tabl
 narrow icon rail so screens keep their width (the arrow at the bottom of the rail opens the full
 sidebar, and the app remembers your choice). Buttons that appear on mouse hover on a computer are
 shown on a touch screen.
+
+**Q: Does Play work on iOS 15?**
+No. Play needs iOS 16 or later. On iOS 15 (for example an iPad Air 2, which can't update further)
+the app installs and the rest of it works, but Play has no sound and a controller may not be
+recognised. Play on a device with iOS 16 or later, or on a computer or Android device.
 
 **Q: Updating the iPhone app.**
 When a new version is out, the app's update check offers the new `.ipa`. Install it the same way
@@ -1711,10 +1764,23 @@ and every transfer afterwards goes over the direct cable.
 
 **Q: Can I use a USB 2.5G, 5G or 10G network adapter on the PS5 for faster transfers?**
 
-Yes, as an experiment (13.0.0). The adapter needs a Realtek RTL8156B (2.5G), RTL8157 (5G) or RTL8159 (10G)
-chip with Realtek's own USB ID (`0bda:8156`, `0bda:8157`, `0bda:815a`); the first RTL8156 (without
-the B) and gigabit RTL8153 adapters are not supported. Plug it into the PS5, connect it to the same
-network as your computer, and leave the PS5's own network as it is.
+Yes, as an experiment (13.0.0). Plug it into the PS5, connect it to the same network as your
+computer, and leave the PS5's own network as it is.
+
+Supported adapters, by the chip inside (the box or the shop page usually names it):
+
+| Chip | Speed | USB ID |
+| --- | --- | --- |
+| Realtek RTL8156B, RTL8156BG, RTL8156BL | 2.5G | `0bda:8156` |
+| Realtek RTL8157 | 5G | `0bda:8157` |
+| Realtek RTL8159 | 10G | `0bda:815a` |
+
+Not supported: the first RTL8156 (without the B), gigabit and 100M chips (RTL8153, RTL8152), and
+adapters of other chip makers. An adapter with a supported chip but its maker's own USB ID (not
+`0bda:…`) is not driven yet either. When the PS5 finds an adapter it can't use, **Settings › This
+PS5 › USB Ethernet adapter** says so and names the chip (or the USB ID) under **Details**; with no
+adapter found, it lists the other USB devices' IDs. Send us that line if your adapter is not
+listed here.
 
 - The helper starts the adapter by itself and gets it an address from your router (or a fixed one
   you set in **Settings › This PS5 › USB Ethernet adapter**, for a switch with no router).
@@ -1732,6 +1798,31 @@ network as your computer, and leave the PS5's own network as it is.
   Ethernet adapter (or in Minion's Settings), and unplug the adapter. Transfers then use the
   console network as before. It is experimental: it hasn't been tried with every adapter or PS5,
   so use it at your own risk.
+
+**Q: Uploads through the adapter are slower than I hoped. What can I try?**
+
+1. **Large packets.** Turn on **Large packets** in Settings › This PS5 › USB Ethernet adapter, and
+   set the computer's network adapter to large packets too. On Windows: Device Manager › Network
+   adapters › your adapter › Properties › Advanced › **Jumbo Packet** › **9014 Bytes** (some
+   adapters call it "Jumbo Frame" or "9KB MTU"). A switch between them must allow jumbo frames
+   too. If the Settings card says *Your computer is sending small packets*, the computer's side is
+   not set yet; if it already is, set **Large Send Offload v2 (IPv4)** to **Disabled** on the same
+   Advanced tab and try again.
+2. **Speed tuning (experimental).** Under the Large packets switch:
+   - **USB transfer size**: 96 KiB or 128 KiB moves more data per USB transfer. Try 128 KiB
+     first.
+   - **Large packet size**: 16K, for 5G and 10G adapters, when your computer's adapter and switch
+     allow 16K frames (Jumbo Packet "16K" or "16348 Bytes"). A computer left at 9014 still
+     works, at 9014.
+   - **Previous receive method**: turns off the new way of receiving and goes back to how it
+     worked up to 13.0.19. Use it if the adapter becomes unstable after updating.
+   Each change restarts the adapter's connection, so change them between uploads.
+3. **Send a bug report** after one large upload (10 GB or more) through the adapter: it records
+   where the time went (USB, the PS5's network stack, the hand-off to the helper), the packet
+   size your computer used and which settings were in use.
+
+The PS5's internal storage writes more slowly than a fast M.2 drive, so at the highest speeds an
+upload to an M.2 drive can be faster than one to the internal storage.
 
 ---
 
@@ -2567,6 +2658,23 @@ cannot reach this computer (Stream fails with a network error: see "Stream & ins
 install from a phone, or when you want to keep packages on the PS5 to reinstall later without the
 computer. Upload needs free space on the PS5 for the copy as well as for the installed game.
 
+**Q: Can I install to the M.2 drive or extended storage instead of internal storage?**
+Yes, but you choose it on the PS5, not in PS5Upload. The PS5 installs every package (Stream &
+install, Upload & install, a link, a package already on the PS5) to the drive set in its own
+settings, and its installer takes no drive from the app, so PS5Upload can't pick one per install.
+On the PS5:
+
+1. Open **Settings › Storage › Installation location**.
+2. Under **PS5 games and apps**, choose console storage or your M.2 SSD.
+3. Under **PS4 games and apps**, choose console storage, your M.2 SSD, or USB extended storage.
+   PS4 and PS5 games are set separately, so check both.
+4. Start the install in PS5Upload.
+
+The install queue says this too: click **Installs to your PS5's Installation location** for the
+steps. It lists the free space on every drive a game can install to, because it can't read
+which one is chosen. Game folders aren't installs: they go to the drive you pick under
+**Destination** in **Upload & Install**.
+
 **Q: Can I Stream & install several packages at once?**
 Yes. Pick or drop them together in **Upload & Install**: the list's main button is **Stream &
 install** with how many packages there are. They install one after another, a game before its
@@ -3056,7 +3164,18 @@ Firmware notes:
   it means, and how far the console got: refused before downloading anything (the package
   itself), stopped part-way (the connection), or refused after downloading it all (free space,
   or the content failed the PS5's checks). No code at all? Check the PS5's Notifications.
-- **`0x80B21104`.** The PS5's installer would not accept this particular
+- **`0x80B21104`.** Check free space first. The PS5 installs games to the
+  drive set in its own **Settings › Storage › Installation location**, not to
+  the drive with the most room, and it answers `0x80B21104` when that drive is
+  too full: a large game failed this way with an M.2 drive short of space and
+  509 GB free on internal storage. Free space on that drive, or set the
+  installation location to a drive with room, then install again. A big game
+  needs about 1.2 times its package size free there (players report 260 GB+ for
+  a 216 GB package). The app checks every drive a game can install to before an
+  install and after this error, and names a drive that looks too small; it
+  cannot read the PS5's setting, so check which drive it is.
+
+  With enough space, the PS5's installer would not accept this particular
   package; other packages install on the same console. Reported with recent
   PS5 games on older firmware (a 2026 game on FW 9.60). It is not the
   package's "required firmware" field: in our test a package demanding FW 14.00
@@ -3173,6 +3292,8 @@ From 10.0.0, Remote Play is called **Play** and sits right under Home in the sid
 **Q: How do I set Play up? (np-fake-signin, pairing, and the rest)**
 Open **Play › Set up** (or Set up Play on Home). It is a checklist that reads the console every few seconds and ticks each step by itself: connect to the PS5 (the helper running), sign in to a user, give that user an account ID (Accounts), sign the account in offline with np-fake-signin (run from the checklist; restart the PS5 afterwards and the step ticks once it is back), turn Remote Play on (one button, and allow it for the user on newer firmware), let the PS5 be woken from rest mode (only the console shows these settings, so you tick that one yourself), pair this app (one button), and play. The open step is always the next one to do.
 
+Need help setting up Remote Play on a jailbroken PS5? This video by Modded Warfare walks through it step by step: [Play Online with your friends via Remote Play on a Jailbroken PS5!](https://youtu.be/Q5JqpK48Bjc). The console side (the jailbreak, the kernel patcher and the sign-in payload) isn't part of PS5Upload, so the video is the best place to start for it. Play uses the PS5's own Remote Play, so that has to work on the console first; once it does, the checklist above takes care of the rest.
+
 **Q: How does Remote Play work on a phone?**
 Held upright, the picture is at the top and its controls are under it: **Full screen**, **Stop**
 and a **⋯** menu with Stats, Screenshot, Record a clip, Picture in picture, Settings and volume. In full screen held upright,
@@ -3182,6 +3303,87 @@ goes full screen by itself (turn it back to return to the page); the only contro
 full screen or stop the stream. Back leaves full screen and keeps playing; **Stop** is in the ⋯
 menu. The screen stays awake while you play, and Settings has the controller's size and opacity.
 In the Android app, full screen hides the status and navigation bars (swipe from an edge to see them) and holds the phone in landscape.
+
+**Q: How do I press the PS button?**
+On the PS5, a short press of PS opens the control center (the cards along the bottom), and holding
+it for about a second goes to the home screen. On a controller the PS5 hasn't seen before, PS
+brings up "Who's using this controller?". Every way below sends both: a tap is a short press, and
+holding is a long press for as long as you hold.
+
+When you play on your own PS5 (Play), with the stream playing and the app in front:
+
+- **Your controller's PS button** (DualSense or DualShock 4, by USB or Bluetooth), or the home
+  button of another controller (Xbox, Switch Pro, 8BitDo, Stadia), where the system lets it
+  through (see below).
+- **The PS button on the stream's bar** (computer): click it for a short press, keep the mouse
+  button down for a long one. Its tooltip names the key.
+- **The H key.** Tap it or hold it. Change it under Play › Settings › Controls › Keyboard controls.
+- **Phone or tablet:** **PS** at the bottom middle of the on-screen controller (hold it for the
+  home screen: it says so while you hold), or in full screen the **⋯** menu's **PS** (tap it, or hold it
+  for the home screen; the menu closes when you let go).
+- **Create + Options together**, once you turn on Play › Settings › Controls › Controller buttons ›
+  **Create + Options together send PS** (on an Xbox controller: View + Menu). It is off by default
+  because some games use the two together. Hold both for a long press.
+
+When the controller's own home button does nothing:
+
+- **Windows with an Xbox controller:** Windows' Game Bar takes the Xbox button. Turn that off in
+  Windows Settings › Gaming › Game Bar ("Open Game Bar using this button on a controller"). Even
+  then the app may never be given the Xbox button, so the app shows a tip once and the bar's PS
+  button, H, or Create + Options are the sure ways.
+- **Steam running:** with Steam Input on for your controller, Steam takes the home button. Turn
+  Steam Input off for that controller in Steam's controller settings, or close Steam while you play.
+- **Mac, iPhone and iPad:** while a stream plays, the app asks the system to leave the PS button to
+  the game instead of its Games overlay. On an iPhone or iPad the system only agrees when the
+  controller's Home button setting (Settings › General › Game Controller) lets apps use it; if not,
+  use the on-screen PS or the **⋯** menu.
+- **Android:** the app takes the PS button from Android's Home while a stream plays. In a browser on
+  Android, PS is Android's Home: use the page's PS button.
+- **A TV remote** has no PS button: connect a controller, or a keyboard and press H.
+
+The app never uses the PS button for itself (no menu, no leaving full screen), so a press only ever
+goes to the PS5. While Play's Settings or a box (passcode, typing) is open over the stream, the
+controller is the app's and the PS5 gets nothing.
+
+**A friend joining your Play Room** (in a browser, in the app, or on a phone) sees "Who's using this
+controller?" on your TV after their first press. To answer it:
+
+1. Press **PS**: their controller's PS button, the **Press PS** button in the page's "One more step
+   on the TV" card, the **PS** button on the page's bar, **H** on a keyboard, or **PS** on the
+   on-screen controller.
+2. Move to **Quick Play** (or their own user) with the D-pad, the left stick or the arrow keys.
+   Never the host's user: that ends the host's game.
+3. Press **✕** (Enter on a keyboard). A first ✕ counts only after a move, so the host's user can't
+   be picked by accident.
+
+If the host has **Block PS & Create for friends** on (the default), friends have PS only while they pick a user;
+after that their PS does nothing and the page says so. Someone watching (a viewer) has no
+controller: nothing they press reaches the PS5. On PS5Upload Play (a friend's PS5), hold **OPTIONS +
+TOUCHPAD** for the PS button. With a phone as the controller for Play on your computer, use **PS** on
+the phone's on-screen controller.
+
+**Q: On a phone or tablet, how do I press L3, R3 and PS, and type?**
+The on-screen controller (in the app on a phone or tablet, and on the page a friend opens from a
+Play Room link) has both sticks, the D-pad, the face buttons, L1, R1, L2, R2, Create, Options, PS
+and a touchpad strip.
+
+- **PS:** the **PS** button at the bottom middle. Tap it for the control center, hold it for the
+  home screen. In full screen the **⋯** menu has **PS** too.
+- **L3 and R3** (pressing a stick in): the on-screen sticks can't be pressed in. Connect a
+  controller by USB or Bluetooth, or a keyboard: **F** is L3 and **G** is R3. In Play on your own
+  PS5 you can change the keys in **Play › Settings › Controls › Keyboard controls**, and make
+  another button of a controller send L3 or R3 in **Controller buttons**.
+- **Touchpad:** slide on the strip to swipe, tap it to press it.
+- **Typing:** when a game or the PS5 opens its keyboard, a text box shows over the stream and your
+  phone's keyboard opens. What you type goes to the PS5 as you go, in any language. **Done** keeps
+  it, **Cancel** drops it.
+- **Touchpad mode:** the **Controller / Touchpad** switch over the picture turns the screen into
+  the PS5's mouse: drag to move, tap to click, two fingers to right-click or scroll. **⌨** opens
+  your phone's keyboard and types as a real keyboard on the PS5, with a US layout: only English
+  letters, numbers and symbols. For other letters, use a text box on the PS5. Touchpad mode needs
+  the PS5's keyboard and mouse to be available (the helper running); otherwise the switch says why.
+- **Size and opacity:** **Controller size** and **Controller opacity** in Play's settings. **On-screen
+  controller** chooses when it shows: on touch screens, always or never.
 
 **Q: What is Hush, and why does Play ask to pause it?**
 Hush is a third-party payload that stops the console recording gameplay. It also turns off the
@@ -3212,6 +3414,42 @@ no keys or controller presses while you type. It is experimental.
 
 **Q: A game says Remote Play isn't available, or the picture goes black.**
 Some games and apps forbid Remote Play: the stream is refused when they start, a "can't be streamed" notice appears during the stream, or the picture turns black. That is the game's own setting, not a fault in the app. **Remote Play Unlock** (by earthonion) patches the PS5's Remote Play service so those games stream: open **Payloads**, find Remote Play Unlock and load it; the PS5 shows "Remote Play prohibition patch applied". It works on firmware 3.20, 10.01, 12.00, 12.70 and 13.60 and refuses others by itself. The patch lives in memory only, so load it again after every reboot (it is not needed per game); to have it loaded each boot, add it to your autoloader (in Payload Manager, **Load at boot**). It runs once and exits, so it never shows as running. A black picture with every game is something else: see "What is Hush, and why does Play ask to pause it?"
+
+**Q: Can I play on the PS5 itself while Play (Remote Play) runs, for example to Go live or host a Play Room?**
+Yes, with a second PS5 user. A pairing in PS5Upload belongs to **one PS5 user**, and Play always
+streams as the user it was paired as: Play shows it under Start as **Streams as**. When a
+controller at the PS5 picks that same user, the PS5 ends the stream (its own rule; the app can't
+turn it off). So the stream runs as a second user, and you play on the couch as your main user
+with your saves.
+
+Set it up once:
+
+1. In **Play**, press **Stream as another user…** (or **Play › Set up › Add another PS5 user**).
+2. On the PS5, switch to the second user (an extra account, signed in, with Remote Play allowed
+   like the first). The guide sees the switch by itself when the helper runs.
+3. Press **Pair**. Your main user's pairing is kept, and Play now streams as the second user.
+   With more than one paired user, **Play as** next to Start picks which one.
+
+Then each time:
+
+1. On **Play**, check that **Play as** (or **Streams as**) shows the second user, press
+   **Start**, and open your Play Room or **Stream** › **Go live**. Turn **Picture on this device**
+   off if you watch on the TV.
+2. Turn on the controller at the PS5. When it asks who is using it, pick **your main user**.
+
+If the PS5's user at the start is the same one the stream uses, the room and Go live panels say so
+before you pick at the couch. If the stream still ends, Play says whether the stream's own user was
+picked on the PS5. Don't use a controller at this computer or phone at the same time, and mute the
+TV or the stream if you hear the sound twice.
+
+**Q: I share the PS5Upload window on Discord, but my friends don't hear the game.**
+On Windows, the app's sound comes from a helper process that draws the app, not from the PS5Upload
+window itself, so a window share on Discord may send only the picture. Three ways that work:
+
+- Share your **whole screen** on Discord instead of the window: that sends the computer's sound.
+- Let friends watch through PS5Upload: open a **Play Room** and let them join as **viewers**. They
+  get the picture and the game's sound straight from you, in their browser, phone or PS5.
+- Use **Stream** › **Go live** to send the stream, sound included, to a streaming site.
 
 **Q: Part of the Play picture is cut off, or it looks stretched.**
 **Picture size** decides how the picture fits the screen: **Fit** shows the whole picture with black bars where the shapes differ (the default), **Fill** fills the screen and crops the edges, **Stretch** stretches the picture to the whole screen. It shows in full screen: on the page the picture's box is the picture's own shape, so all three look the same there. **Fit** never cuts anything off: like a video player, the whole picture always shows, with black bars at the sides or top and bottom when the shapes differ. On a 16:9 screen (the picture's own shape) all three look the same. Change it in full screen without leaving it: the **Picture size** menu on the bar (desktop), or the Fit / Fill / Stretch row in the **⋯** menu (phones). It's also in Play › Settings, and it applies at once. Before 9.2.0, the Windows app could show the picture enlarged with its right and bottom cut off (#538); update to fix it.
@@ -3359,6 +3597,26 @@ says it isn't available and keeps Controller; turn the mode on again to retry, a
 firmware. On a phone or tablet, the **Controller / Touchpad** switch over the picture makes it the
 PS5's touchpad, and ⌨ types on the PS5.
 
+**Q: Keyboard & mouse is on and the app says "PS5 sees: mouse ✓", but the mouse does nothing. Why?**
+The PS5's own menus (the home screen, Settings, the game library) don't use a mouse at all: there
+is no pointer, so moving or clicking the mouse there does nothing. Use the keyboard for the menus: the arrow keys move, **Enter** picks and
+**Esc** goes back. The mouse works in games that support a mouse and keyboard on PS5; many games
+don't, and then only the controller works there. "mouse ✓" means the PS5 has the mouse: turning
+Keyboard & mouse off makes the PS5 show "Mouse disconnected". It is the console's own mouse, not a
+USB device, so there is no device ID to change. The mouse reaches the PS5 only after you click the
+picture (or, where the browser won't capture the pointer, while it is over the picture). If a game
+that supports a mouse still ignores it, try **Mixed**, and send us a log with the game's name.
+
+**Q: A stream kept my keyboard and mouse. How do I get them back?**
+Press and let go of Ctrl+Alt (Ctrl+Option on a Mac), or hold Esc for about 1.5 seconds (unless
+**Hold Esc to release too** is off in Play › Settings › Controls). In the desktop app on Windows,
+Ctrl+Alt is also read from the system, so it works even when the picture isn't getting your keys
+and even if you changed the release shortcut. Switching to another window (Alt+Tab), or the stream
+ending, gives them back too. If nothing else works on Windows, press Ctrl+Alt+Del and pick Cancel:
+Windows frees the mouse, and you can click outside the app. If keys still act strangely after
+that, press and let go of Ctrl, Alt, Shift and the Windows key once each. Then send a bug report
+from the app: it records when the keyboard and mouse were taken and given back, and why.
+
 **Q: Can I sharpen the Play picture or crop an ultrawide game?**
 Play › Settings › **Picture**: Sharpen, Brightness, Contrast, Colour, Crop to 21:9 and
 Sharp pixels, applied at once. If the device cannot keep up (or has no WebGL 2) they turn off by
@@ -3398,6 +3656,28 @@ permission prompt). If you said no once, allow it there and press the button aga
 **Q: Which browser should I use for Play in the web UI?**
 Chrome or Edge (on Android, Chrome). Play is made and tested for them. In Firefox and Safari, Esc always leaves full screen, so it can't be the controller's ○ there; Firefox has no picture in picture, and Safari's shows the picture only. The web UI says so on the Play page in those browsers. On iPhone and iPad every browser is Safari underneath, and Play works there on a secure page (`https://`, or the computer itself): browsers keep the video decoder Play uses for secure pages, so over a plain `http://<IP>:19113/` address a phone's browser says it cannot play a stream; use the Android or iPhone app to play on a phone. The desktop and Android apps don't depend on your browser.
 
+**Q: In the web UI over `http://`, my controller does nothing and the picture is plainer. Why?**
+Browsers keep the controller (the Gamepad API) and their best video decoder for secure pages. A
+page opened as `http://<name or IP>:<port>` from another device is not one, so the browser hides
+every controller from it and the stream plays the simpler way; keyboard and mouse still work.
+The Play page says so when it happens. Any one of these fixes it:
+
+- Open the web UI as `https://`, for example with `tailscale serve` on the engine's computer.
+- On the engine's computer itself, open it as `http://localhost:<port>`.
+- In Chrome or Edge, add the page's address (for example `http://my-mac.tailnet.ts.net:19113`)
+  under `chrome://flags/#unsafely-treat-insecure-origin-as-secure` and restart the browser.
+
+The desktop, Android and iPhone apps are secure pages of their own and need none of this.
+
+**Q: Play Together in the Docker web UI says the engine refused this page's name.**
+The engine is in Docker Desktop (Mac or Windows) or behind a reverse proxy, which makes every
+device look like the engine's own computer, so the routes for Play Together and Go live check the
+name the page was opened by. Tailscale names (`….ts.net`), `.local` names and one-word names work
+from engine 13.0.12. For any other name, add it on the engine, for example
+`PS5UPLOAD_ALLOW_HOST=ps5.example.com`, and restart it. In Docker Desktop also set
+`PS5UPLOAD_PKG_HOST_IP` to the computer's LAN address: inside Docker Desktop the engine only sees
+its virtual machine's address (192.168.65.x), which the PS5 and your friends cannot reach.
+
 **Q: Does Play turn on Game Mode?**
 Where the system lets an app ask for it, yes, and only while the picture plays:
 - **Mac** (macOS 14 and later): the app counts as a game, so full screen turns on Game Mode (the Mac shows it in the menu bar) and leaving full screen turns it off. The computer and screen also stay awake while you play.
@@ -3419,6 +3699,86 @@ On Linux the app's window plays video through the system's GStreamer, and some d
 Chrome and Chromium carry their own decoder, so Play also works from them through the web UI.
 The app now checks for a decoder before it wakes the console and, without one, says what to install.
 
+**Q: Play on Linux decodes without the graphics card (#996).**
+On Linux the app's window decodes the picture with GStreamer. GStreamer uses the graphics card
+only when it has a VA decoder (`vah264dec`, `vah265dec`) and the card's VA driver loads; otherwise
+it decodes on the processor, which at 1080p60, in HEVC most of all, can skip frames on a small
+PC. The app asks for the graphics card either way, and the system accepts the request even when it
+then decodes in software, so the request alone says nothing.
+
+When the app sees this during a stream (at 1080p or higher, or when decoding a frame takes longer
+than the frame lasts), it shows a short note over the picture that links here. Until the steps below
+are done, 720p in Play › Settings › Picture plays smoothly on most PCs.
+
+**How to see which one is used.** When the picture starts, the app's log has a line like
+`video frames come out of the decoder as NV12 (webcodecs-hw, GStreamer's vah265dec)`. `webcodecs-sw`
+with `avdec_h265` or `avdec_h264` means software. A bug report says the same under
+`media.linux` (the decoders GStreamer has, their ranks, and which libva was loaded) and
+`remote_play_client` (`video_path`, `frame_format`). Frames in I420 usually mean software, NV12 the
+graphics card.
+
+**What to install.** The computer needs the VA driver for its graphics card, and for the `.deb` or
+`.rpm` also GStreamer's VA decoders (the `.zip` carries its own):
+- Arch, CachyOS, Manjaro, SteamOS-like systems: `sudo pacman -S libva gst-plugins-bad`, and the
+  driver: AMD `mesa` (older systems: `libva-mesa-driver`), Intel `intel-media-driver`
+- Debian, Ubuntu, Mint: `sudo apt install gstreamer1.0-plugins-bad`, and the driver: AMD
+  `mesa-va-drivers`, Intel `intel-media-va-driver`
+- Fedora: `sudo dnf install gstreamer1-plugins-bad-free`, and the driver: AMD
+  `mesa-va-drivers-freeworld` from RPM Fusion (Fedora's own `mesa-va-drivers` leaves H.264 and
+  HEVC out), Intel `intel-media-driver`
+
+To check the driver itself, `vainfo` (package `libva-utils`; on Debian, Ubuntu and Mint the
+package is called `vainfo`) should list `VAProfileH264…` and `VAProfileHEVCMain` with
+`VAEntrypointVLD`. Restart the app after installing.
+
+**Step by step on Ubuntu 24.04 / Linux Mint 22 with an AMD card** (an Intel card: replace
+`mesa-va-drivers` with `intel-media-va-driver`):
+1. `sudo apt install mesa-va-drivers gstreamer1.0-plugins-bad gstreamer1.0-tools vainfo`
+2. `vainfo` names the driver (`Mesa Gallium driver … radeonsi` for AMD) and lists
+   `VAProfileH264High : VAEntrypointVLD` and `VAProfileHEVCMain : VAEntrypointVLD`.
+3. `gst-inspect-1.0 vah264dec` and `gst-inspect-1.0 vah265dec` each print a page about the decoder
+   (from `gstreamer1.0-plugins-bad`). "No such element or plugin" means GStreamer's VA decoders
+   are missing or can't open the card. `gstreamer1.0-vaapi` (`vaapih264dec`) is not needed.
+4. In PS5Upload, Settings › Window › Graphics › **Hardware video decoding** must be on, then
+   restart the app.
+
+Both checks passing while Play still says the processor decodes means the app's own switch is off:
+the note over the picture then says so and opens Settings.
+
+**The `.zip` (AppImage).** Up to 13.0.7 its own copy of the graphics card's video library (libva)
+looked for drivers only where Ubuntu keeps them and could not load a driver made for a newer libva,
+so it decoded in software on most other systems even with everything installed. From 13.0.8 the
+app uses the computer's own libva when it is at least as new as the one it carries; the startup log
+says `video decoders: H.264 …, HEVC …` with the libva in use. To keep the AppImage's own libva,
+start it with `PS5UPLOAD_SYSTEM_LIBVA=0`.
+
+**Software on purpose.** Settings › Window › Graphics › Hardware video decoding off, Safe graphics
+mode, or a crash while the picture started (see "Pressing Play crashes the whole app on Linux")
+rank the graphics card's decoders out; the log line then shows `avdec_…`. Since the release after 13.0.19, a crash
+while the picture starts on a computer whose graphics card has already shown pictures costs only
+that one launch: the next start uses the card again, and only a second crash in a row keeps it off
+(up to 13.0.19, one crash turned it off until you switched it back on). A bug report says
+`ranked_out_by_app: true` under `media.linux` when the app's own switch is why the card isn't used.
+
+**The window goes white during Play.** The window's page runs in a separate process
+(WebKitWebProcess); when it crashes or runs out of memory, the window used to stay white until the
+app was restarted. Since the release after 13.0.19 the app reloads the page by itself and writes why to its log
+("the window's web process ended: it crashed" or "it ran out of memory"). If it keeps happening,
+`journalctl --since "15 min ago" | grep -iE "webkit|ps5upload|oom|segfault"` right after shows
+the system's side; attach it with a bug report.
+
+**1080p stutters while 720p is smooth, with the graphics card decoding.** The app turns WebKit's
+DMA-BUF renderer off on most Linux computers to avoid a white window, so each decoded frame is
+copied through the processor, and at 1080p a WebKitGTK bug (up to at least 2.52.6) cuts that copy
+short, so drawing falls back to a slow path. Since the release after 13.0.20, **Settings › Window ›
+Graphics › Faster video (experimental)** keeps WebKit's own renderer instead (off by default;
+applies after a restart; Safe graphics mode wins over it). If the window goes white or the app
+crashes twice in a row with it on, the app turns it off by itself and says so once. The startup
+log says `[linux] renderer: DMA-BUF on/off …`, and a bug report has `gpu_renderer_saved` and
+`launch.gpuRenderer` / `launch.dmabufOff` under `media.linux`. The setting is the file
+`~/.config/com.phantomptr.ps5upload/gpu-renderer`; if the window is too white to reach Settings,
+delete that file or start the app with `--safe-graphics`.
+
 **Q: What does Play (Remote Play) do, step by step?**
 Play streams a PS5 into the app (desktop, web UI, Android and iPhone) and lets you play it with a
 controller connected to the computer, the keyboard, or touch. It wakes a console in rest mode and
@@ -3429,7 +3789,11 @@ can (see "How do I set Play up?"):
 1. **Sign in to a user on the PS5.** If the user has a login passcode, the app asks for it when
    the PS5 does (see "My PS5 profile has a passcode").
 2. **Give that user an account ID.** A PSN-linked user has one; an offline user gets one in
-   Accounts › Users (write it down: saves made afterwards are tied to it).
+   Accounts › Users (write it down: saves made afterwards are tied to it). **On a region-locked
+   or language-locked console (for example a Japan model), first switch the PS5 back to the
+   language it was sold with**, and keep it there for this step and the next: changing a user's
+   account information in another language can make the PS5 remove that user (see "Pairing
+   refused (80108b03) on a console whose language was changed").
 3. **Sign the account in to PlayStation Network (offline)** if the console's own Remote Play
    setting is greyed out (see "The PS5 won't let me turn on its own Remote Play setting"), then restart the PS5.
 4. **Turn Remote Play on**: Settings › System › Remote Play. The app can switch it on, and on
@@ -3513,6 +3877,38 @@ helper keeps a copy on the PS5 of every setting and file np-fake-signin changes;
 on the same card puts them back (restart again afterwards). In the web UI, send np-fake-signin
 from **Payloads** instead (Undo works there too, but nothing is kept unless the desktop app ran
 the sign-in).
+
+**Q: Pairing refused (80108b03) on a console whose language was changed.**
+**Change a user's account information only while the PS5 is in the language it was sold with.**
+On a console locked to a region or a language (reported on a Japan model whose system language
+had been changed with a plugin), changing account information in another language makes the PS5
+remove that user: setting the account ID, and the offline sign-in, both count. With the user gone
+there is nobody to pair with, so Play › Set up says "The PS5 refused the pairing (80108b03)", or
+the user you set up keeps vanishing, or its account ID is gone again.
+
+What to do:
+1. Switch the PS5 back to its original language (Settings › Language, or the plugin you used).
+2. Create or pick the user again on the PS5.
+3. Set the account ID again (Accounts › Users, or step 3 of Play › Set up), run the offline
+   sign-in if you need it, and restart the PS5.
+4. Pair.
+
+The reporter could change the language back afterwards and keep playing; do any later change to
+the account (a new ID, another sign-in) in the original language again. The app only writes the
+account ID and the account's active state; removing the user is the console's own doing. The app
+tells you when it sees this: Accounts and Play › Set up show a note when a user it set an ID for
+is no longer on the PS5, and say so when the PS5 did not keep the ID.
+
+**Q: Play says "This PS5 doesn't recognise this pairing any more" (HTTP 403 / 80108b26).**
+The PS5 forgot this app's pairing, but the app still has it saved. This happens after resetting
+the console (or restoring it), and after removing paired devices on the PS5 (Settings › System ›
+Remote Play). Devices paired after that can still work, so nothing is wrong with the PS5 itself.
+
+Press **Pair again** under the message: it opens **Play › Set up** for that console with the old
+pairing marked as no longer working, and the pair step opens. Turn Remote Play on again if the
+reset switched it off (the earlier steps say so), press **Pair** (or pair with the PIN shown on
+the PS5), then press Start. The app never deletes the saved keys by itself: a new pairing for the
+same PS5 user replaces them, and **Forget** under the pair step removes an old one.
 
 **Q: After signing in from Accounts, the PS5 asks to "Temporarily Disable PS5 Console
 Restrictions" before games open.**
@@ -3605,6 +4001,20 @@ ask without a code). The game is picked up from what your PS5 is playing. You ca
 later in **Room settings** while the room is open. Your invite link and code keep working whatever
 you change.
 
+**Q: Do I need a PS5 to join a friend's room or watch?**
+No. Only the person hosting the room needs a PS5. To join as a player or ask to watch, you need:
+
+- **In a browser** (a computer, phone or tablet): nothing to install. Open your friend's invite
+  link, or find a room on the website's **Rooms** page, and ask to join or to watch.
+- **In the app** (Windows, macOS, Linux, Android, iOS, or the Docker web UI): no PS5 added. On the
+  first start, **I only want to join friends** skips adding one; **Play** then opens on **Rooms**,
+  and **Join with a code/link** takes your friend's link or code. A PS5 you added that is off or
+  away does not get in the way either.
+- **On a friend's PS5**: PS5Upload Play (see "PS5Upload Play (on a friend's PS5)").
+
+To play, a controller (or the on-screen one on a phone or tablet) helps; to talk, a microphone.
+Someone watching needs neither. Hosting a room, and Play my PS5, need a PS5 added in the app.
+
 **Q: Who can find my Play Room, and who gets in?**
 **Who can see it** (13.0.0):
 
@@ -3662,7 +4072,9 @@ ping to it (**about … ms** from where you both are, **last time … ms**, or *
 **Details** shows who's playing, the game, the stream's quality, how long it's been going, and
 whether your connection can carry the stream; the host decides what it shows. Sort by **Best for
 you**, **Lowest latency**, **Game**, **Most players**, **Has space** or **Newest**, search a game, and
-filter by **No password**, **Works with my version**, **Near me** and language. **Ask to join**
+filter by **No password**, **Works with my version**, **Near me** and language (and, in the app
+when your own router is strict, **Works with my connection**: see "A friend can't connect to my
+room"). **Ask to join**
 sends your name (and the password, if needed); the host lets you in. **Hide this host** takes a
 host's rooms out of your list. A room needs PS5Upload 13.0.0 or newer on both sides, and the card
 says when one side has to update. Got an invite instead? **Join with a code/link**.
@@ -3708,6 +4120,65 @@ one in use stops answering or another stays clearly better ("Now playing over Ta
 your place. The host sees each player's way, word and delay, for example "Home network · Good ·
 12 ms". Over the internet nothing relays the game: when two networks can't reach each other, it
 says **Couldn't connect from their network**.
+
+**Q: A friend can't connect to my room. What can I do?**
+Over the internet the game goes straight between your computer and your friend's device. Nothing
+relays it, so the two networks have to let that connection through. When they don't, the room and
+your friend's page say why when they can tell (13.0.8): this network blocks the kind of connection
+games need, both routers are strict, a firewall on the computer, and so on. What to check, in
+order:
+
+1. **Run the connection check.** **Settings › App › Play Room › Connection check › Check my
+   connection** (it also runs by itself when a room opens). It says one word:
+   - **Open**: a port is open to the internet; anyone can connect.
+   - **Moderate**: most friends can connect; a friend behind a strict router can't.
+   - **Strict**: your router gives each connection a different address or port; only friends with
+     an open port can connect.
+   - **Not known**: the test servers didn't answer (or only one did, which isn't enough to tell
+     Moderate from Strict).
+
+   Under it: whether your router opens ports by itself, whether IPv6 works, what this computer's
+   firewall does with PS5Upload, and the port in use. The check only looks; it changes nothing on
+   your router or computer.
+2. **Turn on UPnP on your router** (some routers call it NAT-PMP or PCP), and leave **Open a port
+   on my router automatically (UPnP)** on in Settings › App › Play Room. PS5Upload asks for one
+   UDP port only while a room or an invite is open, and gives it back when the room closes or the
+   app quits.
+3. **Or forward the port by hand.** Settings › App › Play Room shows **Port for friends on other
+   networks (UDP)**; it stays the same every time. In your router's settings, forward that **UDP**
+   port to this computer, with the same number outside and inside. Run the check again: it says
+   Open when it can see the forward work (some routers can't be tested from inside your own
+   network; the forward still works for friends). Only this UDP port: never forward the app's own
+   page (port 19113), which has no password.
+4. **IPv6.** When you and your friend both have it, the connection uses it and the address your
+   provider shares between customers no longer matters. There is nothing to set up in the app; the
+   check says whether IPv6 works here. Where your router supports PCP, PS5Upload asks it to let the
+   game's port in over IPv6 while a room is open.
+5. **This computer's firewall.** The check says when it blocks PS5Upload or has no rule for it,
+   and names the program to allow (`ps5upload-engine`) and the UDP port. On Windows this is usually
+   the "allow this app?" question answered with Cancel: open **Windows Security › Firewall & network
+   protection › Allow an app through firewall** and tick PS5Upload's engine for the kind of network
+   you're on (Private or Public). On a Mac: **System Settings › Network › Firewall › Options**.
+   PS5Upload doesn't change these rules by itself.
+6. **Your provider shares your address** (the check says "Your router has no public address of
+   its own"). Opening or forwarding a port can't help then. IPv6 or Tailscale can.
+7. **Mobile data, office, school and hotel networks** are often strict, and some block the kind of
+   connection games need altogether ("This network blocks…"). A friend there can try another Wi-Fi;
+   on mobile data, IPv6 often works when you have it too.
+
+**One open side is enough.** A friend who joins with the PS5Upload app (or PS5Upload Play through
+the PS5Upload on their own network) has their router asked for a port too (13.0.8), so they can
+reach you even when your router is strict, as long as theirs has UPnP on. A friend in a browser,
+or PS5Upload Play on its own, can't do that part: only PS5Upload asks the router.
+
+**When both sides are strict**, nothing above gets through. Tailscale does: you run the Tailscale
+app on the computer that hosts, your friend runs it on the device that joins, both in one
+Tailscale network. Send the same invite link again; it takes Tailscale by itself, and the player
+shows as **Tailscale**.
+
+**Looking for a room to join?** In the app, when your own check says Strict, the Rooms list shows
+**Works with my connection**: it keeps only rooms whose host is Open. A room's Details say
+**Host's connection** (Open, Moderate, Strict, or Not known for a host on an older version).
 
 **Q: What's the easiest way for a friend to join?**
 Most ways need no typing (13.0.0):
@@ -3767,6 +4238,12 @@ Two ways (13.0.0):
 Either way can update the other's copy. If another app is changing apps on the PS5 at the same
 time, PS5Upload asks you to let it finish first.
 
+**Q: Is there a .pkg of PS5Upload Play?**
+Yes: each release on GitHub has `PS5Upload-Play-FAKE99261-<version>.pkg`, the same app as
+a PS5 package, for consoles set up to install fake packages. Install it like any other package
+(**Install a package**). ProsperoStore and PS5Upload's own install (above) stay the main way: they
+need no package support, and PS5Upload can update and remove that copy for you.
+
 **Q: How does PS5Upload Play pair with PS5Upload?**
 Pairing is needed only to host from the PS5; joining a game needs none. Once per PS5 (13.0.0):
 
@@ -3789,11 +4266,23 @@ with …**. Otherwise **Join a friend's game** lists **Your friends' rooms**, **
 sort, △ opens the filters, □ opens a room's details. Then type a name (and a password, on the
 keyboard, if the room has one), wait while the host lets you in, and play.
 
-What it needs: your friend has PS5Upload open with a Play Room, and you're on the same network, on
-Tailscale (with the helper running on your PS5), or have their invite on your phone (see "What's
-the easiest way for a friend to join?"). A friend somewhere else over the internet is played
-through a PS5Upload (13.0.0 or newer) open on a computer at your home, with **PS5Upload Play can
-find this computer** on; without one, it says what to turn on.
+What it needs: your friend has PS5Upload open with a Play Room. You can be on the same network, on
+Tailscale (with the helper running on your PS5), or anywhere on the internet: PS5Upload Play joins
+a friend's room over the internet by itself (13.0.15; see "Do I need PS5Upload to join a room from
+my PS5?").
+
+**Q: Do I need PS5Upload to join a room from my PS5?**
+No (13.0.15). PS5Upload Play joins Public rooms, your friends' rooms, internet invites and Play
+again over the internet by itself: the rooms show **Works from here**. Only the person hosting
+needs PS5Upload.
+
+The one exception is a network that won't let a direct connection through on either side (both
+routers strict, or a network that blocks the kind of connection games use). Then the PS5 says it
+couldn't connect, and two things get through: PS5Upload open on a computer or phone on your home
+network (with **PS5Upload Play can find this computer** on in Settings › App › Play Room), which
+plays it for your PS5 and can open a port on your router, or Tailscale. PS5Upload Play tries that
+PS5Upload by itself when one is there. Nothing is ever relayed through a server: the game goes
+straight between your PS5 and your friend's computer.
 
 **Q: Can I host my Play Room from my PS5 with PS5Upload Play?**
 Yes, once it's paired (see "How does PS5Upload Play pair with PS5Upload?"). Start Remote Play in
@@ -3812,7 +4301,7 @@ friends at most.
 **Q: Which buttons does PS5Upload Play use?**
 - D-pad or left stick: move. ✕ choose, ○ back, △ help, OPTIONS settings.
 - L1 / R1: tabs and sorts.
-- In a game, hold **OPTIONS + TOUCHPAD** for your friend's PS button.
+- In a game, hold **OPTIONS + TOUCHPAD** for your friend's PS button (about a second; it sends one short press. "How do I press the PS button?" under Play has every other device).
 - Hold **OPTIONS + TOUCHPAD** and press △ for the **Room menu**: chat, mic, volume.
 - With your mic on, hold **Create** to talk.
 - Hold **L1 + R1 + OPTIONS + TOUCHPAD** to leave the game.
@@ -4307,6 +4796,30 @@ stopped. Press **Restart engine** if the notice stays. If it keeps
 happening, allow `ps5upload-engine` in your firewall or antivirus. "Payload didn't come up" with
 `error sending request for url (http://127.0.0.1:…)` was this problem, not the PS5: the app now
 says so.
+
+**Q: Why is my upload slow?**
+Check these, in order:
+
+1. **MB/s or Mbps?** The app shows megabytes per second (MB/s). Network gear and internet plans
+   count megabits (Mbps): 8 of them make one megabyte. A gigabit link (1000 Mbps) tops out near
+   110 MB/s, and a 100 Mbps link near 11 MB/s. Your internet speed doesn't matter here: an upload
+   goes over your home network.
+2. **A 100 Mbit port or cable.** About 11 MB/s means one link in the path runs at 100 Mbit: an old
+   switch or router port, a powerline adapter, or a worn or thin cable. Use Cat5e or better and
+   gigabit ports all the way. **Health Check › Diagnose slow transfers** shows the link speed.
+3. **Wi-Fi.** The PS5 on Wi-Fi gets about 30 MB/s, and a computer on Wi-Fi is held back the same
+   way. A network cable to the PS5, and to the computer, helps most.
+4. **The source.** A USB hard drive, an SD card or a network share can be slower than your network.
+   An archive is unpacked on the way, so your computer's processor counts too. Thousands of small
+   files go slower than one big file.
+5. **Where it goes on the PS5.** The internal storage writes more slowly than a fast M.2 drive, so
+   at full speed an upload to an M.2 drive can be faster than one to the internal storage.
+6. **Faster than gigabit.** The PS5's own port is gigabit. A USB 2.5G, 5G or 10G network adapter
+   on the PS5 (experimental) can carry uploads faster: see "Can I use a USB 2.5G, 5G or 10G network
+   adapter on the PS5 for faster transfers?"
+
+Then run the **Speed test** below. Still slow? Send a bug report after a slow upload: it shows
+where the time went.
 
 **Q: My transfers are slow. How fast should they be?**
 Run the **Speed test** in **Health Check**. It sends a test file to the PS5 and reads it back

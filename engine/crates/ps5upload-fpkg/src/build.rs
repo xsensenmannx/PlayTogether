@@ -734,7 +734,8 @@ fn build_mode(
         .file_name
         .clone()
         .unwrap_or_else(|| content_id.clone());
-    std::fs::create_dir_all(&request.output_dir)?;
+    std::fs::create_dir_all(&request.output_dir)
+        .map_err(|e| crate::Error::Format(crate::finish::write_error(&request.output_dir, &e)))?;
     let final_path = request.output_dir.join(format!("{stem}.pkg"));
     let partial = request.output_dir.join(format!("{stem}.pkg.partial"));
     if final_path.exists() || partial.exists() {
@@ -755,7 +756,8 @@ fn build_mode(
                 .read(true)
                 .write(true)
                 .create_new(true)
-                .open(&partial)?;
+                .open(&partial)
+                .map_err(|e| crate::Error::Format(crate::finish::write_error(&partial, &e)))?;
             leftover.0 = Some(partial.clone());
             let mut read_range = |path: &str, offset: u64, len: usize| -> Result<Vec<u8>> {
                 if !sizes.contains_key(path) {
@@ -1001,7 +1003,8 @@ fn build_mode(
                 let mut out = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(&partial)?;
+                    .open(&partial)
+                    .map_err(|e| crate::Error::Format(crate::finish::write_error(&partial, &e)))?;
                 leftover.0 = Some(partial.clone());
                 out.write_all(&fih)?;
                 out.write_all(&outer.image)?;
@@ -1037,25 +1040,46 @@ fn build_mode(
         }
     };
     // Stop ends the read-back as it does the write (a 155 GB package takes minutes to check).
-    let report = verify::verify_streaming_controlled(
+    let report = match verify::verify_streaming_controlled(
         &partial,
         &request.passcode,
         control.sample,
         control.cancel,
         &mut verify_bytes,
-    )?;
+    ) {
+        Ok(report) => report,
+        Err(e) => {
+            // Stopped by the user: the package goes, as it does when the write is stopped. A
+            // read-back that could not run (a read error, say) proves nothing against a package
+            // that took hours to write: it is kept, to be checked again (#1002).
+            let stopped = control
+                .cancel
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+            if !stopped && verify::written_in_full(&partial) {
+                leftover.keep();
+                return format_err(format!(
+                    "the package was written but could not be checked ({e}). It is kept as {}: \
+                     check it again on the Convert screen",
+                    partial.display()
+                ));
+            }
+            return Err(e);
+        }
+    };
     if !report.ok() {
         return format_err(format!("the built package failed verification:\n{report}"));
     }
+    // Written and verified: from here the `.partial` is never removed. A rename that still
+    // fails after its retries leaves it for the user to rename, and so does a file that took
+    // the name while the package was being made (hours of work are not thrown away for it).
+    leftover.keep();
     if final_path.exists() {
-        return format_err(format!(
-            "output appeared during conversion: {}",
-            final_path.display()
+        return format_err(crate::finish::kept_message(
+            &partial,
+            &final_path,
+            &"a file with that name appeared during the conversion",
         ));
     }
-    // Written and verified: from here the `.partial` is never removed. A rename that still
-    // fails after its retries leaves it for the user to rename.
-    leftover.keep();
     if let Err(e) = crate::finish::rename(&partial, &final_path) {
         return format_err(crate::finish::kept_message(&partial, &final_path, &e));
     }
@@ -1069,6 +1093,66 @@ fn build_mode(
         verify: report,
         warnings,
         layout_index,
+    })
+}
+
+/// The name a build's `<name>.pkg.partial` gets once it is checked, or `None` for any other
+/// file name.
+pub fn final_name_of(partial: &Path) -> Option<PathBuf> {
+    let name = partial.file_name()?.to_str()?;
+    let cut = name.len().checked_sub(".partial".len())?;
+    let (stem, tail) = (name.get(..cut)?, name.get(cut..)?);
+    (tail.eq_ignore_ascii_case(".partial") && stem.to_ascii_lowercase().ends_with(".pkg"))
+        .then(|| partial.with_file_name(stem))
+}
+
+/// The last step of a build on its own: reads back a package that was written to its end but
+/// never checked (the build stopped during its read-back, #1002), and gives it its name. The
+/// file is never removed here, whatever the check finds: writing it again takes hours, and
+/// deleting it is the user's choice.
+pub fn finish_written(
+    partial: &Path,
+    passcode: &str,
+    sample: Option<u64>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    bytes: &mut dyn FnMut(u64, u64),
+) -> Result<BuildReport> {
+    let Some(final_path) = final_name_of(partial) else {
+        return format_err(format!(
+            "{} is not an unfinished package of a build",
+            partial.display()
+        ));
+    };
+    if !verify::written_in_full(partial) {
+        return format_err(format!(
+            "{} was not written to its end, so it cannot be checked and finished",
+            partial.display()
+        ));
+    }
+    if final_path.exists() {
+        return format_err(format!("{} already exists", final_path.display()));
+    }
+    let report = verify::verify_streaming_controlled(partial, passcode, sample, cancel, bytes)?;
+    if !report.ok() {
+        return format_err(format!(
+            "the package failed verification, and is kept as {}:\n{report}",
+            partial.display()
+        ));
+    }
+    if final_path.exists() {
+        return format_err(format!("{} already exists", final_path.display()));
+    }
+    if let Err(e) = crate::finish::rename(partial, &final_path) {
+        return format_err(crate::finish::kept_message(partial, &final_path, &e));
+    }
+    let size = std::fs::metadata(&final_path)?.len();
+    Ok(BuildReport {
+        path: final_path,
+        size,
+        content_id: report.content_id.clone(),
+        verify: report,
+        warnings: Vec::new(),
+        layout_index: 0,
     })
 }
 

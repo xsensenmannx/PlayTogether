@@ -1041,6 +1041,17 @@ test-payload: payload
 	done
 	@echo "✓ Main payload and PS5Upload installer are PS5 ELFs with gzip resources"
 	@mkdir -p $(SELFTEST_DIR)
+	@echo "Running the Download to PS5 HTTP client self-test and fuzz loop (host build, ASan + UBSan)..."
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror \
+		-I$(PAYLOAD_DIR)/include -o $(SELFTEST_DIR)/ps5upload-http-download-selftest \
+		$(PAYLOAD_DIR)/tests/http_download_selftest.c $(PAYLOAD_DIR)/src/http_download.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-http-download-selftest
+	@echo "Running Stream & Install's USB relay self-test (host build, ASan + UBSan)..."
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -pthread \
+		-I$(PAYLOAD_DIR)/include -o $(SELFTEST_DIR)/ps5upload-stream-relay-selftest \
+		$(PAYLOAD_DIR)/tests/stream_relay_selftest.c $(PAYLOAD_DIR)/src/stream_relay.c \
+		$(PAYLOAD_DIR)/installer/http_range.c $(PAYLOAD_DIR)/smb/smbd_json.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-stream-relay-selftest
 	@echo "Running the archive extractor's tests (host build)..."
 	@$(MAKE) -j$(JOBS) -C $(PAYLOAD_DIR)/extractor host-test
 	@echo "Running paged answer keep self-test (host build)..."
@@ -1166,7 +1177,14 @@ test-payload: payload
 		-o $(SELFTEST_DIR)/ps5upload-smbd-copy-selftest $(PAYLOAD_DIR)/tests/smbd_copy_selftest.c \
 		$(PAYLOAD_DIR)/smb/smbd_copy.c $(PAYLOAD_DIR)/smb/smbd_path.c $(PAYLOAD_DIR)/smb/smbd_localfs.c
 	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-smbd-copy-selftest
-	@echo "✓ share copies go through a part file, survive a dropped server, cancel and refuse cleanly"
+	@echo "✓ share copies go through a part file, survive a dropped server, cancel and refuse cleanly, with several reads in flight answered out of order, one read ahead, or one at a time"
+	@echo "Running SMB daemon copy self-test again (host build, ASan + UBSan: the read-ahead and window buffers and threads on every way out)..."
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -pthread \
+		-I$(PAYLOAD_DIR)/smb -I$(PAYLOAD_DIR)/include \
+		-o $(SELFTEST_DIR)/ps5upload-smbd-copy-asan-selftest $(PAYLOAD_DIR)/tests/smbd_copy_selftest.c \
+		$(PAYLOAD_DIR)/smb/smbd_copy.c $(PAYLOAD_DIR)/smb/smbd_path.c $(PAYLOAD_DIR)/smb/smbd_localfs.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-smbd-copy-asan-selftest
+	@echo "✓ share copies with and without the read-ahead free what they hold however they end"
 	@echo "Running game library scan self-test (host build)..."
 	@cc -O2 -Wall -Wextra -Werror -I$(PAYLOAD_DIR)/smb -I$(PAYLOAD_DIR)/include \
 		-o $(SELFTEST_DIR)/ps5upload-smbd-library-selftest $(PAYLOAD_DIR)/tests/smbd_library_selftest.c \
@@ -1282,6 +1300,18 @@ test-payload: payload
 		$(PAYLOAD_DIR)/tests/plog_selftest.c $(PAYLOAD_DIR)/src/plog.c
 	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-plog-selftest
 	@echo "✓ per-category levels gate lines, a raise ends on time, bad settings change nothing"
+	@echo "Running AVA1 connection-end ring self-test (host build, ASan + UBSan)..."
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -pthread \
+		-I$(PAYLOAD_DIR)/include -o $(SELFTEST_DIR)/ps5upload-ava1-ends-selftest \
+		$(PAYLOAD_DIR)/tests/ava1_ends_selftest.c $(PAYLOAD_DIR)/src/ava1_ends.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-ava1-ends-selftest
+	@echo "✓ the newest 50 connection ends are kept across a restart, one line each, in a file a bug report reads"
+	@echo "Running Download to PS5 leftover clean-up self-test (host build, ASan + UBSan)..."
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -pthread \
+		-I$(PAYLOAD_DIR)/include -o $(SELFTEST_DIR)/ps5upload-dl-inflight-selftest \
+		$(PAYLOAD_DIR)/tests/dl_inflight_selftest.c $(PAYLOAD_DIR)/src/dl_inflight.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-dl-inflight-selftest
+	@echo "✓ a .part left by a helper that stopped is removed at the next start; nothing else is ever deleted"
 	@echo "Running Show on TV / Show on PC handoff self-test (host build)..."
 	@cc -O2 -Wall -Wextra -Werror -pthread -I$(PAYLOAD_DIR)/include -I$(AVA1_C) -I$(AVA1_C)/gen -I$(PAYLOAD_DIR)/gen \
 		-o $(SELFTEST_DIR)/ps5upload-files-handoff-selftest \
@@ -1498,6 +1528,20 @@ test-payload: payload
 		$(PAYLOAD_DIR)/tests/helper_uninstall_selftest.c
 	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-helper-uninstall-selftest
 	@echo "✓ everything goes but a kept folder; links are removed, never followed; another filesystem is never entered"
+	@echo "Running home screen restart self-test (host build, ASan + UBSan)..."
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror \
+		-DHOME_RESTART_HOST_TEST -I$(PAYLOAD_DIR)/include \
+		-o $(SELFTEST_DIR)/ps5upload-home-restart-selftest \
+		$(PAYLOAD_DIR)/tests/home_restart_selftest.c $(PAYLOAD_DIR)/src/home_restart.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-home-restart-selftest
+	@echo "✓ home screen restart: only the one process with the exact name, never a second signal to a reused pid or an unreadable one, refusals send nothing, 30 s between two"
+	@echo "Running registry read self-test (host build, ASan + UBSan)..."
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror \
+		-DREG_SCAN_HOST_TEST -I$(PAYLOAD_DIR)/include \
+		-o $(SELFTEST_DIR)/ps5upload-reg-scan-selftest \
+		$(PAYLOAD_DIR)/tests/reg_scan_selftest.c $(PAYLOAD_DIR)/src/reg_scan.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-reg-scan-selftest
+	@echo "✓ registry reads: typed, auto and ranged reads, secrets only as a hash, the probe cap, the lock in short chunks, resume after the time budget"
 	@echo "Running game frame count (/dev/dce) self-test (host build)..."
 	@cc -O2 -Wall -Wextra -Werror -I$(PAYLOAD_DIR)/include \
 		-o $(SELFTEST_DIR)/ps5upload-game-fps-selftest \
@@ -1554,7 +1598,24 @@ test-payload: payload
 		-o $(SELFTEST_DIR)/ps5upload-usbnet-selftest $(PAYLOAD_DIR)/tests/usbnet_selftest.c $(PAYLOAD_DIR)/src/usbnet_util.c \
 		$(PAYLOAD_DIR)/src/webui_http.c $(PAYLOAD_DIR)/usbnet/rtl.c $(PAYLOAD_DIR)/usbnet/ncm.c $(PAYLOAD_DIR)/usbnet/link.c
 	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-selftest
-	@echo "✓ adapter IDs, descriptors, bulk aggregates, the link debounce and Minion's PROXY line"
+	@echo "✓ adapter IDs, descriptors, bulk aggregates, large frames, checksum flags, the link debounce and Minion's PROXY line"
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -pthread -I$(PAYLOAD_DIR)/include \
+		-o $(SELFTEST_DIR)/ps5upload-usbnet-perf-selftest $(PAYLOAD_DIR)/tests/usbnet_perf_selftest.c \
+		$(PAYLOAD_DIR)/usbnet/perf.c $(PAYLOAD_DIR)/src/usbnet_util.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-perf-selftest
+	@echo "✓ where an upload's time goes in the adapter's daemon: shares, the status's figures as the helper passes them on, the log line (#986)"
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -Dioctl=usbn_test_ioctl \
+		-Dusleep=usbn_test_usleep -I$(PAYLOAD_DIR)/tests/usbnet_host -I$(PAYLOAD_DIR)/include \
+		-o $(SELFTEST_DIR)/ps5upload-usbnet-regs-selftest $(PAYLOAD_DIR)/tests/usbnet_regs_selftest.c \
+		$(PAYLOAD_DIR)/usbnet/vendor_regs.c $(PAYLOAD_DIR)/usbnet/rtl.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-regs-selftest
+	@echo "✓ the adapter chip's register requests, byte for byte, and its large packet sizes, against a fake chip"
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -pthread \
+		-Dioctl=usbn_test_ioctl -Dpoll=usbn_test_poll -I$(PAYLOAD_DIR)/tests/usbnet_host -I$(PAYLOAD_DIR)/include \
+		-o $(SELFTEST_DIR)/ps5upload-usbnet-vendor-selftest $(PAYLOAD_DIR)/tests/usbnet_vendor_selftest.c \
+		$(PAYLOAD_DIR)/usbnet/vendor.c $(PAYLOAD_DIR)/usbnet/perf.c $(PAYLOAD_DIR)/usbnet/rtl.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-vendor-selftest
+	@echo "✓ the adapter's receive depth: eight while serving, and a deeper ring falls back if the console refuses more; the pipelined receive keeps transfers waiting while lwIP works, in order; larger transfers from the same pool, and back to 48 KiB if refused; automatic 128 KiB on the RTL8157/8159; Maximum speed with 32 buffers and 16 waiting, back to the usual ones if refused (#986)"
 	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -w -pthread -I$(PAYLOAD_DIR)/usbnet \
 		-I$(PAYLOAD_DIR)/include -Ithird_party/lwip/src/include -o $(SELFTEST_DIR)/ps5upload-usbnet-dhcp-selftest \
 		$(PAYLOAD_DIR)/tests/usbnet_dhcp_selftest.c $(PAYLOAD_DIR)/usbnet/net.c $(PAYLOAD_DIR)/usbnet/sys_arch.c \
@@ -1562,6 +1623,18 @@ test-payload: payload
 		$(wildcard third_party/lwip/src/api/*.c) third_party/lwip/src/netif/ethernet.c
 	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-dhcp-selftest
 	@echo "✓ the adapter's network layer gets, reads back and releases a DHCP lease, and takes a static address"
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -w -pthread -I$(PAYLOAD_DIR)/usbnet \
+		-I$(PAYLOAD_DIR)/include -Ithird_party/lwip/src/include -o $(SELFTEST_DIR)/ps5upload-usbnet-tcp-selftest \
+		$(PAYLOAD_DIR)/tests/usbnet_tcp_selftest.c $(PAYLOAD_DIR)/usbnet/net.c $(PAYLOAD_DIR)/usbnet/sys_arch.c \
+		$(wildcard third_party/lwip/src/core/*.c) $(wildcard third_party/lwip/src/core/ipv4/*.c) \
+		$(wildcard third_party/lwip/src/api/*.c) third_party/lwip/src/netif/ethernet.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-tcp-selftest off
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-tcp-selftest on
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-tcp-selftest pool
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-tcp-selftest huge
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-tcp-selftest huge16
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-usbnet-tcp-selftest hugedrop
+	@echo "✓ the adapter's TCP with large packets off (1500, as before) and on (9000, the chip's checksums, a 1500 computer still served), large frames in one buffer each, and 16K (a 9014 computer still at 8960; 16K frames a switch drops: back to 9000 for the session)"
 	@echo "Running save param.sfo self-test (host build, ASan + UBSan)..."
 	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror \
 		-I$(PAYLOAD_DIR)/include -o $(SELFTEST_DIR)/ps5upload-save-sfo-selftest \

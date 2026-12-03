@@ -41,7 +41,7 @@ MGMT_OP0(AVA1_JOB_OP_SDK_SCAN, MGMT_FRAME_SDK_SCAN, MGMT_FRAME_SDK_SCAN_ACK, 0, 
 /* ---- P3 Task 9: bug-report log reads and diagnostics probes (log.*, net.*, proc.modules) ----
  * log.klog and log.syslog answer a clamped tail (mgmt_call_tail: the newest bytes that fit one reply, `more` = 1
  * when older text was left out); net.reach is a probe whose negative answer is data (mgmt_call_probe). The files
- * a bug report also reads (stderr.log, stderr.log.old, crash.log, ava/events.log) go through fs.list + fs.read. */
+ * a bug report also reads (stderr.log, stderr.log.old, crash.log, ava1_events.log) go through fs.list + fs.read. */
 MGMT_H1(AVA1_METHOD_LOG_KLOG, MGMT_FRAME_KLOG_READ, MGMT_FRAME_KLOG_READ_ACK, 0, handle_klog_read, mgmt_call_tail)
 MGMT_H0(AVA1_METHOD_LOG_SYSLOG, MGMT_FRAME_SYSLOG_TAIL, MGMT_FRAME_SYSLOG_TAIL_ACK, 0, handle_syslog_tail, mgmt_call_tail)
 MGMT_H0(AVA1_METHOD_NET_INTERFACES, MGMT_FRAME_NET_INTERFACES, MGMT_FRAME_NET_INTERFACES_ACK, MGMT_SONY, handle_net_interfaces, mgmt_call_text)
@@ -181,6 +181,8 @@ MGMT_H1(AVA1_METHOD_CONSOLE_TASK_CANCEL, MGMT_FRAME_CONSOLE_TASK_CANCEL, MGMT_FR
 MGMT_H1(AVA1_METHOD_LOG_LEVEL, MGMT_FRAME_LOG_LEVEL, MGMT_FRAME_LOG_LEVEL_ACK, 0, handle_log_level, mgmt_call_text)
 MGMT_H1(AVA1_METHOD_TAILNET, MGMT_FRAME_TAILNET, MGMT_FRAME_TAILNET_ACK, 0, handle_tailnet, mgmt_call_text)
 MGMT_H1(AVA1_METHOD_USBNET, MGMT_FRAME_USBNET, MGMT_FRAME_USBNET_ACK, 0, handle_usbnet, mgmt_call_text)
+/* ---- restart the home screen, only when asked (home_restart.c): takes sony_api_lock itself; a refusal body is the cause ---- */
+MGMT_H1(AVA1_METHOD_HOME_RESTART, MGMT_FRAME_HOME_RESTART, MGMT_FRAME_HOME_RESTART_ACK, MGMT_SONY, handle_home_restart, mgmt_call_text_keep)
 /* ---- the devices that use this console and what they share (mesh.c) ---- */
 MGMT_H1(AVA1_METHOD_MESH_HELLO, MGMT_FRAME_MESH_HELLO, MGMT_FRAME_MESH_HELLO_ACK, 0, handle_mesh_hello, mgmt_call_text)
 MGMT_H1(AVA1_METHOD_MESH_STATE, MGMT_FRAME_MESH_STATE, MGMT_FRAME_MESH_STATE_ACK, 0, handle_mesh_state, mgmt_call_text)
@@ -213,3 +215,6 @@ MGMT_H1(AVA1_METHOD_PLAY_ROOM, MGMT_FRAME_PLAY_ROOM, MGMT_FRAME_PLAY_ROOM_ACK, 0
 MGMT_H1(AVA1_METHOD_PLAY_GRANT, MGMT_FRAME_PLAY_GRANT, MGMT_FRAME_PLAY_GRANT_ACK, 0, handle_play_grant, mgmt_call_text_keep)
 /* ---- the running game's frame count, for the app's sampled frame rate (game_fps.c, #774) ---- */
 MGMT_H0(AVA1_METHOD_HW_FPS, MGMT_FRAME_HW_FPS, MGMT_FRAME_HW_FPS_ACK, 0, handle_hw_fps, mgmt_call_text)
+/* ---- registry keys for automation and diagnosis (reg_scan.c): read only, secrets answered as a hash, sony_api_lock taken
+ * in chunks of 64 keys; a refusal body is the cause ---- */
+MGMT_H1(AVA1_METHOD_REG_READ, MGMT_FRAME_REG_READ, MGMT_FRAME_REG_READ_ACK, MGMT_SONY, handle_reg_read, mgmt_call_text_keep)

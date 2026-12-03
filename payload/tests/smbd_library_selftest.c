@@ -23,11 +23,15 @@
 
 /* The daemon's log (smbd_main.c): the last line kept, for the checks. */
 static char g_log[1024];
+/* The last lines that say what a scan left out: a package not read, and the scan's count of them. */
+static char g_not_listed[1024], g_left_out[1024];
 void smbd_log(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(g_log, sizeof g_log, fmt, ap);
     va_end(ap);
+    if (strstr(g_log, "not listed")) memcpy(g_not_listed, g_log, sizeof g_not_listed);
+    if (strstr(g_log, "folders too deep")) memcpy(g_left_out, g_log, sizeof g_left_out);
 }
 
 static int g_fail;
@@ -120,17 +124,23 @@ static void put(const char *rel, const void *b, size_t n) {
     fclose(f);
 }
 
-/* A PS4 package with PARAM.SFO and icon0.png. */
-static void put_pkg(const char *rel) {
+/* A PS4 package with PARAM.SFO and icon0.png: `cat` its CATEGORY ("gd" a game, "gp" its update,
+ * "ac" an add-on), `cid` its 36-character content id. */
+static void put_pkg_as(const char *rel, const char *ver, const char *cat, const char *title, const char *tid,
+                       const char *cid) {
     static const char *keys[] = { "APP_VER", "CATEGORY", "TITLE", "TITLE_ID" };
-    static const char *vals[] = { "01.02", "gp", "Jak X: Combat Racing", "CUSA07842" };
-    static const char cid[] = "UP9000-CUSA07842_00-SCUSJAKXPS4PORT0";
+    const char *vals[4];
     uint8_t *b = calloc(1, 16384), sfo[4096];
-    size_t sl = build_sfo(sfo, keys, vals, 4), data = 0x100 + 2 * 0x20;
+    size_t sl, data = 0x100 + 2 * 0x20;
+    vals[0] = ver;
+    vals[1] = cat;
+    vals[2] = title;
+    vals[3] = tid;
+    sl = build_sfo(sfo, keys, vals, 4);
     put_be32(b, 0x7F434E54);
     put_be32(b + 0x10, 2);
     put_be32(b + 0x18, 0x100);
-    memcpy(b + 0x40, cid, sizeof cid - 1);
+    memcpy(b + 0x40, cid, strlen(cid));
     put_be32(b + 0x100, 0x1000);
     put_be32(b + 0x110, (uint32_t)data);
     put_be32(b + 0x114, (uint32_t)sl);
@@ -143,6 +153,10 @@ static void put_pkg(const char *rel) {
     data += sizeof k_png;
     put(rel, b, data + 64);
     free(b);
+}
+
+static void put_pkg(const char *rel) {
+    put_pkg_as(rel, "01.02", "gp", "Jak X: Combat Racing", "CUSA07842", "UP9000-CUSA07842_00-SCUSJAKXPS4PORT0");
 }
 
 static char *slurp(const char *path) {
@@ -208,7 +222,6 @@ static void build_tree(void) {
     put("$RECYCLE.BIN/bin.exfat", "b", 1);
     put("@eaDir/thumb.exfat", "t", 1);
     put("skipme/inner.exfat", "s", 1);
-    put("d1/d2/d3/d4/d5/d6/d7/deep.exfat", "d", 1);
     put("d1/d2/d3/d4/d5/d6/ok.exfat", "o", 1);
 }
 
@@ -220,6 +233,10 @@ typedef struct {
     const char *drop; /* a share-relative folder whose opendir answers drop_rc, or NULL */
     int drop_rc;
     int opens;        /* files opened for reading */
+    int open_ok;      /* when not 0: only this many opens work, the rest answer lost_rc */
+    int reads;
+    int read_ok;      /* the same for reads */
+    int lost_rc;
 } share_t;
 
 #define SH(fs) ((share_t *)(fs)->impl)
@@ -247,16 +264,19 @@ static int sh_open_read(xfs_t *fs, const char *p, void **fh) {
     char a[1024];
     share_abs(p, a, sizeof a);
     SH(fs)->opens++;
+    if (SH(fs)->open_ok && SH(fs)->opens > SH(fs)->open_ok) return SH(fs)->lost_rc;
     return SH(fs)->local->ops->open_read(SH(fs)->local, a, fh);
 }
 static long long sh_pread(xfs_t *fs, void *fh, void *b, size_t n, uint64_t off) {
+    SH(fs)->reads++;
+    if (SH(fs)->read_ok && SH(fs)->reads > SH(fs)->read_ok) return SH(fs)->lost_rc;
     return SH(fs)->local->ops->pread(SH(fs)->local, fh, b, n, off);
 }
 static int sh_close(xfs_t *fs, void *fh) { return SH(fs)->local->ops->close(SH(fs)->local, fh); }
 static size_t sh_chunk(xfs_t *fs) { return SH(fs)->local->ops->chunk ? SH(fs)->local->ops->chunk(SH(fs)->local) : 0; }
 
 static const xfs_ops_t k_share_ops = { sh_stat, sh_opendir, sh_readdir, sh_closedir, NULL,    sh_open_read, NULL, sh_pread,
-                                       NULL,    sh_close,   NULL,       NULL,        NULL,    NULL,         NULL, sh_chunk };
+                                       NULL,    sh_close,   NULL,       NULL,        NULL,    NULL,         NULL, sh_chunk, NULL, NULL, NULL, NULL };
 
 static void title_ids(void) {
     char t[10];
@@ -311,9 +331,12 @@ int main(void) {
         CHECK(!strstr(j, "libSceAgc"));
         CHECK(strstr(j, "\"name\":\"PPSA09999 Venus Vacation.exfat\"") && strstr(j, "\"title_id\":\"PPSA09999\"") &&
               strstr(j, "\"name\":\"other.FFPKG\"") && strstr(j, "\"name\":\"ok.exfat\""));
+        /* the .pkg that is no package is left out, and the log says which and why */
+        CHECK(strstr(g_not_listed, "Games/broken.pkg: not listed (pkg_not_pkg)") != NULL);
+        CHECK(strstr(g_left_out, "console: 0 folders too deep, 1 packages not read") != NULL);
         CHECK(!strstr(j, "never.pkg") && !strstr(j, "broken") && !strstr(j, "._Jak") && !strstr(j, "hid.exfat") &&
               !strstr(j, "bin.exfat") && !strstr(j, "thumb.exfat") && !strstr(j, "inner.exfat") &&
-              !strstr(j, "deep.exfat") && !strstr(j, "readme"));
+              !strstr(j, "readme"));
         free(j);
     }
     CHECK(count_icons("console-") == 2); /* the package's and the PS5 dump's */
@@ -354,7 +377,7 @@ int main(void) {
     /* a share: its root is "" (saved without a start folder) and is walked all the same; the old
      * loop never ran for an empty root, so such a share scanned to 0 items, "complete" */
     {
-        share_t sh = { &fs, NULL, 0, 0 };
+        share_t sh = { &fs, NULL, 0, 0, 0, 0, 0, 0 };
         xfs_t share = { &k_share_ops, &sh };
         char share_json[700], *before = NULL;
         int icons;
@@ -385,7 +408,67 @@ int main(void) {
         memset(&pr, 0, sizeof pr);
         CHECK(lib_scan(&share, "share1", "", NULL, g_out, NULL, &pr) == XE_TIMEOUT);
 
+        /* the share drops while the files are read, no folder left to list (a flat folder of
+         * packages): every later package failed to open and was passed over, and the scan was
+         * written as complete without them. Abandoned too, the last result kept. */
+        sh.drop = NULL;
+        {
+            static const int lost[] = { XE_DISCONNECTED, XE_TIMEOUT, XE_UNREACHABLE, XE_AUTH };
+            size_t li;
+            int total_opens, total_reads, at;
+            sh.opens = sh.reads = 0;
+            memset(&pr, 0, sizeof pr);
+            CHECK(lib_scan(&share, "share1", "", NULL, g_out, NULL, &pr) == 0);
+            total_opens = sh.opens;
+            total_reads = sh.reads;
+            CHECK(total_opens >= 3 && total_reads >= 3);
+            j = slurp(share_json);
+            CHECK(j && before && count_items(j) == count_items(before));
+            /* this result is the one that must stay (it differs from the first by its time only) */
+            free(before);
+            before = j;
+            for (li = 0; li < sizeof lost / sizeof lost[0]; li++) {
+                sh.lost_rc = lost[li];
+                /* wherever it drops: at any open, at any read */
+                for (at = 1; at < total_opens; at++) {
+                    sh.opens = sh.reads = 0;
+                    sh.open_ok = at;
+                    sh.read_ok = 0;
+                    memset(&pr, 0, sizeof pr);
+                    CHECK(lib_scan(&share, "share1", "", NULL, g_out, NULL, &pr) == lost[li]);
+                }
+                for (at = 1; at < total_reads; at++) {
+                    sh.opens = sh.reads = 0;
+                    sh.open_ok = 0;
+                    sh.read_ok = at;
+                    memset(&pr, 0, sizeof pr);
+                    CHECK(lib_scan(&share, "share1", "", NULL, g_out, NULL, &pr) == lost[li]);
+                }
+            }
+            j = slurp(share_json);
+            CHECK(j && before && strcmp(j, before) == 0);
+            CHECK(count_icons("share1-") == icons);
+            free(j);
+            /* one file the server refuses on a share that still answers is passed over */
+            sh.opens = sh.reads = 0;
+            sh.open_ok = 1;
+            sh.read_ok = 0;
+            sh.lost_rc = XE_ACCESS;
+            memset(&pr, 0, sizeof pr);
+            CHECK(lib_scan(&share, "share1", "", NULL, g_out, NULL, &pr) == 0);
+            j = slurp(share_json);
+            CHECK(j && before && strstr(j, "\"complete\":true") && count_items(j) < count_items(before));
+            free(j);
+            sh.open_ok = 0;
+            memset(&pr, 0, sizeof pr);
+            CHECK(lib_scan(&share, "share1", "", NULL, g_out, NULL, &pr) == 0);
+            j = slurp(share_json);
+            CHECK(j && before && count_items(j) == count_items(before));
+            free(j);
+        }
+
         /* one folder the server refuses inside a working share is passed over */
+        sh.drop = "Dumps";
         sh.drop_rc = XE_ACCESS;
         memset(&pr, 0, sizeof pr);
         CHECK(lib_scan(&share, "share1", "", NULL, g_out, NULL, &pr) == 0);
@@ -403,7 +486,7 @@ int main(void) {
 
     /* disk images on a share (#963) */
     {
-        share_t sh = { &fs, NULL, 0, 0 };
+        share_t sh = { &fs, NULL, 0, 0, 0, 0, 0, 0 };
         xfs_t share = { &k_share_ops, &sh };
         const char *pj = fx_param_json("PPSA23012", "Call of Duty: Modern Warfare II");
         char share_json[700], abs[1200], *icon_name = NULL;
@@ -543,6 +626,108 @@ int main(void) {
         memset(&pr, 0, sizeof pr);
         CHECK(lib_scan(&share, "share2", "Lib", NULL, g_out, NULL, &pr) == 0);
         CHECK(sh.opens == 1); /* the refusal is this reader's now */
+    }
+
+    /* #1001: a game's folder six folders down a share, its update in a subfolder of that folder
+     * and an add-on one further down. All of them are listed, each as what it is, though they
+     * share a title id; with the walk held to six folders the two below it are left out, and the
+     * result says it is not whole ("depth") instead of calling itself complete. */
+    {
+        static const char game[] = "Games/Consoles/Sony/PS5/PKGs/CUSA36543-Game";
+        static const char cid[] = "UP8103-CUSA36543_00-NESTEDGAME000000";
+        share_t sh = { &fs, NULL, 0, 0, 0, 0, 0, 0 };
+        xfs_t share = { &k_share_ops, &sh };
+        char share_json[700], rel[512];
+        snprintf(share_json, sizeof share_json, "%s/share3.json", g_out);
+        snprintf(rel, sizeof rel, "%s/base.pkg", game);
+        put_pkg_as(rel, "01.00", "gd", "Nested Game", "CUSA36543", cid);
+        snprintf(rel, sizeof rel, "%s/update next to it.pkg", game);
+        put_pkg_as(rel, "01.07", "gp", "Nested Game", "CUSA36543", cid);
+        snprintf(rel, sizeof rel, "%s/backport (5.xx to 10.xx)/update.pkg", game);
+        put_pkg_as(rel, "02.00", "gp", "Nested Game", "CUSA36543", cid);
+        snprintf(rel, sizeof rel, "%s/extras/dlc/addon.pkg", game);
+        put_pkg_as(rel, "01.00", "ac", "Nested Game Add-On", "CUSA36543", "UP8103-CUSA36543_00-NESTEDADDON00000");
+        memset(&pr, 0, sizeof pr);
+        CHECK(lib_scan(&share, "share3", "", NULL, g_out, NULL, &pr) == 0);
+        j = slurp(share_json);
+        CHECK(j != NULL);
+        if (j) {
+            CHECK(strstr(j, "\"complete\":true") != NULL);
+            CHECK(strstr(j, "CUSA36543-Game/base.pkg\"") &&
+                  strstr(j, "\"version\":\"01.00\",\"category\":\"gd\",\"type\":\"game\""));
+            CHECK(strstr(j, "CUSA36543-Game/update next to it.pkg\"") &&
+                  strstr(j, "\"version\":\"01.07\",\"category\":\"gp\",\"type\":\"patch\""));
+            CHECK(strstr(j, "backport (5.xx to 10.xx)/update.pkg\"") &&
+                  strstr(j, "\"version\":\"02.00\",\"category\":\"gp\",\"type\":\"patch\""));
+            CHECK(strstr(j, "extras/dlc/addon.pkg\"") && strstr(j, "\"category\":\"ac\",\"type\":\"dlc\""));
+            free(j);
+        }
+        memset(&pr, 0, sizeof pr);
+        memset(&lim, 0, sizeof lim);
+        lim.depth_max = 6;
+        CHECK(lib_scan(&share, "share3", "", NULL, g_out, &lim, &pr) == 0);
+        j = slurp(share_json);
+        CHECK(j != NULL);
+        if (j) {
+            CHECK(strstr(j, "CUSA36543-Game/base.pkg\"") && strstr(j, "update next to it.pkg\""));
+            CHECK(!strstr(j, "backport (5.xx to 10.xx)/update.pkg") && !strstr(j, "addon.pkg"));
+            CHECK(strstr(j, "\"complete\":false") && strstr(j, "\"stopped\":\"depth\""));
+            free(j);
+        }
+        CHECK(strstr(g_left_out, "share3: 2 folders too deep, 1 packages not read") != NULL);
+        /* the limit as shipped: twelve folders down is read, thirteen is not, and the result says so */
+        put("n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/n12/twelve.exfat", "t", 1);
+        put("n1/n2/n3/n4/n5/n6/n7/n8/n9/n10/n11/n12/n13/thirteen.exfat", "t", 1);
+        memset(&pr, 0, sizeof pr);
+        CHECK(lib_scan(&share, "share3", "", NULL, g_out, NULL, &pr) == 0);
+        j = slurp(share_json);
+        CHECK(j && strstr(j, "twelve.exfat") && !strstr(j, "thirteen.exfat") && strstr(j, "addon.pkg\"") &&
+              strstr(j, "\"stopped\":\"depth\""));
+        free(j);
+    }
+
+    /* #1001: a backport folder laid over the game (sce_sys/, fakelib/) with the backported update
+     * package kept beside them. The folder is listed as a backport, and so is the package: the walk
+     * used to stop at a folder holding sce_sys/ and never list the package next to it. The dump's
+     * own subfolders are still not walked. */
+    {
+        static const char bp[] = "BP/PPSA36543-Game/backport (5.xx to 10.xx)";
+        static const char cid[] = "UP8103-PPSA36543_00-POPPYCHAPTERFIVE";
+        static const char pj[] = "{\"titleId\":\"PPSA36543\",\"contentId\":\"UP8103-PPSA36543_00-POPPYCHAPTERFIVE\","
+                                 "\"contentVersion\":\"02.000.000\",\"localizedParameters\":{\"defaultLanguage\":\"en-US\","
+                                 "\"en-US\":{\"titleName\":\"Backported Game\"}}}";
+        share_t sh = { &fs, NULL, 0, 0, 0, 0, 0, 0 };
+        xfs_t share = { &k_share_ops, &sh };
+        char share_json[700], rel[512];
+        snprintf(share_json, sizeof share_json, "%s/share4.json", g_out);
+        put_pkg_as("BP/PPSA36543-Game/base.pkg", "01.00", "gd", "Backported Game", "PPSA36543", cid);
+        snprintf(rel, sizeof rel, "%s/sce_sys/param.json", bp);
+        put(rel, pj, sizeof pj - 1);
+        snprintf(rel, sizeof rel, "%s/fakelib/libSceAgc.sprx", bp);
+        put(rel, "lib", 3);
+        snprintf(rel, sizeof rel, "%s/eboot.bin", bp);
+        put(rel, "elf", 3);
+        snprintf(rel, sizeof rel, "%s/Backported Game backport.pkg", bp);
+        put_pkg_as(rel, "02.00", "gp", "Backported Game", "PPSA36543", cid);
+        snprintf(rel, sizeof rel, "%s/._Backported Game backport.pkg", bp);
+        put(rel, "junk", 4);
+        snprintf(rel, sizeof rel, "%s/data/never.pkg", bp);
+        put_pkg_as(rel, "03.00", "gp", "Backported Game", "PPSA36543", cid);
+        memset(&pr, 0, sizeof pr);
+        CHECK(lib_scan(&share, "share4", "BP", NULL, g_out, NULL, &pr) == 0);
+        j = slurp(share_json);
+        CHECK(j != NULL);
+        if (j) {
+            CHECK(strstr(j, "\"complete\":true") != NULL);
+            CHECK(count_items(j) == 3);
+            CHECK(strstr(j, "\"path\":\"BP/PPSA36543-Game/base.pkg\"") != NULL);
+            CHECK(strstr(j, "\"kind\":\"folder\",\"path\":\"BP/PPSA36543-Game/backport (5.xx to 10.xx)\"") != NULL);
+            CHECK(strstr(j, "\"backport\":true") != NULL);
+            CHECK(strstr(j, "backport (5.xx to 10.xx)/Backported Game backport.pkg\"") &&
+                  strstr(j, "\"version\":\"02.00\",\"category\":\"gp\",\"type\":\"patch\""));
+            CHECK(!strstr(j, "never.pkg") && !strstr(j, "._Backported"));
+            free(j);
+        }
     }
 
     /* a bad source id is refused before anything is read */

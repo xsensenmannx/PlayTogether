@@ -1659,7 +1659,8 @@ static void r_tailnet(const char *b, size_t n, uint8_t *out, int fd) {
 }
 
 /* {op?}: the USB Ethernet adapter, experimental (AVA1 usbnet, usbnet.h): its status, and on / off
- * from the console. A static address stays the app's to set. Answers the helper's status JSON. */
+ * (the adapter, and its large packets) from the console. A static address stays the app's to set.
+ * Answers the helper's status JSON. */
 static void r_usbnet(const char *b, size_t n, uint8_t *out, int fd) {
     char op[16], req[48];
     const uint8_t *t;
@@ -1674,7 +1675,7 @@ static void r_usbnet(const char *b, size_t n, uint8_t *out, int fd) {
         return;
     }
     if (!op[0]) snprintf(op, sizeof op, "status");
-    if (strcmp(op, "status") && strcmp(op, "enable") && strcmp(op, "disable")) {
+    if (strcmp(op, "status") && strcmp(op, "enable") && strcmp(op, "disable") && strcmp(op, "large_on") && strcmp(op, "large_off")) {
         send_bad(fd, "bad_op");
         return;
     }
@@ -2002,6 +2003,9 @@ static void *play_job(void *arg) {
             snprintf(path, sizeof path, "%s/%s", res.location, PLAY_APP_TITLE_ID);
             k = (size_t)snprintf(req, sizeof req, "{\"src_path\":\"");
             k += webui_json_escape(req + k, sizeof req - k, path, strlen(path));
+            /* The escape returns the length it wanted: a path that didn't fit must not be
+             * closed past the buffer. */
+            if (k + 3 > sizeof req) k = sizeof req - 3;
             memcpy(req + k, "\"}", 3);
             st = play_call(AVA1_METHOD_APP_REGISTER, req, k + 2, out, &t, &tl);
             if (st != AVA1_STATUS_OK) {
@@ -2070,24 +2074,27 @@ static void r_play_app_open(const char *b, size_t n, uint8_t *out, int fd) {
     else send_json(fd, 200, "{}", 2);
 }
 
-/* {} -> {"installed":{"version","path","registered"}|null,"staged":{"version"}|null,"store_managed",
+/* {} -> {"installed":{"kind":"folder"|"pkg","version","path","registered"}|null,"staged":{"version"}|null,"store_managed",
  * "store_busy","running","install":{"state","done","total","error"?,"registered_by"?,"pending"?,
  * "register_error"?}} */
 static void r_play_app(const char *b, size_t n, uint8_t *out, int fd) {
     char loc[PLAY_APP_LOCATION_MAX], dir[PLAY_APP_LOCATION_MAX + 16], iv[PLAY_APP_VERSION_MAX], sv[PLAY_APP_VERSION_MAX];
-    char json[2048];
+    char json[2048], ppath[64];
     size_t at = 0;
-    int have_i, have_s, running;
+    int have_i, have_s, running, pkg;
     (void)b;
     (void)n;
     (void)play_app_target("", loc, sizeof loc);
     snprintf(dir, sizeof dir, "%s/%s", loc, PLAY_APP_TITLE_ID);
-    have_i = play_app_version("", dir, iv, sizeof iv) == 1;
+    /* Installed from its package: that is the install, whatever folder is left. */
+    pkg = play_app_pkg_installed("", ppath, sizeof ppath, iv, sizeof iv) == 1;
+    if (pkg) snprintf(dir, sizeof dir, "%s", ppath);
+    have_i = pkg || play_app_version("", dir, iv, sizeof iv) == 1;
     have_s = play_app_version("", PLAY_APP_KEPT_DIR, sv, sizeof sv) == 1;
     running = play_running(out, NULL, NULL) == 1;
     put_fmt(json, sizeof json, &at, "{\"installed\":");
     if (have_i) {
-        put_fmt(json, sizeof json, &at, "{");
+        put_fmt(json, sizeof json, &at, "{\"kind\":\"%s\",", pkg ? "pkg" : "folder");
         put_str(json, sizeof json, &at, "version", iv);
         put_fmt(json, sizeof json, &at, ",");
         put_str(json, sizeof json, &at, "path", dir);
@@ -2105,7 +2112,7 @@ static void r_play_app(const char *b, size_t n, uint8_t *out, int fd) {
         put_fmt(json, sizeof json, &at, "null");
     }
     put_fmt(json, sizeof json, &at, ",\"store_managed\":%s,\"store_busy\":%s,\"running\":%s,\"install\":{",
-            have_i && play_app_store_managed("", loc, iv) ? "true" : "false", play_app_store_busy("") ? "true" : "false",
+            have_i && !pkg && play_app_store_managed("", loc, iv) ? "true" : "false", play_app_store_busy("") ? "true" : "false",
             running ? "true" : "false");
     pthread_mutex_lock(&g_play_mu);
     put_fmt(json, sizeof json, &at, "\"state\":\"%s\",\"done\":%llu,\"total\":%llu", play_state_name(g_play.state),
@@ -2128,8 +2135,9 @@ static void r_play_app(const char *b, size_t n, uint8_t *out, int fd) {
     send_json(fd, 200, json, at);
 }
 
-/* {"confirm_store"?:bool}: starts the job. 409 install_running, store_busy, store_managed (a copy the
- * other app installed, without confirm_store); 404 not_staged. */
+/* {"confirm_store"?:bool}: starts the job. 409 install_running, store_busy, pkg_installed (installed
+ * from its package: never overlaid with a folder), store_managed (a copy the other app installed,
+ * without confirm_store); 404 not_staged. */
 static void r_play_app_install(const char *b, size_t n, uint8_t *out, int fd) {
     char loc[PLAY_APP_LOCATION_MAX], dir[PLAY_APP_LOCATION_MAX + 16], iv[PLAY_APP_VERSION_MAX], sv[PLAY_APP_VERSION_MAX];
     int confirm = 0, busy;
@@ -2142,6 +2150,10 @@ static void r_play_app_install(const char *b, size_t n, uint8_t *out, int fd) {
     }
     if (play_app_store_busy("")) {
         send_error(fd, 409, "store_busy", 10);
+        return;
+    }
+    if (play_app_pkg_installed("", NULL, 0, NULL, 0) == 1) {
+        send_error(fd, 409, "pkg_installed", 13);
         return;
     }
     if (play_app_version("", PLAY_APP_KEPT_DIR, sv, sizeof sv) != 1) {
@@ -2202,18 +2214,28 @@ static void r_apps_icon(const char *b, size_t n, uint8_t *out, int fd) {
     send_error(fd, 409, err, strlen(err));
 }
 
-/* {pid}: PROCESS_KILL (SIGKILL), as the PC app's Processes screen sends it, for a game or a payload only
- * (webui_proc_kill_refusal: never the helper, never a system process, never a pid the list does not
- * show). 409 kill_failed with the errno text when the kernel says no. */
+/* {pid, comm?, title_id?}: PROCESS_KILL (SIGKILL), as the PC app's Processes screen sends it, for a game
+ * or a payload only (webui_proc_kill_refusal: never the helper, never a system process, never a pid the
+ * list does not show). `comm` and `title_id` are what the page showed at that pid when the person chose
+ * it: when given, the pid must still be that process (404 not_running otherwise: theirs ended while the
+ * question was open and the number went to another). A page that sends only {pid} is served as before.
+ * 409 kill_failed with the errno text when the kernel says no. */
 static void r_proc_kill(const char *b, size_t n, uint8_t *out, int fd) {
-    char req[48], reason[API_CAUSE_MAX];
+    char req[48], reason[API_CAUSE_MAX], comm[64], tid[32];
     const uint8_t *t;
     size_t ol, tl;
     uint64_t pid;
-    int ok = 0, k, st;
+    int ok = 0, k, st, has_comm, has_tid;
     const char *why;
     if (webui_json_u64(b, n, "pid", &pid) != 1 || pid > 0x7fffffffu) {
         send_bad(fd, "bad_pid");
+        return;
+    }
+    has_comm = webui_json_str(b, n, "comm", comm, sizeof comm);
+    has_tid = webui_json_str(b, n, "title_id", tid, sizeof tid);
+    if (has_comm < 0 || has_tid < 0) {
+        /* said, but not a name the list could hold: it can not be the process shown */
+        send_error(fd, 404, "not_running", 11);
         return;
     }
     if (room_refuses(b, n, fd)) return;
@@ -2222,7 +2244,7 @@ static void r_proc_kill(const char *b, size_t n, uint8_t *out, int fd) {
         send_status_error(fd, st, out, ol);
         return;
     }
-    why = webui_proc_kill_refusal((const char *)t, tl, pid);
+    why = webui_proc_kill_refusal_seen((const char *)t, tl, pid, has_comm == 1 ? comm : NULL, has_tid == 1 ? tid : NULL);
     if (why) {
         send_error(fd, strcmp(why, "not_running") == 0 ? 404 : 403, why, strlen(why));
         return;
@@ -2489,7 +2511,7 @@ static void r_cleanup_cancel(const char *b, size_t n, uint8_t *out, int fd) {
 /* The live settings. g_set_mu is held across a save, so two /api/settings/set calls never write
  * the file at once and memory always matches what is on disk. */
 static pthread_mutex_t g_set_mu = PTHREAD_MUTEX_INITIALIZER;
-static webui_settings_t g_set = { 0, 1, 1, 0, 0, 0 };
+static webui_settings_t g_set = { 0, 1, 1, 0, 0, 0, 0 };
 /* Whether webui.json was on the console when the helper started, or has been saved since: a PC that
  * turned Minion off re-applies that when the file is gone (the folder was wiped), and only then. */
 static int g_saved = 0;
@@ -2509,6 +2531,7 @@ void webui_api_settings_init(const webui_settings_t *s, int saved) {
     pthread_mutex_lock(&g_set_mu);
     g_set = *s;
     g_saved = saved ? 1 : 0;
+    webui_smb_set_read_ahead(s->smb_read_ahead);
     pthread_mutex_unlock(&g_set_mu);
 }
 
@@ -2523,7 +2546,8 @@ void webui_api_settings_init(const webui_settings_t *s, int saved) {
  * stops right after). `start_cheats`: the page opens on Cheats instead of Home (#584).
  * `tz_min`: the time zone chosen by hand (minutes ahead of UTC), null for Automatic (#978);
  * `tz_auto` / `tz_auto_src`: what Automatic gives now and from where (null / "none": the console
- * does not say). */
+ * does not say). `smb_read_ahead`: copies from a network share keep several reads in flight on a
+ * second thread (#1017, on by default; off reads one part at a time). */
 static void send_settings(int fd, const webui_settings_t *s) {
     char json[640], addr[INET_ADDRSTRLEN], tz[96];
     int busy, failed, k, auto_src;
@@ -2540,11 +2564,12 @@ static void send_settings(int fd, const webui_settings_t *s) {
     (void)k;
     if (!s->lan || !webui_lan_addr(addr)) addr[0] = '\0';
     k = snprintf(json, sizeof json,
-                 "{\"lan\":%s,\"tile\":%s,\"enabled\":%s,\"start_cheats\":%s,\"tile_busy\":%s,\"tile_failed\":%s,"
+                 "{\"lan\":%s,\"tile\":%s,\"enabled\":%s,\"start_cheats\":%s,\"smb_read_ahead\":%s,\"tile_busy\":%s,\"tile_failed\":%s,"
                  "\"tile_result\":\"%s\",\"tile_error\":\"%s\",\"version\":\"%s\",\"addr\":\"%s\",\"tz_min\":%s,"
                  "\"tz_auto_src\":\"%s\"}",
                  s->lan ? "true" : "false", s->tile ? "true" : "false", s->enabled ? "true" : "false",
-                 s->start_cheats ? "true" : "false", busy ? "true" : "false", failed ? "true" : "false",
+                 s->start_cheats ? "true" : "false", s->smb_read_ahead ? "true" : "false", busy ? "true" : "false",
+                 failed ? "true" : "false",
                  webui_tile_result_name(result), webui_tile_last_error(), PS5UPLOAD2_VERSION, addr, tz,
                  webui_tz_src_name(auto_src));
     if (k < 0 || (size_t)k >= sizeof json) {
@@ -2672,7 +2697,7 @@ static int apply_locked(const webui_settings_t *old, const webui_settings_t *s, 
     return s->enabled != old->enabled;
 }
 
-/* {lan?, tile?, enabled?, start_cheats?, tz_min?}: saved first (the file is the truth at the next start), then answered
+/* {lan?, tile?, enabled?, start_cheats?, smb_read_ahead?, tz_min?}: saved first (the file is the truth at the next start), then answered
  * with the new settings, then applied: a `lan` change rebinds the listener on a thread of its own,
  * a `tile` change (or tile:true again) registers or removes the tile on the tile thread, and
  * enabled:false (Settings -> Turn off PS5Upload Minion) removes the tile and then stops this
@@ -2681,6 +2706,7 @@ static int apply_locked(const webui_settings_t *old, const webui_settings_t *s, 
 static void r_settings_set(const char *b, size_t n, uint8_t *out, int fd) {
     webui_settings_t old, s;
     int lan, tile, enabled, start_cheats, has_lan, has_tile, has_enabled, has_start, server, changed;
+    int read_ahead = 0, has_read_ahead;
     int has_tz = 0, tz_auto = 0;
     long long tz = 0;
     (void)out;
@@ -2714,18 +2740,24 @@ static void r_settings_set(const char *b, size_t n, uint8_t *out, int fd) {
         send_bad(fd, "bad_start_cheats");
         return;
     }
+    has_read_ahead = webui_json_bool(b, n, "smb_read_ahead", &read_ahead);
+    if (has_read_ahead < 0) {
+        send_bad(fd, "bad_smb_read_ahead");
+        return;
+    }
     pthread_mutex_lock(&g_set_mu);
     old = s = g_set;
     if (has_lan) s.lan = lan;
     if (has_tile) s.tile = tile;
     if (has_enabled) s.enabled = enabled;
     if (has_start) s.start_cheats = start_cheats;
+    if (has_read_ahead) s.smb_read_ahead = read_ahead ? 1 : 0;
     if (has_tz) {
         s.tz_set = !tz_auto;
         s.tz_min = tz_auto ? 0 : (int)tz;
     }
     changed = s.lan != old.lan || s.tile != old.tile || s.enabled != old.enabled || s.start_cheats != old.start_cheats ||
-              s.tz_set != old.tz_set || s.tz_min != old.tz_min;
+              s.smb_read_ahead != old.smb_read_ahead || s.tz_set != old.tz_set || s.tz_min != old.tz_min;
     if (changed && webui_settings_save(WEBUI_SETTINGS_PATH, &s) != 0) {
         pthread_mutex_unlock(&g_set_mu);
         send_error(fd, 500, "save_failed", 11);
@@ -2733,6 +2765,9 @@ static void r_settings_set(const char *b, size_t n, uint8_t *out, int fd) {
     }
     g_set = s;
     if (changed) g_saved = 1;
+    webui_smb_set_read_ahead(s.smb_read_ahead);
+    if (s.smb_read_ahead != old.smb_read_ahead)
+        fprintf(stderr, "webui: faster copy from network shares (read-ahead) %s\n", s.smb_read_ahead ? "on" : "off");
     if (s.tz_set != old.tz_set || s.tz_min != old.tz_min) {
         if (s.tz_set) fprintf(stderr, "webui: time zone set by hand to %+d min\n", s.tz_min);
         else fprintf(stderr, "webui: time zone set to Automatic\n");
@@ -3421,7 +3456,7 @@ static void s_save_text(const webui_req_t *r, const uint8_t *pre, size_t pre_len
     wf_text_pre_t pc;
     int create = 0, rc;
     if (total > WF_TEXT_MAX + XFER_TEXT_HEAD) {
-        drain_then(fd, total - pre_len);
+        drain_then(fd, total > pre_len ? total - pre_len : 0);
         send_error(fd, 413, "too_large", 9);
         return;
     }
@@ -3431,7 +3466,7 @@ static void s_save_text(const webui_req_t *r, const uint8_t *pre, size_t pre_len
         both = g_up.state == UP_RECEIVING && g_dl.state == DL_SENDING;
         pthread_mutex_unlock(&g_xfer_mu);
         if (both || pthread_mutex_trylock(&g_text_mu) != 0) {
-            drain_then(fd, total - pre_len);
+            drain_then(fd, total > pre_len ? total - pre_len : 0);
             send_error(fd, 409, "busy", 4);
             return;
         }

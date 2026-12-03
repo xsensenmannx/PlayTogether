@@ -367,10 +367,22 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
       return next;
     });
   }, []);
+  // What the bar acts on and counts: the picked games that are on screen now. One hidden by a
+  // filter or a search since it was picked is left alone.
   const selectedGames = useMemo(
-    () => games.filter((g) => selected.has(g.game_id)),
-    [games, selected],
+    () => shown.filter((g) => selected.has(g.game_id)),
+    [shown, selected],
   );
+  const allShownSelected = shown.length > 0 && selectedGames.length === shown.length;
+  // A game a rescan no longer finds is no longer picked.
+  useEffect(() => {
+    setSelected((prev) => {
+      if (prev.size === 0) return prev;
+      const have = new Set(games.map((g) => g.game_id));
+      const next = new Set([...prev].filter((id) => have.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [games]);
   const endSelect = () => {
     setSelecting(false);
     setSelected(new Set());
@@ -463,7 +475,7 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
     "Choose the folder that holds your games",
   );
   async function addFolder() {
-    const path = await pickPath({ mode: "folder", title: pickFolderTitle });
+    const path = await pickPath({ purpose: "sources", mode: "folder", title: pickFolderTitle });
     if (path) await addCollectionRoot(path);
   }
   /** "Add a folder", with a ▾ for a folder on a saved server (NAS, FTP, SFTP, WebDAV). The
@@ -471,6 +483,7 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
    *  until the Collection already had a folder (#534). */
   const addFolderButton = (primary: boolean) => (
     <BrowseButton
+      purpose="sources"
       mode="folder"
       remote
       primary={primary}
@@ -1202,20 +1215,20 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
         // The selection's actions, kept in view while the grid scrolls.
         <div className="sticky bottom-3 z-20 mt-4 flex flex-wrap items-center gap-2 rounded-[var(--radius-card)] border border-[var(--glass-edge)] bg-[var(--color-float)] px-4 py-3 text-sm shadow-lg backdrop-blur">
           <span className="me-auto tabular-nums">
-            {tr("collection.selected_n", { n: selected.size }, "{n} selected")}
+            {tr("collection.selected_n", { n: selectedGames.length }, "{n} selected")}
           </span>
           <Button
             size="sm"
             variant="ghost"
             onClick={() =>
               setSelected(
-                selected.size === shown.length && shown.length > 0
+                allShownSelected
                   ? new Set()
                   : new Set(shown.map((g) => g.game_id)),
               )
             }
           >
-            {selected.size === shown.length && shown.length > 0
+            {allShownSelected
               ? tr("collection.select_none", undefined, "Select none")
               : tr(
                   "collection.select_all",
@@ -1227,7 +1240,7 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
             size="sm"
             variant="primary"
             leftIcon={<Send size={13} />}
-            disabled={selected.size === 0}
+            disabled={selectedGames.length === 0}
             onClick={() => setSendOpen(true)}
           >
             {tr("collection.send_many", undefined, "Send to PS5…")}
@@ -1245,7 +1258,7 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
             size="sm"
             variant="secondary"
             leftIcon={<ShieldCheck size={13} />}
-            disabled={selected.size === 0}
+            disabled={selectedGames.length === 0}
             onClick={checkSelected}
           >
             {tr("collection.check_many_go", undefined, "Check copies")}

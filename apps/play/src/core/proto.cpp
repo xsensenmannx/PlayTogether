@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "proto.hpp"
 
+#include "chat.hpp"
 #include "json.hpp"
 
 #include <cstdio>
@@ -31,6 +32,16 @@ void copy(char *dst, std::size_t cap, const json::Doc &d, int i) noexcept
 {
     if (!d.str(i, dst, cap))
         dst[0] = 0;
+}
+
+// A name another computer chose, as it is drawn (chat::clean_from: none of the characters the
+// canvas reads as the app's own translated words, no control or direction marks).
+void copy_shown(char *dst, std::size_t cap, const json::Doc &d, int i) noexcept
+{
+    char raw[320];
+    if (!d.str(i, raw, sizeof raw))
+        raw[0] = 0;
+    chat::clean_from(raw, dst, cap);
 }
 } // namespace
 
@@ -138,6 +149,9 @@ std::size_t hello_ex(char *out, std::size_t cap, const char *code, const char *r
         w.raw("\"media\":false,");
     if (x.group && *x.group)
         w.raw("\"group\":").str(x.group).raw(",");
+    // Asking to watch: a new guest's own hello only (never a resume, never another controller).
+    if (x.viewer && (!resume || !*resume) && !x.no_media && !(x.group && *x.group))
+        w.raw("\"role\":\"viewer\",");
     if (x.rooms)
         w.raw("\"proto\":2,\"caps\":[").raw(kRoomFeatures).raw("],");
     w.raw("\"client\":{\"kind\":\"ps5\",\"app\":\"play\",\"v\":").str(caps.version);
@@ -149,11 +163,36 @@ std::size_t hello_ex(char *out, std::size_t cap, const char *code, const char *r
     return w.ok() ? w.len() : 0;
 }
 
+namespace
+{
+// A viewer's block ({"paused", "why", "talk"}) at `v`, when it is one.
+void read_viewer(const json::Doc &d, int v, GuestEvent &ev) noexcept
+{
+    if (d.type(v) != json::Type::object)
+        return;
+    ev.has_viewer = true;
+    ev.v_paused = d.boolean(d.get(v, "paused"));
+    ev.v_talk = d.boolean(d.get(v, "talk"));
+    copy(ev.v_why, sizeof ev.v_why, d, d.get(v, "why"));
+    const int as = d.get(v, "asked_seat");
+    ev.has_asked_seat = d.type(as) == json::Type::boolean;
+    ev.v_asked_seat = d.boolean(as);
+}
+} // namespace
+
+std::size_t seat_ask(char *out, std::size_t cap) noexcept
+{
+    json::Writer w(out, cap);
+    w.raw("{\"seat_ask\":true}");
+    return w.ok() ? w.len() : 0;
+}
+
 bool parse_guest(const char *text, std::size_t len, GuestEvent &ev) noexcept
 {
     ev = GuestEvent{};
-    json::Token toks[320];
-    json::Doc d(toks, 320);
+    // (the status carries the room beside it: four players, four viewers and what it can do)
+    json::Token toks[400];
+    json::Doc d(toks, 400);
     if (!d.parse(text, len) || d.type(0) != json::Type::object)
         return false;
     int v;
@@ -175,6 +214,13 @@ bool parse_guest(const char *text, std::size_t len, GuestEvent &ev) noexcept
         ev.player = static_cast<int>(d.integer(d.get(0, "player")));
         ev.hevc = d.boolean(d.get(0, "hevc"));
         copy(ev.lobby, sizeof ev.lobby, d, d.get(0, "lobby"));
+        // "player" or "viewer" (an engine from before viewers says neither), a viewer's block,
+        // and whether the engine knows viewers at all
+        copy(ev.role_word, sizeof ev.role_word, d, d.get(0, "role"));
+        read_viewer(d, d.get(0, "viewer"), ev);
+        const int caps = d.get(0, "caps");
+        for (std::uint32_t i = 0; d.type(caps) == json::Type::array && i < d.count(caps); ++i)
+            ev.cap_viewers = ev.cap_viewers || d.str_is(d.item(caps, i), "viewers");
         if (ev.type == GuestEvent::refused)
         {
             // The engine says `tries_left` (a stand-in once said `left`).
@@ -203,7 +249,7 @@ bool parse_guest(const char *text, std::size_t len, GuestEvent &ev) noexcept
         ev.player = static_cast<int>(d.integer(d.get(v, "player")));
         const int r = d.get(v, "rtt_ms");
         ev.rtt_ms = d.type(r) == json::Type::number ? static_cast<int>(d.integer(r)) : -1;
-        copy(ev.host, sizeof ev.host, d, d.get(v, "host"));
+        copy_shown(ev.host, sizeof ev.host, d, d.get(v, "host"));
         copy(ev.state, sizeof ev.state, d, d.get(v, "state"));
         copy(ev.plays_as, sizeof ev.plays_as, d, d.get(v, "plays_as"));
         copy(ev.host_user, sizeof ev.host_user, d, d.get(v, "host_user"));
@@ -212,7 +258,38 @@ bool parse_guest(const char *text, std::size_t len, GuestEvent &ev) noexcept
         ev.stream_seat = d.boolean(d.get(v, "stream_seat"));
         ev.move_first = d.boolean(d.get(v, "move_first"));
         ev.took_host = d.boolean(d.get(v, "took_host"));
+        copy(ev.role_word, sizeof ev.role_word, d, d.get(v, "role"));
+        read_viewer(d, d.get(v, "viewer"), ev);
         return true;
+    }
+    // The host moved this guest between a seat and watching: {"role": {"role", "player", "was"}},
+    // with the viewer's block beside it when they now watch.
+    if (d.type(v = d.get(0, "role")) == json::Type::object)
+    {
+        ev.type = GuestEvent::role;
+        copy(ev.role_word, sizeof ev.role_word, d, d.get(v, "role"));
+        ev.player = static_cast<int>(d.integer(d.get(v, "player")));
+        ev.was = static_cast<int>(d.integer(d.get(v, "was")));
+        read_viewer(d, d.get(0, "viewer"), ev);
+        return ev.role_word[0] != 0;
+    }
+    if (d.type(v = d.get(0, "viewer")) == json::Type::object)
+    {
+        ev.type = GuestEvent::viewer;
+        read_viewer(d, v, ev);
+        return true;
+    }
+    // The answer to a viewer's ask for a seat: {"seat_ask": {"ok": true, "shown_s": n}} or
+    // {"seat_ask": {"ok": false, "why", "retry_s"?}}.
+    if (d.type(v = d.get(0, "seat_ask")) == json::Type::object)
+    {
+        ev.type = GuestEvent::seat_ask;
+        ev.sa_ok = d.boolean(d.get(v, "ok"));
+        ev.sa_shown_s = static_cast<int>(d.integer(d.get(v, "shown_s")));
+        copy(ev.sa_why, sizeof ev.sa_why, d, d.get(v, "why"));
+        const int r = d.get(v, "retry_s");
+        ev.sa_retry_s = d.type(r) == json::Type::number ? static_cast<int>(d.integer(r)) : -1;
+        return ev.sa_ok || ev.sa_why[0];
     }
     const int ru = d.get(0, "rumble"), li = d.get(0, "light");
     if (ru >= 0 || li >= 0)
@@ -253,6 +330,9 @@ bool parse_guest(const char *text, std::size_t len, GuestEvent &ev) noexcept
         copy(ev.challenge, sizeof ev.challenge, d, d.get(0, "c"));
         copy(ev.pk, sizeof ev.pk, d, d.get(0, "pk"));
         copy(ev.why, sizeof ev.why, d, d.get(0, "why"));
+        // "ok" over the hub: the token the hello then resumes with, and "viewer" when let in to watch
+        copy(ev.token, sizeof ev.token, d, d.get(0, "token"));
+        copy(ev.role_word, sizeof ev.role_word, d, d.get(0, "role"));
         int left = d.get(0, "tries_left");
         if (left < 0)
             left = d.get(0, "left");
@@ -327,7 +407,7 @@ bool parse_found(const char *text, std::size_t len, Found &f) noexcept
     if (port < 1 || port > 65535)
         return false;
     f.port = static_cast<std::uint16_t>(port);
-    copy(f.name, sizeof f.name, d, d.get(0, "name"));
+    copy_shown(f.name, sizeof f.name, d, d.get(0, "name"));
     copy(f.version, sizeof f.version, d, d.get(0, "version"));
     copy(f.id, sizeof f.id, d, d.get(0, "id"));
     const double t = d.num(d.get(0, "together"), 0);

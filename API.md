@@ -1,4 +1,7 @@
-# The PS5Upload API
+# The Play Together engine API
+
+The host engine keeps the upstream `PS5UPLOAD_*` environment variable names for
+compatibility; they configure the Play Together host.
 
 Everything the app does with a console goes through its engine, and the engine is an HTTP server
 you can call too: from a script, a home automation, or an AI agent ([MCP.md](MCP.md)).
