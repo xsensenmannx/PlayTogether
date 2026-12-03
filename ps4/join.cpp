@@ -327,8 +327,43 @@ static bool join_has_scheme(const char *text, const char *scheme)
 /* Aus einer Join-Seite (â€¦/join#i=â€¦) oder einer Basis-URL wird der
  * WebSocket-Pfad der Engine. Der Host veroeffentlicht seinen Internet-Link
  * bereits als â€¦/<basis>/api/join/ws; beide Formen sind erlaubt. */
-static void join_ws_path(const char *raw_path, char *out, size_t out_size)
+/* Host und Port fuer Meldungen und den HTTP-Host-Header. IPv6-Literale
+ * muessen in eckigen Klammern stehen, sonst ist der Port nicht eindeutig. */
+static void join_endpoint_text(const char *host, int port, char *out, size_t out_size)
 {
+    if (host && strchr(host, ':'))
+        snprintf(out, out_size, "[%s]:%d", host, port);
+    else
+        snprintf(out, out_size, "%s:%d", host ? host : "", port);
+}
+
+static bool join_parse_port(const char *digits, int *out_port,
+                            char *error, size_t error_size)
+{
+    if (!digits || !digits[0])
+    {
+        snprintf(error, error_size, "Port fehlt nach dem Doppelpunkt.");
+        return false;
+    }
+    for (const char *cursor = digits; *cursor; cursor++)
+    {
+        if (*cursor < '0' || *cursor > '9')
+        {
+            snprintf(error, error_size, "Port ist keine Zahl.");
+            return false;
+        }
+    }
+    int value = atoi(digits);
+    if (value < 1 || value > 65535)
+    {
+        snprintf(error, error_size, "Port muss zwischen 1 und 65535 liegen.");
+        return false;
+    }
+    *out_port = value;
+    return true;
+}
+
+static void join_ws_path(const char *raw_path, char *out, size_t out_size){
     char path[160];
     path[0] = 0;
     if (raw_path && raw_path[0] == '/')
@@ -423,40 +458,53 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
         *slash = 0;
     }
 
+    char host_part[80];
     if (start[0] == '[')
     {
-        snprintf(error, error_size, "IPv6 wird noch nicht unterstuetzt. Bitte die IPv4-Adresse eingeben.");
-        return false;
-    }
-
-    char host_part[64];
-    char *colon = strrchr(start, ':');
-    if (colon && strchr(start, ':') == colon)
-    {
-        *colon = 0;
-        const char *digits = colon + 1;
-        if (!digits[0])
+        /* IPv6 mit Port: [2001:db8::1]:19113 */
+        char *close = strchr(start + 1, ']');
+        if (!close)
         {
-            snprintf(error, error_size, "Port fehlt nach dem Doppelpunkt.");
+            snprintf(error, error_size, "IPv6-Adresse ohne schliessende Klammer.");
             return false;
         }
-        for (const char *cursor = digits; *cursor; cursor++)
+        *close = 0;
+        rp_copy(host_part, sizeof(host_part), start + 1);
+        const char *rest = close + 1;
+        if (rest[0] == ':')
         {
-            if (*cursor < '0' || *cursor > '9')
-            {
-                snprintf(error, error_size, "Port ist keine Zahl.");
+            if (!join_parse_port(rest + 1, &port_value, error, error_size))
                 return false;
-            }
         }
-        port_value = atoi(digits);
-        if (port_value < 1 || port_value > 65535)
+        else if (rest[0])
         {
-            snprintf(error, error_size, "Port muss zwischen 1 und 65535 liegen.");
+            snprintf(error, error_size, "Nach der IPv6-Klammer darf nur :PORT stehen.");
             return false;
         }
     }
+    else
+    {
+        int colons = 0;
+        for (const char *cursor = start; *cursor; cursor++)
+        {
+            if (*cursor == ':')
+                colons++;
+        }
+        if (colons == 1)
+        {
+            char *colon = strrchr(start, ':');
+            *colon = 0;
+            rp_copy(host_part, sizeof(host_part), start);
+            if (!join_parse_port(colon + 1, &port_value, error, error_size))
+                return false;
+        }
+        else
+        {
+            /* Kein Doppelpunkt (Name/IPv4) oder mehrere (IPv6 ohne Port). */
+            rp_copy(host_part, sizeof(host_part), start);
+        }
+    }
 
-    rp_copy(host_part, sizeof(host_part), start);
     if (!host_part[0])
     {
         snprintf(error, error_size, "Adresse fehlt.");
@@ -465,11 +513,14 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
     if (strcmp(host_part, "localhost") == 0)
         rp_copy(host_part, sizeof(host_part), "127.0.0.1");
 
-    /* IPv4-Literal oder DNS-Name. Ein Name wird erst beim Verbinden
-     * aufgeloest, damit ein DNS-Ausfall nicht schon das Speichern der
-     * Adresse verhindert. */
-    struct in_addr parsed;
-    if (inet_aton(host_part, &parsed) == 0)
+    /* IPv4-Literal, IPv6-Literal oder DNS-Name. Ein Name wird erst beim
+     * Verbinden aufgeloest, damit ein DNS-Ausfall nicht schon das Speichern
+     * der Adresse verhindert. */
+    struct in_addr parsed4;
+    struct in6_addr parsed6;
+    bool literal4 = inet_aton(host_part, &parsed4) != 0;
+    bool literal6 = inet_pton(AF_INET6, host_part, &parsed6) == 1;
+    if (!literal4 && !literal6)
     {
         bool valid = host_part[0] != 0;
         size_t host_length = strlen(host_part);
@@ -486,8 +537,9 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
         if (!valid)
         {
             snprintf(error, error_size,
-                     "Nur IPv4-Adressen oder DNS-Namen, z.B. 192.168.1.10:19113 "
-                     "oder mein-pc.duckdns.org:19113 (eingegeben: %s).", host_part);
+                     "Nur IPv4-, IPv6-Adressen oder DNS-Namen, z.B. 192.168.1.10:19113, "
+                     "[2001:db8::1]:19113 oder mein-pc.duckdns.org:19113 (eingegeben: %s).",
+                     host_part);
             return false;
         }
     }
@@ -907,7 +959,7 @@ bool RpJoinClient::start(const char *address, const char *guest_name, const char
         rp_log_write("join", "HEVC-Hardware nicht verfuegbar; Host bekommt H.264");
 
     char endpoint[128];
-    snprintf(endpoint, sizeof(endpoint), "%s:%u", host, (unsigned)port);
+    join_endpoint_text(host, port, endpoint, sizeof(endpoint));
     rp_copy(address_text, sizeof(address_text), endpoint);
     rp_copy(name, sizeof(name), guest_name && guest_name[0] ? guest_name : "PS4");
 
@@ -1088,7 +1140,7 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *resolved = 0;
     int gai = getaddrinfo(host_only, service, &hints, &resolved);
@@ -1100,34 +1152,49 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
                  "Host %s nicht gefunden (DNS-Fehler %d).", host_only, gai);
         return false;
     }
-    struct sockaddr_in target;
-    memcpy(&target, resolved->ai_addr, sizeof(target));
-    freeaddrinfo(resolved);
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
+    char endpoint[128];
+    join_endpoint_text(host_only, target_port, endpoint, sizeof(endpoint));
+
+    /* IPv4 und IPv6 in der Reihenfolge, die der Resolver liefert. Jede
+     * Adresse bekommt denselben kurzen Verbindungsversuch; erst wenn keine
+     * antwortet, gilt der Host als nicht erreichbar. */
+    int fd = -1;
+    bool connected = false;
+    int last_error = 0;
+    uint32_t started = rp_now_ms();
+    for (struct addrinfo *address = resolved;
+         address && !connected && !stopping(); address = address->ai_next)
     {
-        snprintf(error, error_size, "Socket: %s", strerror(errno));
-        return false;
-    }
-    join_set_timeouts(fd);
+        if (address->ai_family != AF_INET && address->ai_family != AF_INET6)
+            continue;
 
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0)
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        fd = socket(address->ai_family, SOCK_STREAM, 0);
+        if (fd < 0)
+        {
+            last_error = errno;
+            continue;
+        }
+        join_set_timeouts(fd);
 
-    int rc = connect(fd, (struct sockaddr *)&target, sizeof(target));
-    if (rc < 0 && errno != EINPROGRESS)
-    {
-        snprintf(error, error_size, "Verbindung zu %s:%d: %s", host_only, target_port, strerror(errno));
-        close(fd);
-        return false;
-    }
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0)
+            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-    if (rc < 0)
-    {
-        bool connected = false;
-        uint32_t started = rp_now_ms();
+        int rc = connect(fd, address->ai_addr, address->ai_addrlen);
+        if (rc == 0)
+        {
+            connected = true;
+            break;
+        }
+        if (rc < 0 && errno != EINPROGRESS)
+        {
+            last_error = errno;
+            close(fd);
+            fd = -1;
+            continue;
+        }
+
         while (!stopping() && rp_now_ms() - started < JOIN_CONNECT_TIMEOUT_MS)
         {
             fd_set write_set;
@@ -1148,28 +1215,36 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
                 }
                 else
                 {
-                    snprintf(error, error_size, "Verbindung zu %s:%d: %s",
-                             host_only, target_port, strerror(socket_error ? socket_error : errno));
+                    last_error = socket_error ? socket_error : errno;
                 }
                 break;
             }
             if (ready < 0 && errno != EINTR)
             {
-                snprintf(error, error_size, "select: %s", strerror(errno));
+                last_error = errno;
                 break;
             }
         }
-        if (!connected)
-        {
-            if (!error[0])
-                snprintf(error, error_size, "Zeitueberschreitung bei %s:%d.", host_only, target_port);
-            close(fd);
-            return false;
-        }
+
+        if (connected)
+            break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(resolved);
+
+    if (!connected || fd < 0)
+    {
+        if (last_error)
+            snprintf(error, error_size, "Verbindung zu %s: %s", endpoint, strerror(last_error));
+        else
+            snprintf(error, error_size, "Zeitueberschreitung bei %s.", endpoint);
+        return false;
     }
 
+    int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0)
-        fcntl(fd, F_SETFL, flags);
+        fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
     join_set_timeouts(fd);
 
     if (use_tls)
@@ -1285,17 +1360,20 @@ bool RpJoinClient::handshake(int fd, char *error, size_t error_size)
         pthread_mutex_unlock(&lock);
     }
 
+    char endpoint[128];
+    join_endpoint_text(host_only, target_port, endpoint, sizeof(endpoint));
+
     char request[768];
     int length = snprintf(request, sizeof(request),
                           "GET %s HTTP/1.1\r\n"
-                          "Host: %s:%d\r\n"
+                          "Host: %s\r\n"
                           "Upgrade: websocket\r\n"
                           "Connection: Upgrade\r\n"
                           "Sec-WebSocket-Key: %s\r\n"
                           "Sec-WebSocket-Version: 13\r\n"
                           "User-Agent: PlayTogether-PS4\r\n"
                           "\r\n",
-                          path, host_only, target_port, JOIN_WS_KEY);
+                          path, endpoint, JOIN_WS_KEY);
     if (length <= 0 || length >= (int)sizeof(request))
     {
         snprintf(error, error_size, "HTTP-Anfrage zu lang.");

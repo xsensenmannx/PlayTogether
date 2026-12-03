@@ -56,8 +56,9 @@ PS4-Modell + Firmware + GoldHEN-Version; PS5-Modell + Firmware; Netzaufbau (LAN/
   Play Together-Fenster bestätigen.
 - Auf der PS4: `PLAY TOGETHER` → `HOST-ADRESSE` und `GASTNAME` eintragen,
   bei geschlossener Runde zusätzlich den `CODE`.
-- Im Play Together-Fenster **H.264** und **1080p60** wählen; HEVC nur als zweiten
-  Durchlauf. Der PS4-Hardwaredecoder kann nur H.264; bei HEVC läuft Software.
+- Im Play Together-Fenster **H.264** und **1080p60** wählen; HEVC als zweiten
+  Durchlauf. Der PS4-Hardwaredecoder unterstützt H.264 und HEVC Main; ob HEVC
+  aktiv ist, steht im Log.
 
 **Aktion**
 
@@ -72,8 +73,8 @@ PS4-Modell + Firmware + GoldHEN-Version; PS5-Modell + Firmware; Netzaufbau (LAN/
    Spielernummer zurückkehren.
 5. Mit `L1+R1+Options` verlassen; danach erneut beitreten.
 6. Den Durchlauf mit **H.264 1080p60** wiederholen und einmal auf 720p60
-   stellen. Falls der Host HEVC anbietet, zusätzlich HEVC testen (Software;
-   Ruckler sind dort ein bekanntes Ergebnis).
+   stellen. Falls der Host HEVC anbietet, zusätzlich HEVC testen (Hardware,
+   sonst Software-Fallback).
 
 **Soll**
 
@@ -93,9 +94,9 @@ PS4-Modell + Firmware + GoldHEN-Version; PS5-Modell + Firmware; Netzaufbau (LAN/
   `HOST NICHT ZURUECK`.
 - Verlassen führt zurück zur Join-Auswahl; ein erneuter Beitritt funktioniert
   ohne App-Neustart (Resume innerhalb von 60 s oder neue Anfrage).
-- Bei H.264 steht kein HEVC-Hinweis auf dem Bild. Bei HEVC erscheint
-  `HEVC - SOFTWARE-DECODER`; ruckelt es, ist das ein bekanntes Ergebnis und
-  H.264 der richtige Weg.
+- Bei H.264 steht kein HEVC-Hinweis auf dem Bild. Bei HEVC steht im Log
+  `HEVC-Hardwaredecoder aktiv` oder `HEVC - SOFTWARE-DECODER`; ruckelt die
+  Software, ist H.264 der richtige Weg.
 
 **Melden**
 
@@ -121,25 +122,35 @@ PS4-Modell + Firmware + GoldHEN-Version; PS5-Modell + Firmware; Netzaufbau (LAN/
   `[join] handshake failed` / `connect failed`: Netz, Host-Adresse und Port
   prüfen; der Host muss auf dem PC/Handy laufen und die Runde geöffnet haben.
 
-### 1c — Join über DNS oder öffentliche Adresse (optional)
+### 1c — Join über DNS, IPv6, öffentliche Adresse oder WSS (optional)
 
 **Vorbereitung**
 
-- Im Router `19113/TCP` auf den PC/Handy mit dem Host weiterleiten; oder
-  PS4 und Host über ein VPN in dasselbe Netz bringen. Keinen offenen Port
-  ohne Firewall/Freigabe betreiben: die App spricht plain `ws://`.
-- Im Play Together-Panel die öffentliche IPv4/DNS-Adresse, den sechsstelligen
-  Code und, falls angeboten, den vollständigen Einladungslink ablesen.
+- Für den unverschlüsselten Weg im Router `19113/TCP` auf den PC/Handy mit dem
+  Host weiterleiten; oder PS4 und Host über ein VPN in dasselbe Netz bringen.
+  Keinen offenen Port ohne Firewall/Freigabe betreiben: `ws://` ist nicht
+  verschlüsselt.
+- Für den empfohlenen WSS-Weg einen öffentlichen HTTPS-Endpunkt des Hosts
+  bereitstellen (Reverse Proxy mit gültigem Zertifikat). Adresse z. B.
+  `https://host.example.com` oder `wss://host.example.com`; Port 443 gilt
+  automatisch.
+- Im Play Together-Panel die öffentliche IPv4/IPv6/DNS-Adresse, den
+  sechsstelligen Code und, falls angeboten, den vollständigen Einladungslink
+  ablesen.
 - Auf der PS4 zuerst `HOST-ADRESSE` z. B. `mein-pc.duckdns.org:19113`,
-  `CODE` mit den sechs Zeichen, `BEITRETEN`.
-- Danach den vollständigen Link (`http://…/join#i=…`) in `HOST-ADRESSE`
+  `[2001:db8::1]:19113` oder `https://host.example.com`, `CODE` mit den sechs
+  Zeichen, `BEITRETEN`.
+- Danach den vollständigen Link (`https://…/join#i=…`) in `HOST-ADRESSE`
   einfügen oder den 32-stelligen Hex-Key in `CODE` eintragen und erneut
   beitreten.
 
 **Soll**
 
-- Die DNS-Adresse wird akzeptiert (früher nur IPv4), der Host sieht die
+- DNS-Name, IPv4 und IPv6 (in Klammern) werden akzeptiert; der Host sieht die
   Anfrage und die PS4 spielt nach der Freigabe wie im LAN.
+- Beim WSS-Weg klappt der TLS-Handshake mit CA-Prüfung und SNI; ein falsches
+  oder abgelaufenes Zertifikat führt zu einer lesbaren Meldung, nicht zu einem
+  Hänger.
 - Auch Link-Key und 32-stelliger Key im Code-Feld führen zum Beitritt; im
   Log steht `hello sent (invite)`, ohne dass der Key selbst geloggt wird.
 - Bei falschem Port/NAT kommt eine lesbare Meldung (`Host ... nicht
@@ -147,8 +158,37 @@ PS4-Modell + Firmware + GoldHEN-Version; PS5-Modell + Firmware; Netzaufbau (LAN/
 
 **Melden**
 
-- NAT-/Port-Setup, DNS-Name, ob die Anfrage am Host ankam, Dauer bis zum
-  ersten Bild, FPS. Keine Invite-Keys oder Tokens mitschicken.
+- NAT-/Port-Setup, DNS-Name oder IPv6, ob TLS aktiv war, ob die Anfrage am
+  Host ankam, Dauer bis zum ersten Bild, FPS. Keine Invite-Keys oder Tokens
+  mitschicken.
+
+### 1d — QR-Import (optional)
+
+**Vorbereitung**
+
+- Entweder eine PS4-Kamera (CUH-ZEY1/ZEY2) anschließen oder
+  `playtogether-join.png` (auch `.jpg`, `.jpeg`, `.bmp`) ins Wurzelverzeichnis
+  eines USB-Sticks legen; `PlayTogether/` und `PS4/` werden ebenfalls gelesen.
+- Im Play Together-Fenster den Join-QR-Code anzeigen.
+
+**Aktion**
+
+1. `PLAY TOGETHER` → `QR-IMPORT` wählen.
+2. Mit Kamera den QR-Code in den Rahmen halten; ohne Kamera den Stick stecken
+   und **X** drücken.
+3. Prüfen, ob Adresse und Code übernommen werden, dann beitreten.
+
+**Soll**
+
+- Die Kamera zeigt eine Vorschau; ein gültiger Code füllt die Adresse und
+  öffnet den Beitrittsbildschirm. Ohne Kamera wird das USB-Bild dekodiert.
+- Ein unlesbares Bild oder ein falscher Code zeigt eine verständliche Meldung;
+  **O** bricht ab, die gespeicherte Adresse bleibt erhalten.
+
+**Melden**
+
+- Kamera-Modell oder USB-Bild, erkannter Inhalt (Adresse/Join-Link), Dauer bis
+  zur Erkennung, ob der Beitritt danach klappte.
 
 ## 2 — LAN: Pairing + 10 Minuten streamen
 

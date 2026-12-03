@@ -17,6 +17,11 @@ top-level [CHANGELOG.md](../CHANGELOG.md).
   QR code with a live preview; if no camera is connected, the app reads
   `playtogether-join.png` (or `.jpg`/`.bmp`) from a USB stick.
 - Join setup now has five rows with clearer internet and QR hints.
+- **IPv6 and latest host:** join addresses may be IPv4, IPv6 or DNS names;
+  IPv6 uses `[address]:port`, and every resolved address is tried in order.
+  The client was synced against host v13.0.22 and still uses the compatible
+  `/api/join/ws` path; the new signal, relay and bridge routes and the rooms
+  page are host-side.
 - Version 0.5.0, package version 01.08.
 
 ## 0.4.4

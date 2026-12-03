@@ -103,8 +103,9 @@ ELF-Loader oder zum Debuggen gedacht.
 
 ### Aus dem Internet beitreten
 
-Die App akzeptiert eine IPv4-Adresse, einen DNS-Namen und einen optionalen
-Port. Für einen Beitritt außerhalb des LANs gibt es drei Wege:
+Die App akzeptiert eine IPv4- oder IPv6-Adresse, einen DNS-Namen und einen
+optionalen Port. IPv6 wird in eckigen Klammern geschrieben, zum Beispiel
+`[2001:db8::1]:19113`. Für einen Beitritt außerhalb des LANs gibt es drei Wege:
 
 1. **HTTPS/WSS-Adresse (empfohlen):** Veröffentlicht der Host einen
    TLS-Endpunkt, trage ihn mit `https://` oder `wss://` auf der PS4 ein, zum
@@ -265,11 +266,13 @@ Die vollständige Abnahmeliste steht in
 
 - Keine Host-Funktionen auf der PS4: keine Uploads, kein Dateibrowser, keine
   Spielkonvertierung, keine Invite- oder QR-Erstellung.
-- Kein TLS/WSS, kein WebRTC und kein QR-Import. Internet nur über
-  Portfreigabe, Firewall-Freigabe oder VPN.
+- Kein Peer-to-Peer-WebRTC (ICE/DTLS/SCTP). Der Internet-Weg ist TLS/WSS zu
+  einem Host mit öffentlichem HTTPS-Endpunkt; ohne diesen bleiben Portfreigabe
+  oder VPN.
 - Keine Spiel-Icons in der Bibliothek.
-- HEVC nur in Software; H.264 ist der Hardware-Pfad und die empfohlene
-  Einstellung für 1080p60.
+- Hardware-HEVC hängt von Firmware und libSceVideodec2 ab. Scheitert die
+  Initialisierung, dekodiert FFmpeg in Software; H.264 bleibt der robusteste
+  Hardware-Pfad für 1080p60.
 - Kein HDR, keine DualSense-Haptik oder adaptiven Trigger, kein Mikrofon und
   kein PSN-Login in der App.
 - Die Spielebibliothek funktioniert nur über LAN, nicht über PSN.

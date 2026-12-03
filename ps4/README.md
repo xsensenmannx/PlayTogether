@@ -69,12 +69,13 @@ The guest path uses complete binary WebSocket messages from the host:
 - kind `0` video codec header (Annex-B), `1` video access unit;
 - kind `3` audio header, `4` Opus frame (2-byte big-endian frame index first).
 
-H.264 is decoded by the console's hardware decoder (`libSceVideodec2`) in
-1920x1080 BGRA, including 1080p60. If the hardware module is unavailable the
-app falls back to FFmpeg software decoding and asks the host for a keyframe.
-HEVC is still software-only and may be too slow on a PS4; if the picture
-stutters, set the host stream to H.264. The guest cannot negotiate
-the codec, so the host's choice wins.
+H.264 and HEVC Main are decoded by the console's hardware decoder
+(`libSceVideodec2`) in 1920x1080 BGRA, including 1080p60. The HEVC path uses
+codec type 974921, level 4.1, a six-frame DPB and 64-pixel alignment; the
+client advertises `caps.hevc` only after a real decoder probe. If the hardware
+module or an HEVC setup step is unavailable, the app falls back to FFmpeg
+software decoding and asks the host for a keyframe. The guest cannot negotiate
+the codec, so the host's choice wins; H.264 remains the safest 1080p60 path.
 
 The hardware path uses four NV12 framebuffers, a cacheable ONION (or
 WB_GARLIC) alias, `sceGnmFlushGarlic` and an SSE2 BT.601 converter. A 720p
@@ -83,30 +84,36 @@ the decoder's 1088-row macroblock padding is cropped to 1080.
 
 ### From anywhere
 
-The address field accepts an IPv4 address, a DNS name (for example a DDNS
-name) and an optional port, so the host does not have to be on the same LAN:
+The address field accepts IPv4, IPv6 and DNS names (for example a DDNS name),
+plus an optional port. IPv6 literals use brackets: `[2001:db8::1]:19113`. The
+client tries every address the resolver returns.
 
-1. Make the host's TCP port reachable from outside, normally by forwarding
-   `19113/TCP` in the router to the PC/phone running the Play Together Host.
-   A VPN that puts the PS4 and the host on one network works as well and avoids
-   opening a port.
-2. Enter the public IPv4 address or DNS name in the PS4 app, plus the
-   six-character invite code or the 32-character invite key from the
-   Play Together host panel. A complete invite link can be pasted into
-   the address field as well. The host still confirms the guest.
-3. The address is stored, so the next join only needs **BEITRETEN**.
+1. **TLS/WSS (recommended).** When the host publishes a public HTTPS endpoint,
+   enter `https://host.example.com` or `wss://host.example.com`; port 443 is
+   used automatically. The PS4 verifies the certificate against the bundled CA
+   store, sends SNI and maps a reverse-proxy prefix to `/api/join/ws`. A
+   complete join link can be pasted as well.
+2. **Port forwarding.** Forward `19113/TCP` to the PC or phone running the
+   Play Together Host and enter the public address. Plain `ws://` is not
+   encrypted; use it only on a trusted network.
+3. **VPN.** Put the PS4 and the host on the same VPN network. This avoids an
+   open port.
 
-This build speaks plain `ws://`, not `wss://`: the invite code and the stream
-are not encrypted. Do not expose the port to the open internet without a
-trusted network, a firewall allow-list or a VPN. WebRTC (the host's own
-internet path for phones and PCs) and QR-code import are not implemented on
-the PS4; use the address and the six-character code (or the full join link)
-shown in the same Play Together panel. H.264 is the codec the hardware decoder
-needs; if the host streams HEVC, the PS4 falls back to software and 1080p60
-may not keep up. The guest protocol follows Play Together 13.0.x (reference:
-release v13.0.1). The hello also identifies the client as `ps4` /
-`playtogether` and says that HEVC, Main10 and timed video are unsupported, so
-the host's guest panel can warn instead of showing a silent stutter.
+The six-character invite code, the 32-character invite key or a full invite
+link from the host panel still identify the round; the host confirms the guest.
+The address is stored, so the next join only needs **BEITRETEN**.
+
+**QR import:** the join screen can scan the host QR code with a PS4 camera
+(CUH-ZEY1/ZEY2) and shows a live preview. Without a camera, put
+`playtogether-join.png` (or `.jpg`, `.jpeg`, `.bmp`) on a USB stick and press
+**X**.
+
+The guest protocol follows Play Together 13.0.x (reference: release v13.0.22)
+and keeps using `/api/join/ws`, so the current host accepts it without a
+protocol change. The hello identifies the client as `ps4` / `playtogether` and
+advertises HEVC only after the hardware probe succeeded, so the host's guest
+panel can warn before a silent stutter. WebRTC (ICE/DTLS/SCTP) is still not
+part of the PS4 client.
 
 ## Games library (LAN PS5)
 
@@ -175,8 +182,9 @@ Tester checklist (expected behavior, report details, log mapping):
    guest slot (including both touch fingers and motion), rumble and the
    light-bar color work, leaving and rejoining works. H.264 **1080p60 is
    required** (the log must say `H.264-Hardwaredecoder aktiv`); then test
-   720p60 and, optionally, HEVC (software). Repeat over a DNS/public address
-   when the host port is reachable.
+   720p60 and, optionally, HEVC (hardware when the probe succeeds, otherwise
+   the software fallback). Repeat over a DNS/public address or an `https://`
+   host when one is available.
    Then stop and restart the host's game within 60 seconds: the PS4 must show
    `HOST STARTET NEU` and return to the same player slot by itself.
 2. **Remote Play LAN:** pair the PS5, start it with `X`, play for 10 minutes:
@@ -307,11 +315,12 @@ No host-side Play Together features (invites, QR codes, uploads or
 conversion); the PS4 can start and close games on a LAN-paired PS5 but cannot
 create a Play Together round. The games library has no icons and works only
 over the LAN. No PSN login inside the app, no HDR, no DualSense haptics or
-adaptive triggers, no microphone and no in-app update. Play Together currently
-joins over the LAN or, with a reachable address, over the internet; QR links,
-WebRTC joining and PS5-side invite creation stay in the Play Together Host. H.264 1080p60
-is hardware-decoded; HEVC remains software. There is no TLS/WSS in this
-build, so only expose the host port through a trusted network or VPN.
+adaptive triggers, no microphone and no in-app update. Internet join is TLS/WSS
+to a host with a public HTTPS endpoint, plain `ws://` with a forwarded port, or
+a VPN; peer-to-peer WebRTC (ICE/DTLS/SCTP) is not part of the PS4 client. QR
+import exists, while invite and QR creation stay in the Play Together Host.
+H.264 and HEVC Main are hardware-decoded when the decoder probe succeeds;
+FFmpeg software decoding is the fallback.
 
 ## Licence
 
