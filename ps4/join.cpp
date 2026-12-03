@@ -1162,13 +1162,13 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
     int fd = -1;
     bool connected = false;
     int last_error = 0;
-    uint32_t started = rp_now_ms();
     for (struct addrinfo *address = resolved;
          address && !connected && !stopping(); address = address->ai_next)
     {
         if (address->ai_family != AF_INET && address->ai_family != AF_INET6)
             continue;
 
+        uint32_t started = rp_now_ms();
         fd = socket(address->ai_family, SOCK_STREAM, 0);
         if (fd < 0)
         {
