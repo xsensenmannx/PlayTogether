@@ -123,7 +123,7 @@ The address is stored, so the next join only needs **BEITRETEN**.
 `playtogether-join.png` (or `.jpg`, `.jpeg`, `.bmp`) on a USB stick and press
 **X**.
 
-The guest protocol follows Play Together 13.0.x (reference: release v13.0.22)
+The guest protocol follows Play Together 13.1.x (reference: release v13.1.2)
 and keeps using `/api/join/ws`, so the current host accepts it without a
 protocol change. The hello identifies the client as `ps4` / `playtogether` and
 advertises HEVC only after the hardware probe succeeded, so the host's guest

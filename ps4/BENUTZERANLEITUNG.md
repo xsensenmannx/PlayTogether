@@ -6,7 +6,7 @@ von einer PS5 oder startest und schließt Spiele auf einer LAN-PS5. Auf PC und
 Handy läuft der Play Together Host, der die Runde bereitstellt. Die PS4-App
 hostet selbst nichts.
 
-**Stand:** Version 0.6.0, App-Version 01.09.
+**Stand:** Version 0.6.1, App-Version 01.10.
 
 > Die Bilder in dieser Anleitung sind Vorschauen aus dem echten UI-Layout, am
 > PC gerendert. Ein Screenshot von echter PS4-Hardware folgt nach dem
@@ -94,6 +94,9 @@ ELF-Loader oder zum Debuggen gedacht.
 - **O** – zurück zur Startseite
 - Der virtuelle Controller wird beim Verlassen freigegeben, damit keine Taste
   auf der PS5 hängen bleibt.
+- Erscheint **PS5 NIMMT DEINEN CONTROLLER NICHT AN**, kommen deine Tasten
+  nicht im Spiel an. Verlasse den Stream und tritt neu bei; bleibt es dabei,
+  hilft auf dem Host ein Neustart von Play Together.
 
 ### Verbindung und Reconnect
 
@@ -131,15 +134,20 @@ optionalen Port. IPv6 wird in eckigen Klammern geschrieben, zum Beispiel
 
 ### Hosts in der Nähe: ohne Adresse beitreten
 
-1. Öffne **PLAY TOGETHER** und wähle die Zeile **IN DER NÄHE**.
+1. Öffne **PLAY TOGETHER**. Die Zeile **IN DER NÄHE** zeigt schon vor dem
+   Öffnen, wie viele Hosts geantwortet haben und wie viele eine Runde offen
+   haben, denn die Suche läuft beim Beitrittsbildschirm automatisch mit.
 2. Die PS4 fragt per UDP 19261 im eigenen Netz nach Play-Together-Hosts. Das
    ist derselbe Weg, den die Play-App auf PS5, PC und Handy nutzt.
 3. Nach wenigen Sekunden erscheinen Hostname, Adresse, Version und die Zahl
    der offenen Runden. **X** tritt dem ausgewählten Host bei, **Quadrat**
    sucht erneut, **O** geht zurück.
-4. Ist keine Runde offen, zeigt die PS4 das an. Öffne dann am Host eine Runde
+4. Sind auf einem Host mehrere Runden offen, öffnet die PS4 gleich das
+   Codefeld. Gib den Code oder Invite-Link dieser Runde ein; ohne ihn weiß
+   der Host nicht, welche Runde gemeint ist.
+5. Ist keine Runde offen, zeigt die PS4 das an. Öffne dann am Host eine Runde
    und suche erneut.
-5. Ältere Hosts ohne Netzwerksuche und Hosts in einem anderen Netz erreichst
+6. Ältere Hosts ohne Netzwerksuche und Hosts in einem anderen Netz erreichst
    du weiterhin über **HOST-ADRESSE** oder **QR-IMPORT**.
 
 > Die Netzwerksuche ist am Host standardmäßig an. In den Play-Together-

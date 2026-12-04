@@ -3,6 +3,24 @@
 Play Together for PS4 and PS4 Pro. The detailed console changelog is in
 [ps4/CHANGELOG.md](ps4/CHANGELOG.md).
 
+## 0.6.1
+
+- Host components synchronised with upstream v13.1.2 (engine 13.1.1): the
+  Play Together controller-refusal notice, passing the controller to a friend
+  while the host watches, the rooms status line, DualShock 4 light-bar colours
+  and the current Tailscale and USB-adapter fixes. The `/api/join/ws` guest
+  path is unchanged, so the PS4 joins current hosts without a protocol change.
+- The join setup now searches nearby hosts while it is open and shows their
+  number on the **IN DER NAEHE** row, including how many have an open round.
+  Opening the list keeps fresh answers instead of starting over.
+- A discovered host with several open rounds now opens the code field with a
+  note, instead of sending a join that the host has to refuse.
+- When the PS5 keeps refusing the guest's virtual controller, the stream shows
+  a red warning that the presses do not reach the game.
+- Wrong short codes and unknown friend passes have their own plain-German
+  messages.
+- Version 0.6.1, package version 01.10.
+
 ## 0.6.0
 
 - **Nearby hosts on the console:** the PS4 join screen now discovers Play

@@ -351,6 +351,24 @@ bool RpDiscovery::scanning() const
     return (uint32_t)(rp_now_ms() - started_ms) < DISCOVERY_SCAN_MS;
 }
 
+bool RpDiscovery::fresh() const
+{
+    if (fd < 0)
+        return false;
+    return (uint32_t)(rp_now_ms() - started_ms) < 15000;
+}
+
+int RpDiscovery::open_count() const
+{
+    int open = 0;
+    for (int index = 0; index < host_count; index++)
+    {
+        if (hosts[index].together > 0)
+            open++;
+    }
+    return open;
+}
+
 const RpDiscoveryHost *RpDiscovery::host(int index) const
 {
     if (index < 0 || index >= host_count)

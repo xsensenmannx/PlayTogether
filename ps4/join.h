@@ -86,6 +86,9 @@ public:
     bool hevc() const { return hevc_value.load(); }
     bool have_picture() const { return picture_seen.load(); }
     bool have_sound() const { return sound_seen.load(); }
+    /* Die PS5 nimmt die Pad-Frames dieses Gasts nicht an: Tasten kommen
+     * nicht im Spiel an (der Host meldet es im Status). */
+    bool pad_refused() const { return pad_refused_value.load(); }
 
     void set_controller(const OrbisPadData &pad);
     /* Der Controller ist getrennt: alle Tasten und Sensoren auf neutral. */
@@ -142,6 +145,7 @@ private:
     std::atomic<bool> hevc_value;
     std::atomic<bool> picture_seen;
     std::atomic<bool> sound_seen;
+    std::atomic<bool> pad_refused_value;
     std::atomic<bool> stop_flag;
     std::atomic<bool> leave_flag;
     std::atomic<bool> thread_running;

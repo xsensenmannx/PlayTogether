@@ -119,6 +119,7 @@ static int g_host_selected = 0;
 static int g_join_selected = 0;
 static int g_nearby_selected = 0;
 static int g_nearby_scroll = 0;
+static char g_join_notice[192];
 static int g_psn_selected = 0;
 static int g_psn_check_host = -1;
 static RpPsnPreflight g_psn_check;
@@ -577,6 +578,7 @@ static void home_input()
 
     if (g_home_selected == 0)
     {
+        g_join_notice[0] = 0;
         g_join_selected = g_storage.settings.join_address[0] ? 5 : 1;
         g_screen = SCREEN_JOIN_SETUP;
     }
@@ -851,15 +853,20 @@ static void nearby_open()
 {
     g_nearby_selected = 0;
     g_nearby_scroll = 0;
+    g_join_notice[0] = 0;
     g_discovery.set_hint(g_storage.settings.join_address);
-    if (!g_discovery.start())
-        rp_log_write("join E", "discovery: %s", g_discovery.error());
+    if (!g_discovery.active())
+    {
+        if (!g_discovery.start())
+            rp_log_write("join E", "discovery: %s", g_discovery.error());
+    }
+    else if (!g_discovery.fresh())
+        g_discovery.refresh();
     g_screen = SCREEN_JOIN_NEARBY;
 }
 
 static void nearby_close()
 {
-    g_discovery.stop();
     g_join_selected = 1;
     g_screen = SCREEN_JOIN_SETUP;
 }
@@ -892,6 +899,20 @@ static void nearby_join()
             sizeof(g_storage.settings.join_address), host->address);
     g_storage.settings.join_code[0] = 0;
     g_storage.save_settings();
+
+    /* Mehrere offene Runden: ohne Code weiss der Host nicht, welche gemeint ist.
+     * Dann direkt das Codefeld anbieten statt den Beitritt abzulehnen. */
+    if (host->together > 1)
+    {
+        rp_copy(g_join_notice, sizeof(g_join_notice),
+                "MEHRERE RUNDEN OFFEN - CODE ODER INVITE-LINK DES HOSTS EINGEBEN.");
+        g_join_selected = 3;
+        g_screen = SCREEN_JOIN_SETUP;
+        rp_log_write("join", "discovery: %s hat %d Runden, Code noetig",
+                     host->name, host->together);
+        return;
+    }
+
     g_join_selected = 5;
     start_join();
     if (g_screen == SCREEN_JOIN)
@@ -1080,8 +1101,11 @@ static void draw_join_setup(RpCanvas &canvas)
     rp_text(canvas, 120, 200, 2.8f, RP_WHITE, "MIT FREUNDEN SPIELEN");
     rp_text(canvas, 120, 248, 2.0f, RP_MUTED,
             "Host auf PC oder Handy starten und eine Runde oeffnen. IN DER NAEHE findet ihn automatisch.");
-    rp_text(canvas, 120, 286, 2.0f, RP_MUTED,
-            "Ohne Suche die angezeigte Adresse eintragen. Der Host gibt den Beitritt frei.");
+    if (g_join_notice[0])
+        rp_text(canvas, 120, 286, 2.0f, RP_YELLOW, g_join_notice);
+    else
+        rp_text(canvas, 120, 286, 2.0f, RP_MUTED,
+                "Ohne Suche die angezeigte Adresse eintragen. Der Host gibt den Beitritt frei.");
 
     struct Row
     {
@@ -1102,11 +1126,34 @@ static void draw_join_setup(RpCanvas &canvas)
     else
         rp_copy(code, sizeof(code), "OPTIONAL - CODE ODER INVITE-KEY");
 
+    int nearby_count = g_discovery.count();
+    int nearby_open = g_discovery.open_count();
+    char nearby_label[64];
+    char nearby_hint[96];
+    if (nearby_count > 0)
+        snprintf(nearby_label, sizeof(nearby_label), "IN DER NAEHE - %d", nearby_count);
+    else
+        rp_copy(nearby_label, sizeof(nearby_label), "IN DER NAEHE");
+    if (g_discovery.error()[0])
+        rp_copy(nearby_hint, sizeof(nearby_hint), "SUCHE NICHT MOEGLICH - X ZUM PRUEFEN");
+    else if (g_discovery.scanning())
+        rp_copy(nearby_hint, sizeof(nearby_hint), "SUCHE LAEUFT...");
+    else if (nearby_open == 1)
+        rp_copy(nearby_hint, sizeof(nearby_hint), "1 HOST MIT OFFENER RUNDE");
+    else if (nearby_open > 1)
+        snprintf(nearby_hint, sizeof(nearby_hint), "%d HOSTS MIT OFFENER RUNDE", nearby_open);
+    else if (nearby_count > 0)
+        rp_copy(nearby_hint, sizeof(nearby_hint), "HOST GEFUNDEN - KEINE RUNDE OFFEN");
+    else
+        rp_copy(nearby_hint, sizeof(nearby_hint), "GLEICHES WLAN/LAN - OHNE ADRESSE");
+
     Row rows[] = {
         { "HOST-ADRESSE", address, "IP, DNS-NAME ODER KOMPLETTER JOIN-LINK" },
-        { "IN DER NAEHE", "HOSTS AUTOMATISCH FINDEN", "GLEICHES WLAN/LAN - OHNE ADRESSE" },
+        { nearby_label, "HOSTS AUTOMATISCH FINDEN", nearby_hint },
         { "GASTNAME", name, "SO ERSCHEINST DU BEIM HOST" },
-        { "CODE", code, "6-ZEICHEN-CODE ODER 32-HEX-INVITE-KEY" },
+        { "CODE", code,
+          g_join_notice[0] ? "DIESER HOST BRAUCHT CODE ODER INVITE-KEY"
+                           : "6-ZEICHEN-CODE ODER 32-HEX-INVITE-KEY" },
         { "QR-IMPORT", "KAMERA ODER USB-BILD", "QR-CODE DES HOSTS SCANNEN" },
         { "BEITRETEN", "SPIELERPLATZ ANFRAGEN", "DER HOST BESTAETIGT DEN BEITRITT" },
     };
@@ -1171,7 +1218,10 @@ static void join_setup_input()
     else if (g_join_selected == 4)
         qr_open();
     else
+    {
+        g_join_notice[0] = 0;
         start_join();
+    }
 }
 
 static void leave_join()
@@ -1259,6 +1309,15 @@ static void draw_join(RpCanvas &canvas)
                 state == RpJoinClient::WAITING
                     ? "DER PLATZ BLEIBT 60 SEKUNDEN RESERVIERT."
                     : "DIE RUNDE LAEUFT WEITER - GLEICH BIST DU WIEDER DABEI.");
+    }
+    else if (state == RpJoinClient::JOINED && g_join.pad_refused())
+    {
+        canvas.rect(300, 120, 1320, 100, RP_CARD);
+        canvas.rect(300, 120, 8, 100, RP_RED);
+        rp_text(canvas, 336, 142, 2.2f, RP_RED,
+                "PS5 NIMMT DEINEN CONTROLLER NICHT AN");
+        rp_text(canvas, 336, 184, 1.8f, RP_MUTED,
+                "DEINE TASTEN KOMMEN NICHT IM SPIEL AN - TRENNEN UND NEU VERSUCHEN.");
     }
 
     uint32_t now = rp_now_ms();
@@ -2900,6 +2959,24 @@ int main(void)
     {
         pad_poll();
         g_pairing.poll();
+        {
+            /* Die Suche laeuft auch im Beitrittsbildschirm, damit die Zeile
+             * IN DER NAEHE sofort die gefundenen Hosts zeigt. Nur dort und in
+             * der Hostliste aktiv; ein Meldungsfenster behaelt den Rueckweg. */
+            static bool discovery_wanted = false;
+            int screen = g_screen == SCREEN_MESSAGE ? g_message.return_screen : g_screen;
+            bool wants = screen == SCREEN_JOIN_SETUP || screen == SCREEN_JOIN_NEARBY;
+            if (wants && !g_discovery.active() && !discovery_wanted)
+            {
+                g_discovery.set_hint(g_storage.settings.join_address);
+                g_discovery.start();
+            }
+            else if (!wants && g_discovery.active())
+            {
+                g_discovery.stop();
+            }
+            discovery_wanted = wants;
+        }
         if (g_discovery.active())
             g_discovery.poll();
 

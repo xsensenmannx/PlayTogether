@@ -3,6 +3,27 @@
 The native PS4/PS4 Pro client. Host and desktop/phone app versions are in the
 top-level [CHANGELOG.md](../CHANGELOG.md).
 
+## 0.6.1
+
+- **The join setup searches while it opens.** **IN DER NAEHE** now shows how
+  many hosts answered and how many have an open round before the list is
+  opened; fresh results are kept, so the list appears without a new wait.
+  **Quadrat** still searches again.
+- **Several open rounds are handled up front.** When a discovered host runs
+  more than one round, the PS4 opens the join setup with the address filled in
+  and the code field selected, with a clear note. Earlier this join was sent
+  without a code and had to be refused.
+- **A refused controller is visible.** When the PS5 keeps rejecting this
+  guest's virtual controller (the host reports `pad_refused`), the stream shows
+  a red warning that the presses do not reach the game, instead of leaving the
+  player guessing.
+- **More refusals in plain German.** A wrong short code and an unknown friend
+  or return pass now say what happened instead of the general refusal.
+- Host components synchronised with upstream v13.1.2 (engine 13.1.1),
+  including the Play Together controller-refusal notice, passing the controller
+  to a friend, the rooms status line and the Tailscale and USB-adapter fixes.
+- Version 0.6.1, package version 01.10.
+
 ## 0.6.0
 
 - **Hosts in der Nähe:** the join setup now finds Play Together hosts on the

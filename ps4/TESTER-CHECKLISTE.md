@@ -199,20 +199,26 @@ Vorbereitung:
 - Am Host ist eine Runde geoeffnet.
 
 Schritte:
-1. Auf der PS4 `PLAY TOGETHER` -> `IN DER NAEHE` waehlen.
-2. Nach 1-3 s muss der Host mit Name, Adresse, Version und `RUNDE OFFEN`
-   erscheinen.
+1. Auf der PS4 `PLAY TOGETHER` oeffnen. Die Zeile `IN DER NAEHE` muss erst
+   `SUCHE LAEUFT...` und nach 1-3 s die Zahl der Hosts zeigen, ohne dass die
+   Liste geoeffnet wurde.
+2. `IN DER NAEHE` waehlen: Nach 1-3 s muss der Host mit Name, Adresse,
+   Version und `RUNDE OFFEN` erscheinen.
 3. `X` beitreten; Host bestaetigt. `Quadrat` sucht erneut, `O` zurueck.
 4. Host-Runde schliessen und erneut suchen: Zeile zeigt `KEINE RUNDE`; `X`
    zeigt den Hinweis.
-5. Host-Netzwerksuche im Host abschalten und erneut suchen: kein Treffer,
+5. Zwei Runden auf dem Host oeffnen, erneut suchen und `X` druecken: Die PS4
+   springt ins Codefeld mit dem Hinweis `MEHRERE RUNDEN OFFEN`; Code oder
+   Invite-Link eingeben und beitreten.
+6. Host-Netzwerksuche im Host abschalten und erneut suchen: kein Treffer,
    aber Adresse/QR funktionieren weiter.
 
 Erwartet:
 - Kein Tippen noetig; die Auswahl bleibt bei neuen Antworten bedienbar.
 - Mehrere Hosts werden getrennt aufgelistet; gleiche Antworten erscheinen
   nicht doppelt.
-- Nach `O` ist die Suche beendet (kein UDP-Verkehr mehr).
+- Nach `O` auf dem Beitrittsbildschirm ist die Suche beendet (kein
+  UDP-Verkehr mehr); `O` aus der Hostliste fuehrt zurueck und sucht weiter.
 
 Melden:
 - Host-Modell/OS, Netzaufbau, Anzahl gefundener Hosts, Dauer bis zur Anzeige,

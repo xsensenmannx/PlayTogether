@@ -210,6 +210,8 @@ static const char *join_why_text(const char *why)
 {
     if (!why) return "Beitritt abgelehnt.";
     if (strcmp(why, "key") == 0) return "Der Host braucht einen gueltigen Einladungslink oder Code.";
+    if (strcmp(why, "code") == 0) return "Der Code stimmt nicht. Bitte Eingabe pruefen.";
+    if (strcmp(why, "friend") == 0) return "Der Host kennt diese Wiederkehr nicht mehr.";
     if (strcmp(why, "expired") == 0) return "Der reservierte Platz ist abgelaufen.";
     if (strcmp(why, "full") == 0) return "Die Runde ist voll (hoechstens 3 Gaeste).";
     if (strcmp(why, "denied") == 0) return "Der Host hat den Beitritt abgelehnt.";
@@ -845,6 +847,7 @@ RpJoinClient::RpJoinClient()
     hevc_value.store(false);
     picture_seen.store(false);
     sound_seen.store(false);
+    pad_refused_value.store(false);
     stop_flag.store(false);
     leave_flag.store(false);
     thread_running.store(false);
@@ -2013,6 +2016,10 @@ void RpJoinClient::handle_text(const char *text)
     join_json_string(text, "state", guest_state, sizeof(guest_state));
     join_json_string(text, "plays_as", plays_as, sizeof(plays_as));
     join_json_string(text, "seat_note", seat_note, sizeof(seat_note));
+    /* Nur aendern, wenn der Host das Feld mitschickt: Pong- und andere
+     * JSON-Nachrichten sollen die Warnung nicht loeschen. */
+    if (strstr(text, "\"pad_refused\""))
+        pad_refused_value.store(join_json_bool(text, "pad_refused"));
 
     if (player > 0 || rtt >= 0)
     {
@@ -2487,4 +2494,5 @@ void RpJoinClient::reset_stats()
     last_picture_ms.store(0);
     last_video_rx_ms.store(0);
     key_waiting = false;
+    pad_refused_value.store(false);
 }
