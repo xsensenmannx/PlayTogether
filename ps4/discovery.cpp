@@ -18,6 +18,10 @@
 #define DISCOVERY_PORT 19261
 #define DISCOVERY_SCAN_MS 3000
 #define DISCOVERY_PROBE_GAP_MS 500
+/* Nach der ersten Suche bleibt die Liste aktuell: alle fuenf Sekunden eine
+ * Probe, und Hosts, die 20 s nicht mehr antworten, verschwinden wieder. */
+#define DISCOVERY_IDLE_PROBE_MS 5000
+#define DISCOVERY_STALE_MS 20000
 #define DISCOVERY_MAX_HOSTS 16
 #define DISCOVERY_PROBE_SIZE 512
 
@@ -351,13 +355,6 @@ bool RpDiscovery::scanning() const
     return (uint32_t)(rp_now_ms() - started_ms) < DISCOVERY_SCAN_MS;
 }
 
-bool RpDiscovery::fresh() const
-{
-    if (fd < 0)
-        return false;
-    return (uint32_t)(rp_now_ms() - started_ms) < 15000;
-}
-
 int RpDiscovery::open_count() const
 {
     int open = 0;
@@ -514,8 +511,10 @@ void RpDiscovery::poll()
     uint32_t now = rp_now_ms();
     last_poll_ms = now;
 
-    if ((uint32_t)(now - started_ms) < DISCOVERY_SCAN_MS &&
-        (uint32_t)(now - last_probe_ms) >= DISCOVERY_PROBE_GAP_MS)
+    uint32_t age = (uint32_t)(now - started_ms);
+    uint32_t gap = age < DISCOVERY_SCAN_MS ? DISCOVERY_PROBE_GAP_MS
+                                            : DISCOVERY_IDLE_PROBE_MS;
+    if ((uint32_t)(now - last_probe_ms) >= gap)
     {
         last_probe_ms = now;
         send_probe(now);
@@ -523,7 +522,23 @@ void RpDiscovery::poll()
 
     receive_all(now);
 
-    if (!announced && (uint32_t)(now - started_ms) >= DISCOVERY_SCAN_MS)
+    /* Abgelaufene Antworten entfernen, damit ein beendeter Host nicht als
+     * Geist in der Liste bleibt. Die Auswahl wird beim Zeichnen geklemmt. */
+    for (int index = 0; index < host_count;)
+    {
+        if ((uint32_t)(now - hosts[index].seen_ms) <= DISCOVERY_STALE_MS)
+        {
+            index++;
+            continue;
+        }
+        rp_log_write("join", "discovery: %s nicht mehr erreichbar", hosts[index].name);
+        for (int next = index + 1; next < host_count; next++)
+            hosts[next - 1] = hosts[next];
+        host_count--;
+        memset(&hosts[host_count], 0, sizeof(hosts[host_count]));
+    }
+
+    if (!announced && age >= DISCOVERY_SCAN_MS)
     {
         announced = true;
         rp_log_write("join", "discovery: %d Host(s) gefunden", host_count);

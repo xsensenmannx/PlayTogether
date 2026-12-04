@@ -3,6 +3,24 @@
 The native PS4/PS4 Pro client. Host and desktop/phone app versions are in the
 top-level [CHANGELOG.md](../CHANGELOG.md).
 
+## 0.6.2
+
+- **The nearby list keeps searching.** After the first three-second scan, the
+  PS4 asks every five seconds in the background. The count on **IN DER NAEHE**
+  stays current, a host that stops answering disappears after 20 seconds, and
+  the selection follows the same host by its engine id instead of jumping when
+  the list changes. **Quadrat** still searches immediately.
+- **Search failures recover themselves.** If the discovery socket cannot be
+  opened, the app retries every three seconds while the join screen is open.
+- **Full join links can be entered.** The address keyboard has lower and upper
+  case and URL characters (`/`, `:`, `#`, `?`, `=`, `&`, `_`, `%`, `@`), and a
+  long link is no longer truncated after 95 characters. The input line shows
+  the end of the link, keeping the host path and invite key visible.
+- **The several-rounds hint is accurate.** It now says to enter the code or put
+  a full invite link under **HOST-ADRESSE**, because the short-code field only
+  takes a code or 32-hex key.
+- Version 0.6.2, package version 01.11.
+
 ## 0.6.1
 
 - **The join setup searches while it opens.** **IN DER NAEHE** now shows how

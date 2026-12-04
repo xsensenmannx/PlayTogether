@@ -119,6 +119,7 @@ static int g_host_selected = 0;
 static int g_join_selected = 0;
 static int g_nearby_selected = 0;
 static int g_nearby_scroll = 0;
+static char g_nearby_key[72];
 static char g_join_notice[192];
 static int g_psn_selected = 0;
 static int g_psn_check_host = -1;
@@ -177,8 +178,10 @@ static void open_games();
 
 static const char *DIGITS = "0123456789";
 static const char *ADDRESS_KEYS = "0123456789.:";
+/* Klein- und Grossbuchstaben, damit DNS-Namen und komplette Join-Links
+ * genau so eingegeben werden koennen, wie der Host sie anzeigt. */
 static const char *JOIN_ADDRESS_KEYS =
-    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.-:/#?=&";
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:/#?=&_%@";
 static const char *ACCOUNT_KEYS =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 static const char *JOIN_NAME_KEYS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -281,7 +284,7 @@ static void start_pairing(const char *address, const char *pin)
 static void keypad_commit()
 {
     int action = g_keypad.action;
-    char value[96];
+    char value[224];
     rp_copy(value, sizeof(value), g_keypad.buffer);
 
     if (action == KEYPAD_HOST_ADDRESS)
@@ -412,7 +415,18 @@ static void draw_keypad(RpCanvas &canvas)
             "DPAD: AUSWAHL   X: ZEICHEN   QUADRAT: LOESCHEN   OPTIONEN: FERTIG");
 
     canvas.rect(120, 170, 1680, 86, RP_CARD);
-    rp_text(canvas, 150, 195, 3.2f, RP_WHITE, g_keypad.buffer[0] ? g_keypad.buffer : "_");
+    const char *shown = g_keypad.buffer[0] ? g_keypad.buffer : "_";
+    char tail[224];
+    if (rp_text_width(shown, 3.2f) > 1600)
+    {
+        /* Lange Links: das Ende mit Host-Pfad und Invite-Key bleibt sichtbar. */
+        const char *cursor = shown;
+        while (*cursor && rp_text_width(cursor, 3.2f) > 1540)
+            cursor++;
+        snprintf(tail, sizeof(tail), "...%s", cursor);
+        shown = tail;
+    }
+    rp_text(canvas, 150, 195, 3.2f, RP_WHITE, shown);
 
     int key_count = (int)strlen(g_keypad.keys);
     int total = key_count + 2;
@@ -849,19 +863,67 @@ static void join_qr_input()
 #define NEARBY_ROWS 6
 #define NEARBY_ROW_HEIGHT 96
 
+static const char *nearby_host_key(const RpDiscoveryHost *host)
+{
+    return host->id[0] ? host->id : host->address;
+}
+
+/* Die Suche laeuft weiter, waehrend die Liste offen ist. Neue Antworten
+ * kommen hinten dazu, beendete Hosts verschwinden. Die Auswahl bleibt dabei
+ * an derselben Kennung, statt auf einen anderen Host zu springen. */
+static void nearby_sync()
+{
+    int count = g_discovery.count();
+    if (count <= 0)
+    {
+        g_nearby_selected = 0;
+        g_nearby_scroll = 0;
+        g_nearby_key[0] = 0;
+        return;
+    }
+
+    if (g_nearby_key[0])
+    {
+        for (int index = 0; index < count; index++)
+        {
+            const RpDiscoveryHost *host = g_discovery.host(index);
+            if (host && strcmp(nearby_host_key(host), g_nearby_key) == 0)
+            {
+                g_nearby_selected = index;
+                break;
+            }
+        }
+    }
+
+    if (g_nearby_selected >= count)
+        g_nearby_selected = count - 1;
+    if (g_nearby_selected < 0)
+        g_nearby_selected = 0;
+
+    int max_scroll = count > NEARBY_ROWS ? count - NEARBY_ROWS : 0;
+    if (g_nearby_selected < g_nearby_scroll)
+        g_nearby_scroll = g_nearby_selected;
+    if (g_nearby_selected >= g_nearby_scroll + NEARBY_ROWS)
+        g_nearby_scroll = g_nearby_selected - NEARBY_ROWS + 1;
+    if (g_nearby_scroll > max_scroll)
+        g_nearby_scroll = max_scroll;
+    if (g_nearby_scroll < 0)
+        g_nearby_scroll = 0;
+
+    const RpDiscoveryHost *selected = g_discovery.host(g_nearby_selected);
+    if (selected)
+        rp_copy(g_nearby_key, sizeof(g_nearby_key), nearby_host_key(selected));
+}
+
 static void nearby_open()
 {
     g_nearby_selected = 0;
     g_nearby_scroll = 0;
+    g_nearby_key[0] = 0;
     g_join_notice[0] = 0;
     g_discovery.set_hint(g_storage.settings.join_address);
-    if (!g_discovery.active())
-    {
-        if (!g_discovery.start())
-            rp_log_write("join E", "discovery: %s", g_discovery.error());
-    }
-    else if (!g_discovery.fresh())
-        g_discovery.refresh();
+    if (!g_discovery.active() && !g_discovery.start())
+        rp_log_write("join E", "discovery: %s", g_discovery.error());
     g_screen = SCREEN_JOIN_NEARBY;
 }
 
@@ -873,13 +935,10 @@ static void nearby_close()
 
 static void nearby_join()
 {
+    nearby_sync();
     int count = g_discovery.count();
     if (count <= 0)
         return;
-    if (g_nearby_selected >= count)
-        g_nearby_selected = count - 1;
-    if (g_nearby_selected < 0)
-        g_nearby_selected = 0;
 
     const RpDiscoveryHost *host = g_discovery.host(g_nearby_selected);
     if (!host)
@@ -905,7 +964,7 @@ static void nearby_join()
     if (host->together > 1)
     {
         rp_copy(g_join_notice, sizeof(g_join_notice),
-                "MEHRERE RUNDEN OFFEN - CODE ODER INVITE-LINK DES HOSTS EINGEBEN.");
+                "MEHRERE RUNDEN OFFEN - CODE EINGEBEN ODER INVITE-LINK UNTER HOST-ADRESSE.");
         g_join_selected = 3;
         g_screen = SCREEN_JOIN_SETUP;
         rp_log_write("join", "discovery: %s hat %d Runden, Code noetig",
@@ -934,36 +993,48 @@ static void nearby_input()
         g_discovery.refresh();
         g_nearby_selected = 0;
         g_nearby_scroll = 0;
+        g_nearby_key[0] = 0;
         return;
     }
 
+    nearby_sync();
     int count = g_discovery.count();
     if (count <= 0)
     {
         g_nearby_selected = 0;
         g_nearby_scroll = 0;
+        g_nearby_key[0] = 0;
         if (pad_pressed(ORBIS_PAD_BUTTON_CROSS))
         {
-            g_discovery.stop();
             g_join_selected = 0;
             g_screen = SCREEN_JOIN_SETUP;
-            keypad_open(KEYPAD_JOIN_ADDRESS, "HOST-ADRESSE", JOIN_ADDRESS_KEYS, 7, 191,
+            keypad_open(KEYPAD_JOIN_ADDRESS, "HOST-ADRESSE", JOIN_ADDRESS_KEYS, 10, 191,
                         g_storage.settings.join_address);
         }
         return;
     }
 
-    if (g_nearby_selected >= count)
-        g_nearby_selected = count - 1;
+    bool moved = false;
     if (pad_pressed(ORBIS_PAD_BUTTON_UP) && g_nearby_selected > 0)
+    {
         g_nearby_selected--;
+        moved = true;
+    }
     if (pad_pressed(ORBIS_PAD_BUTTON_DOWN) && g_nearby_selected + 1 < count)
+    {
         g_nearby_selected++;
-
-    if (g_nearby_selected < g_nearby_scroll)
-        g_nearby_scroll = g_nearby_selected;
-    if (g_nearby_selected >= g_nearby_scroll + NEARBY_ROWS)
-        g_nearby_scroll = g_nearby_selected - NEARBY_ROWS + 1;
+        moved = true;
+    }
+    if (moved)
+    {
+        if (g_nearby_selected < g_nearby_scroll)
+            g_nearby_scroll = g_nearby_selected;
+        if (g_nearby_selected >= g_nearby_scroll + NEARBY_ROWS)
+            g_nearby_scroll = g_nearby_selected - NEARBY_ROWS + 1;
+        const RpDiscoveryHost *selected = g_discovery.host(g_nearby_selected);
+        if (selected)
+            rp_copy(g_nearby_key, sizeof(g_nearby_key), nearby_host_key(selected));
+    }
 
     if (pad_pressed(ORBIS_PAD_BUTTON_CROSS))
         nearby_join();
@@ -971,6 +1042,7 @@ static void nearby_input()
 
 static void draw_join_nearby(RpCanvas &canvas)
 {
+    nearby_sync();
     rp_draw_background(canvas);
     rp_draw_header(canvas, "PLAY TOGETHER", "HOSTS IN DEINEM NETZWERK");
 
@@ -980,7 +1052,7 @@ static void draw_join_nearby(RpCanvas &canvas)
                 "SUCHE LAEUFT - DER HOST ANTWORTET AUTOMATISCH.");
     else
         rp_text(canvas, 120, 248, 2.0f, RP_MUTED,
-                "QUADRAT SUCHT ERNEUT. HOST UND PS4 MUESSEN IM GLEICHEN NETZ SEIN.");
+                "DIE LISTE AKTUALISIERT SICH AUTOMATISCH - QUADRAT SUCHT SOFORT ERNEUT.");
 
     int count = g_discovery.count();
     if (count <= 0)
@@ -1012,7 +1084,9 @@ static void draw_join_nearby(RpCanvas &canvas)
             rp_text(canvas, 120, 548, 1.9f, RP_MUTED,
                     "Aeltere Hosts ohne Suche: mit O zurueck und die Adresse eintippen.");
             rp_text(canvas, 120, 620, 2.0f, RP_GREEN,
-                    "QUADRAT SUCHT ERNEUT.");
+                    "DIE SUCHE LAEUFT WEITER - NEUE HOSTS ERSCHEINEN AUTOMATISCH.");
+            rp_text(canvas, 120, 662, 1.9f, RP_MUTED,
+                    "QUADRAT FRAGT SOFORT ERNEUT.");
         }
     }
     else
@@ -1076,9 +1150,12 @@ static void draw_join_nearby(RpCanvas &canvas)
 
         if (count > NEARBY_ROWS)
         {
-            char more[64];
-            snprintf(more, sizeof(more), "%d WEITERE HOSTS - HOCH/RUNTER",
-                     count - NEARBY_ROWS);
+            int last = g_nearby_scroll + NEARBY_ROWS;
+            if (last > count)
+                last = count;
+            char more[80];
+            snprintf(more, sizeof(more), "HOSTS %d-%d VON %d - HOCH/RUNTER",
+                     g_nearby_scroll + 1, last, count);
             rp_text(canvas, 120, 910, 1.7f, RP_MUTED, more);
         }
         else if (g_discovery.scanning())
@@ -1152,7 +1229,7 @@ static void draw_join_setup(RpCanvas &canvas)
         { nearby_label, "HOSTS AUTOMATISCH FINDEN", nearby_hint },
         { "GASTNAME", name, "SO ERSCHEINST DU BEIM HOST" },
         { "CODE", code,
-          g_join_notice[0] ? "DIESER HOST BRAUCHT CODE ODER INVITE-KEY"
+          g_join_notice[0] ? "DIESER HOST BRAUCHT CODE ODER 32-HEX-INVITE-KEY"
                            : "6-ZEICHEN-CODE ODER 32-HEX-INVITE-KEY" },
         { "QR-IMPORT", "KAMERA ODER USB-BILD", "QR-CODE DES HOSTS SCANNEN" },
         { "BEITRETEN", "SPIELERPLATZ ANFRAGEN", "DER HOST BESTAETIGT DEN BEITRITT" },
@@ -1205,7 +1282,7 @@ static void join_setup_input()
         return;
 
     if (g_join_selected == 0)
-        keypad_open(KEYPAD_JOIN_ADDRESS, "HOST-ADRESSE", JOIN_ADDRESS_KEYS, 7, 191,
+        keypad_open(KEYPAD_JOIN_ADDRESS, "HOST-ADRESSE", JOIN_ADDRESS_KEYS, 10, 191,
                     g_storage.settings.join_address);
     else if (g_join_selected == 1)
         nearby_open();
@@ -2962,20 +3039,34 @@ int main(void)
         {
             /* Die Suche laeuft auch im Beitrittsbildschirm, damit die Zeile
              * IN DER NAEHE sofort die gefundenen Hosts zeigt. Nur dort und in
-             * der Hostliste aktiv; ein Meldungsfenster behaelt den Rueckweg. */
-            static bool discovery_wanted = false;
+             * der Hostliste aktiv; ein Meldungsfenster behaelt den Rueckweg.
+             * Scheitert der Socket, wird es alle drei Sekunden erneut versucht. */
+            static uint32_t discovery_retry_at = 0;
             int screen = g_screen == SCREEN_MESSAGE ? g_message.return_screen : g_screen;
             bool wants = screen == SCREEN_JOIN_SETUP || screen == SCREEN_JOIN_NEARBY;
-            if (wants && !g_discovery.active() && !discovery_wanted)
+            if (wants && !g_discovery.active())
             {
-                g_discovery.set_hint(g_storage.settings.join_address);
-                g_discovery.start();
+                uint32_t now = rp_now_ms();
+                if (discovery_retry_at == 0 ||
+                    (uint32_t)(now - discovery_retry_at) >= 3000)
+                {
+                    g_discovery.set_hint(g_storage.settings.join_address);
+                    if (g_discovery.start())
+                        discovery_retry_at = 0;
+                    else
+                        discovery_retry_at = now + 3000;
+                }
             }
-            else if (!wants && g_discovery.active())
+            else if (!wants)
             {
-                g_discovery.stop();
+                if (g_discovery.active())
+                    g_discovery.stop();
+                discovery_retry_at = 0;
             }
-            discovery_wanted = wants;
+            else
+            {
+                discovery_retry_at = 0;
+            }
         }
         if (g_discovery.active())
             g_discovery.poll();

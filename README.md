@@ -14,7 +14,7 @@
   <a href="https://github.com/xsensenmannx/PlayTogether/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/xsensenmannx/PlayTogether?display_name=tag&sort=semver&color=4f8cff" /></a>
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-GPL--3.0_--_AGPL--3.0-green" /></a>
   <img alt="platforms" src="https://img.shields.io/badge/platforms-PS4_·_PS4_Pro_·_PC_·_Android_·_iPhone-lightgrey" />
-  <img alt="version" src="https://img.shields.io/badge/console-0.6.1_·_01.10-4f8cff" />
+  <img alt="version" src="https://img.shields.io/badge/console-0.6.2_·_01.11-4f8cff" />
 </p>
 
 <p align="center">
@@ -43,8 +43,9 @@ installer and is only for development.
   the LAN or through the host's public HTTPS endpoint. Video, Opus audio, DS4
   input, touch, motion, rumble and the light bar run on the PS4. The join
   screen accepts IPv4/IPv6 addresses, DNS names, a full link or a QR code, and
-  finds Play Together hosts on the same network over UDP 19261;
-  H.264 and HEVC use the PS4 hardware decoder when available.
+  finds Play Together hosts on the same network over UDP 19261 while keeping
+  the list and open-round counts current; H.264 and HEVC use the PS4 hardware
+  decoder when available.
 - **Remote Play.** Stream directly from a PS5 over LAN or PSN, with 720p or
   1080p at 30 or 60 FPS, hardware H.264 and a visible LAN fallback.
 - **Games.** Open the library of a LAN PS5, start a game, close it, and see
@@ -60,10 +61,11 @@ conversion and invite creation stay on the PC or phone.
 
 1. Install `PlayTogether-BREW00091.pkg` on a jailbroken PS4 or PS4 Pro.
 2. Start **Play Together** on the PC or phone and open a round.
-3. On the PS4, open **PLAY TOGETHER**, choose **IN DER NÄHE** and press **X** on
-   the host. **Quadrat** searches again.
+3. On the PS4, open **PLAY TOGETHER** and press **X** on a host under
+   **IN DER NÄHE**. The list updates by itself; **Quadrat** searches
+   immediately.
 4. Without discovery, enter the host address under **HOST-ADRESSE** and choose
-   **BEITRETEN**.
+   **BEITRETEN**. A complete join link works there too.
 5. Or choose **QR-IMPORT** and hold the PS4 camera to the host QR code. Without
    a camera, put `playtogether-join.png` on a USB stick and press **X**.
 6. Confirm the guest on the host. The stream starts automatically.

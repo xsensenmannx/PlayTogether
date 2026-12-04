@@ -37,12 +37,14 @@ needed for the games library.
 2. On the PS4, install the PKG, start **Play Together** and choose
    **PLAY TOGETHER**.
 3. Choose **IN DER NÄHE**: the PS4 asks UDP 19261 for hosts on the same
-   network and lists name, address, version and open rounds. Press **X** on a
-   host to join; **Square** searches again.
+   network and lists name, address, version and open rounds. The list keeps
+   refreshing every five seconds while it is open. Press **X** on a host to
+   join; **Square** searches immediately.
 4. Without discovery, enter the host address, a guest name and, if the round
    uses one, the invite code. The address may also be the complete join link
-   (`http://<host>:19113/join#i=<key>`); the app then sends the key as the
-   invite. Select **BEITRETEN**.
+   (`http://<host>:19113/join#i=<key>`); the keyboard offers lower and upper
+   case and URL characters, and the app sends the link's key as the invite.
+   Select **BEITRETEN**.
 5. The host confirms the guest on the Play Together screen. The PS4 then
    receives video and audio and its DS4 controls the guest's player slot.
 6. Leave the round with `L1 + R1 + Options`. `X` returns to the join screen,
@@ -92,10 +94,13 @@ the decoder's 1088-row macroblock padding is cropped to 1080.
 limited broadcast address and on every interface's broadcast address. The
 answer carries the host name, HTTP port, engine version, a short id and the
 number of open rounds. The PS4 accepts only datagrams from the discovery port,
-validates the port, deduplicates by id and lists up to 16 hosts. A host with
-zero open rounds is shown but not joined; the host must open a round first.
-Hosts without discovery, hosts in another network and older engines still
-work through **HOST-ADRESSE** or **QR-IMPORT**.
+validates the port, deduplicates by id and lists up to 16 hosts. After the
+first three-second scan it keeps probing every five seconds, drops a host that
+has not answered for 20 seconds, and keeps the selection on the same engine id
+when the list changes. A failed search socket is retried every three seconds.
+A host with zero open rounds is shown but not joined; the host must open a
+round first. Hosts without discovery, hosts in another network and older
+engines still work through **HOST-ADRESSE** or **QR-IMPORT**.
 
 ### From anywhere
 

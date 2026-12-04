@@ -11,8 +11,10 @@
  * abgetippte Adresse mehr.
  *
  * Die Suche laeuft im UI-Thread: poll() sendet die Probe in kurzen Abstaenden
- * und liest alle Antworten ohne Blockieren. So gibt es keinen zusätzlichen
- * Thread und keinen Zustand, der beim Verlassen des Bildschirms stehen bleibt.
+ * und liest alle Antworten ohne Blockieren. Nach der ersten Suche fragt sie
+ * im ruhigeren Takt weiter, damit Liste und Trefferzahl aktuell bleiben.
+ * So gibt es keinen zusätzlichen Thread und keinen Zustand, der beim
+ * Verlassen des Bildschirms stehen bleibt.
  */
 
 struct RpDiscoveryHost
@@ -45,8 +47,6 @@ public:
 
     bool active() const { return fd >= 0; }
     bool scanning() const;
-    /* Die letzten Antworten sind noch frisch genug fuer die Liste. */
-    bool fresh() const;
     int count() const { return host_count; }
     /* Hosts, die gerade eine Runde offen haben. */
     int open_count() const;

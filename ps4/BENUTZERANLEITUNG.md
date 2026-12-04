@@ -6,7 +6,7 @@ von einer PS5 oder startest und schließt Spiele auf einer LAN-PS5. Auf PC und
 Handy läuft der Play Together Host, der die Runde bereitstellt. Die PS4-App
 hostet selbst nichts.
 
-**Stand:** Version 0.6.1, App-Version 01.10.
+**Stand:** Version 0.6.2, App-Version 01.11.
 
 > Die Bilder in dieser Anleitung sind Vorschauen aus dem echten UI-Layout, am
 > PC gerendert. Ein Screenshot von echter PS4-Hardware folgt nach dem
@@ -78,10 +78,13 @@ ELF-Loader oder zum Debuggen gedacht.
    und listet Name, Adresse, Version und offene Runden. Details stehen unten
    unter „Hosts in der Nähe“.
 3. Ohne Treffer: Wähle **HOST-ADRESSE** und drücke **X**. Gib die IP-Adresse,
-   den DNS-Namen oder den kompletten Join-Link ein. Alternativ: **QR-IMPORT**.
+   den DNS-Namen oder den kompletten Join-Link ein. Die Tastatur bietet Groß-
+   und Kleinschreibung sowie die URL-Zeichen; bei langen Links zeigt das Feld
+   das Ende mit Pfad und Invite-Key. Alternativ: **QR-IMPORT**.
 4. Wähle **GASTNAME** und trage den Namen ein, den der Host sehen soll.
-5. Wähle **CODE** nur, wenn die Runde einen Code oder Invite-Key hat. Das Feld
-   kann leer bleiben.
+5. Wähle **CODE** nur, wenn die Runde einen sechsstelligen Code oder einen
+   32-stelligen Invite-Key hat. Das Feld kann leer bleiben; ein kompletter
+   Join-Link gehört in **HOST-ADRESSE** oder **QR-IMPORT**.
 6. Wähle **BEITRETEN** und drücke **X**.
 7. Der Host bestätigt den Gast im Play Together-Fenster. Erst danach startet
    der Stream.
@@ -140,13 +143,17 @@ optionalen Port. IPv6 wird in eckigen Klammern geschrieben, zum Beispiel
 2. Die PS4 fragt per UDP 19261 im eigenen Netz nach Play-Together-Hosts. Das
    ist derselbe Weg, den die Play-App auf PS5, PC und Handy nutzt.
 3. Nach wenigen Sekunden erscheinen Hostname, Adresse, Version und die Zahl
-   der offenen Runden. **X** tritt dem ausgewählten Host bei, **Quadrat**
-   sucht erneut, **O** geht zurück.
+   der offenen Runden. Danach fragt die PS4 alle fünf Sekunden weiter: Die
+   Liste und die Trefferzahl bleiben aktuell, ein Host, der 20 Sekunden nicht
+   mehr antwortet, verschwindet, und die Auswahl bleibt beim selben Host.
+   **X** tritt dem ausgewählten Host bei, **Quadrat** sucht sofort erneut,
+   **O** geht zurück.
 4. Sind auf einem Host mehrere Runden offen, öffnet die PS4 gleich das
-   Codefeld. Gib den Code oder Invite-Link dieser Runde ein; ohne ihn weiß
-   der Host nicht, welche Runde gemeint ist.
-5. Ist keine Runde offen, zeigt die PS4 das an. Öffne dann am Host eine Runde
-   und suche erneut.
+   Codefeld. Gib den Code dieser Runde ein; einen kompletten Invite-Link
+   trägst du unter **HOST-ADRESSE** ein. Ohne diese Angabe weiß der Host nicht,
+   welche Runde gemeint ist.
+5. Ist keine Runde offen, zeigt die PS4 das an. Sobald du am Host eine Runde
+   öffnest, erscheint sie ohne neues Suchen. Alternativ **Quadrat** drücken.
 6. Ältere Hosts ohne Netzwerksuche und Hosts in einem anderen Netz erreichst
    du weiterhin über **HOST-ADRESSE** oder **QR-IMPORT**.
 

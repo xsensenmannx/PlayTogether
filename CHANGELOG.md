@@ -3,6 +3,22 @@
 Play Together for PS4 and PS4 Pro. The detailed console changelog is in
 [ps4/CHANGELOG.md](ps4/CHANGELOG.md).
 
+## 0.6.2
+
+- **The host list stays live.** While the join screen is open, the nearby
+  search keeps asking every five seconds instead of stopping after the first
+  scan. Hosts that stop answering disappear after 20 seconds, the count on
+  **IN DER NAEHE** follows along, and the selection stays on the same host when
+  the list changes. A failed search socket is retried every three seconds.
+- **Complete join links can be typed.** The address keyboard now offers lower
+  and upper case plus the URL characters, and long links are no longer cut off
+  at 95 characters. The field shows the end of a long link, so the host path and
+  invite key stay visible.
+- **The several-rounds notice points to the right field.** It asks for the code
+  or a full invite link under **HOST-ADRESSE**, instead of suggesting a link in
+  the short-code field.
+- Version 0.6.2, package version 01.11.
+
 ## 0.6.1
 
 - Host components synchronised with upstream v13.1.2 (engine 13.1.1): the

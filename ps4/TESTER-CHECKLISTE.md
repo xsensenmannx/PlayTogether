@@ -204,14 +204,24 @@ Schritte:
    Liste geoeffnet wurde.
 2. `IN DER NAEHE` waehlen: Nach 1-3 s muss der Host mit Name, Adresse,
    Version und `RUNDE OFFEN` erscheinen.
-3. `X` beitreten; Host bestaetigt. `Quadrat` sucht erneut, `O` zurueck.
-4. Host-Runde schliessen und erneut suchen: Zeile zeigt `KEINE RUNDE`; `X`
-   zeigt den Hinweis.
-5. Zwei Runden auf dem Host oeffnen, erneut suchen und `X` druecken: Die PS4
-   springt ins Codefeld mit dem Hinweis `MEHRERE RUNDEN OFFEN`; Code oder
-   Invite-Link eingeben und beitreten.
-6. Host-Netzwerksuche im Host abschalten und erneut suchen: kein Treffer,
-   aber Adresse/QR funktionieren weiter.
+3. Host-Runde schliessen. Ohne `Quadrat` muss die Zeile innerhalb von etwa
+   5 s auf `KEINE RUNDE` wechseln; `X` zeigt den Hinweis.
+4. Host-App beenden. Die Zeile muss nach etwa 20-25 s von selbst
+   verschwinden. Danach Host wieder starten: Die Zeile erscheint ohne
+   `Quadrat` erneut.
+5. Mit zwei Hosts in der Liste den zweiten auswaehlen und am ersten Host eine
+   Runde oeffnen/schliessen: Die Auswahl muss beim zweiten Host bleiben.
+6. `X` beitreten; Host bestaetigt. `Quadrat` sucht sofort erneut, `O` zurueck.
+7. Zwei Runden auf dem Host oeffnen und `X` druecken: Die PS4 springt ins
+   Codefeld mit dem Hinweis `MEHRERE RUNDEN OFFEN`. Den Code eingeben und
+   beitreten. Danach denselben Host erneut waehlen und statt des Codes den
+   kompletten Invite-Link unter `HOST-ADRESSE` eintragen.
+8. `HOST-ADRESSE` oeffnen: Klein- und Grossbuchstaben sowie `/ : # ? = & _ % @`
+   muessen vorhanden sein. Einen Link mit mehr als 95 Zeichen eingeben; das
+   Feld muss das Ende mit Pfad und Key anzeigen, und der Beitritt darf nicht
+   an einer abgeschnittenen Adresse scheitern.
+9. Host-Netzwerksuche im Host abschalten: kein neuer Treffer, aber
+   Adresse/QR funktionieren weiter.
 
 Erwartet:
 - Kein Tippen noetig; die Auswahl bleibt bei neuen Antworten bedienbar.
@@ -219,6 +229,7 @@ Erwartet:
   nicht doppelt.
 - Nach `O` auf dem Beitrittsbildschirm ist die Suche beendet (kein
   UDP-Verkehr mehr); `O` aus der Hostliste fuehrt zurueck und sucht weiter.
+- Ein fehlgeschlagener Such-Socket wird alle drei Sekunden erneut versucht.
 
 Melden:
 - Host-Modell/OS, Netzaufbau, Anzahl gefundener Hosts, Dauer bis zur Anzeige,
