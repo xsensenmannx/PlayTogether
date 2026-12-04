@@ -252,7 +252,7 @@ jobs:
         if: steps.play.outputs.present == 'true'
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1 # rust-toolchain.toml
 
       - name: Build PS5Upload Play package
         if: steps.play.outputs.present == 'true'
@@ -349,7 +349,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1 # rust-toolchain.toml
           targets: ${{ matrix.rust_target }}
 
       # Compile cache, read-only. A cache a tag run saves is visible to that tag alone, so
@@ -380,7 +380,7 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-registry-
 
       - name: Install sccache
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: sccache@0.18.0
 
@@ -897,7 +897,7 @@ jobs:
         run: node scripts/update-version.js
 
       - name: Setup JDK 17
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "17"
@@ -926,7 +926,7 @@ jobs:
       - name: Setup Rust + Android targets
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1 # rust-toolchain.toml
           targets: aarch64-linux-android,armv7-linux-androideabi
 
       - name: Install client deps
@@ -1083,7 +1083,7 @@ jobs:
       - name: Setup Rust + iOS target
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1 # rust-toolchain.toml
           targets: aarch64-apple-ios
 
       - name: Apple toolchain
@@ -1664,7 +1664,7 @@ jobs:
           fi
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: ${{ steps.tag.outputs.tag }}

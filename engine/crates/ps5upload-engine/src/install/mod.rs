@@ -1455,6 +1455,30 @@ pub struct InstallRequest {
     /// It used to be dropped unread, so a request that asked to stream gave the console the link.
     #[serde(default)]
     pub mode: Option<String>,
+    /// The asking window's own lease client (the app's mesh client id, which owns its "install"
+    /// turn lock on the console). The install's lease is taken as that client, so the helper sees
+    /// the window's turn and this install as one holder instead of refusing the install as busy
+    /// (#1080). None (MCP, the API, the engine queue): the install is its own client.
+    #[serde(default)]
+    pub lease_client: Option<String>,
+}
+
+/// The lease client an install holds the console's install slot as: the asking window's own
+/// (its "install" turn lock on the console is then this same install's), or the job itself.
+/// Only a short plain id is taken (the helper keeps 47 bytes of it).
+pub fn install_lease_client(asked: Option<&str>, job: &str) -> String {
+    match asked.map(str::trim) {
+        Some(c)
+            if !c.is_empty()
+                && c.len() <= 47
+                && c.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                }) =>
+        {
+            c.to_string()
+        }
+        _ => format!("install:{job}"),
+    }
 }
 
 /// A link asked for in `stream` mode goes through this engine, whatever `options` says.
@@ -1495,7 +1519,7 @@ fn history_dir() -> std::path::PathBuf {
             std::env::temp_dir().join(format!("ps5u-install-history-{}", std::process::id())),
         );
     }
-    crate::remote::store::data_dir()
+    ps5upload_core::state_dir::state_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(".ps5upload"))
         .join("install-history")
 }
@@ -1959,6 +1983,60 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
         finalize(&state, &job, &req, started).await;
         return;
     }
+
+    // Cross-surface sync (payload/include/leases.h): this install holds the console's install
+    // slot, its title and the package it reads for as long as it runs, whoever started it (the
+    // app's queue, the engine queue, the API, MCP, a stream install). Minion, the other engines
+    // and every app see it ("Installing X · Desktop") and wait their turn; one holding it here
+    // is a Busy refusal naming who. An older helper keeps no leases: nothing changes there.
+    let _install_lease = {
+        let (m, keys) = (
+            mgmt.clone(),
+            ps5upload_core::leases::install_keys(
+                title_id.as_deref(),
+                match &req.source {
+                    Source::ConsolePath(p) => Some(p.as_str()),
+                    _ => None,
+                },
+            ),
+        );
+        let label = format!(
+            "Installing {}",
+            title_id
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| req.content_id.clone())
+        );
+        let owner = ps5upload_core::leases::Owner {
+            surface: "engine".into(),
+            client: install_lease_client(req.lease_client.as_deref(), &job),
+            job: job.clone(),
+        };
+        match tokio::task::spawn_blocking(move || {
+            ps5upload_core::leases::HeldLease::take(&m, keys, owner, &label)
+        })
+        .await
+        {
+            Ok(Ok(Ok(held))) => Some(held),
+            Ok(Ok(Err(hit))) => {
+                state.jobs.update(&job, |s| {
+                    s.phase = Phase::Failed;
+                    s.verdict = Some(Verdict::Failed);
+                    s.reason = Some(FailReason::Busy);
+                    s.hint = Some(if hit.message.is_empty() {
+                        format!("{} is installing on this PS5", hit.device_name)
+                    } else {
+                        hit.message.clone()
+                    });
+                    s.held_by = Some(hit);
+                });
+                finalize(&state, &job, &req, started).await;
+                return;
+            }
+            // the table could not be asked: the installer daemon still serializes installs
+            _ => None,
+        }
+    };
 
     // deliver: for a stream source, create a serve-only pkg-host session and
     // get its URL by reusing the existing start handler internally.
@@ -2599,6 +2677,14 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
                 .is_some_and(|r| r.origin_changed())
         })
     };
+    let link_trouble = || {
+        session_id.as_ref().and_then(|sid| {
+            let s = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            s.get(sid)
+                .and_then(|x| x.remote.as_ref())
+                .and_then(|r| r.link_trouble())
+        })
+    };
     let delivery = if !observable {
         DeliveryProgress::Complete
     } else {
@@ -2844,10 +2930,26 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
                     None
                 }
             };
+            // The link stopped giving the file (expired, a page in its place, no more ranges):
+            // said as that, not as a console that stopped asking.
+            let trouble = if plain_path_refusal.is_some() || never_reached {
+                None
+            } else {
+                link_trouble()
+            };
+            if let Some(t) = trouble {
+                crate::log_at!(
+                    Warn,
+                    "install",
+                    "{tag}: the link stopped giving the file: {t}"
+                );
+            }
             let stall_hint = if let Some(code) = plain_path_refusal {
                 path_fallback_refused_hint(code)
             } else if never_reached {
                 stream_unreachable_hint(served_from.as_deref(), 0, stall_diag.as_ref())
+            } else if let Some(t) = trouble {
+                t.to_string()
             } else if let Some(at) = &stopped {
                 stopped_hint(at)
             } else {
@@ -2857,10 +2959,11 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
             state.jobs.update(&job, |s| {
                 s.phase = Phase::Failed;
                 s.verdict = Some(Verdict::Failed);
-                s.reason = Some(if never_reached {
-                    FailReason::StreamUnreachable
-                } else {
-                    FailReason::Stalled
+                s.reason = Some(match trouble {
+                    _ if never_reached => FailReason::StreamUnreachable,
+                    Some(t) if t.expired() => FailReason::LinkExpired,
+                    Some(_) => FailReason::LinkNoRanges,
+                    None => FailReason::Stalled,
                 });
                 s.hint = Some(stall_hint.clone());
                 s.net_diag = stall_diag.clone();
@@ -3850,6 +3953,53 @@ mod tests {
         );
     }
 
+    // ── #1080: the asking window's install turn is this install's own ──
+
+    /// The app takes its "install" turn lock on the console as its window (its mesh client id)
+    /// before it asks for the install; the install's lease taken as another client of the same
+    /// device was refused as "another install is running". The window's id is now the lease's
+    /// client, and anything else asking stays its own job.
+    #[test]
+    fn the_install_lease_is_held_as_the_asking_window() {
+        assert_eq!(
+            install_lease_client(Some("k3x9q2l0m1lz8w"), "7-1"),
+            "k3x9q2l0m1lz8w"
+        );
+        assert_eq!(
+            install_lease_client(Some("  w-1.a_b:c "), "7-1"),
+            "w-1.a_b:c"
+        );
+        assert_eq!(install_lease_client(None, "7-1"), "install:7-1");
+        assert_eq!(install_lease_client(Some(""), "7-1"), "install:7-1");
+        assert_eq!(install_lease_client(Some("a b"), "7-1"), "install:7-1");
+        assert_eq!(install_lease_client(Some("x\"y"), "7-1"), "install:7-1");
+        assert_eq!(
+            install_lease_client(Some(&"w".repeat(48)), "7-1"),
+            "install:7-1"
+        );
+        assert_eq!(
+            install_lease_client(Some(&"w".repeat(47)), "7-1"),
+            "w".repeat(47)
+        );
+    }
+
+    #[test]
+    fn an_install_request_carries_the_window_as_its_lease_client() {
+        let req: InstallRequest = serde_json::from_value(serde_json::json!({
+            "ps5_addr": "192.0.2.1",
+            "source": {"host_file": "/tmp/x.pkg"},
+            "lease_client": "k3x9q2l0m1lz8w",
+        }))
+        .unwrap();
+        assert_eq!(req.lease_client.as_deref(), Some("k3x9q2l0m1lz8w"));
+        let old: InstallRequest = serde_json::from_value(serde_json::json!({
+            "ps5_addr": "192.0.2.1",
+            "source": {"host_file": "/tmp/x.pkg"},
+        }))
+        .unwrap();
+        assert_eq!(old.lease_client, None);
+    }
+
     // ── console-path installs learn their identity from the package header ──
 
     fn bare_req(source: Source) -> InstallRequest {
@@ -3862,6 +4012,7 @@ mod tests {
             category: None,
             options: InstallOptions::default(),
             mode: None,
+            lease_client: None,
         }
     }
 

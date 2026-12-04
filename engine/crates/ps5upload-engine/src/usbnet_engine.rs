@@ -18,10 +18,15 @@
 //! * A handshake through the adapter that fails, or a session through it that ends under its
 //!   users, lets it go at once (the next attempt dials the console's own address) and holds it
 //!   back for a while ([`hold_for`], doubling to [`HOLD_MAX`]); a handshake through it that
-//!   works clears that. Nothing about it is ever an error the user sees: the fallback is silent.
-//! * When the choice changes, the AVA1 pool drops the console's cached session once nothing
-//!   uses it (`Pool::forget_idle_if_moved`), so the next handshake takes the new path; a
-//!   running transfer keeps the session it has. One log line and one `usbnet` event per change.
+//!   works ends the hold. Failures count "in a row" while each comes within [`FAIL_RUN_GAP`] of
+//!   the one before's hold ending: a handshake that works and a session that then dies at once
+//!   is the same broken path (large packets lost on the way), so the hold keeps growing rather
+//!   than starting again at 10 s each time. Nothing about it is ever an error the user sees: the fallback is silent.
+//! * When the choice changes, the AVA1 pool drops the console's cached session once nothing but
+//!   reads uses it (`Pool::forget_idle_if_moved`, every prober tick and at each transfer's
+//!   start), so the next handshake takes the new path; a read in flight (the console journal's
+//!   long-poll) is sent again on the new session, and a running transfer keeps the session it
+//!   has (#986). One log line and one `usbnet` event per change.
 //! * All of it is in memory: `GET /api/ps5/usbnet` adds `route` to the helper's answer.
 //! * Large packets (experimental, off unless the user turns them on): nothing here depends on
 //!   them. What the helper says of the adapter's packets (its MTU, whether large packets are in
@@ -46,6 +51,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 /// How long an adapter that failed is held back the first time, and at most.
 const HOLD_FIRST: Duration = Duration::from_secs(10);
 pub const HOLD_MAX: Duration = Duration::from_secs(5 * 60);
+/// A failure this long after the previous one's hold ended starts a new run (1 in a row).
+const FAIL_RUN_GAP: Duration = Duration::from_secs(3 * 60);
 /// How often the engine reads the helper's `usbnet` status itself, after a status check.
 pub const ASK_SERVING: Duration = Duration::from_secs(15);
 pub const ASK_IDLE: Duration = Duration::from_secs(60);
@@ -80,7 +87,8 @@ pub fn decide(i: Inputs) -> Option<SocketAddr> {
 /// Why [`decide`] keeps the console's own address, in words for the log (None: the adapter is
 /// chosen). The first reason that holds, in the order `decide` checks them (#986: a report has to
 /// say why an upload went over the console's own port).
-pub fn why_not(i: Inputs, hold_left: Option<Duration>) -> Option<String> {
+/// `fails`: the failures in a row behind a hold (each doubles it, [`hold_for`]).
+pub fn why_not(i: Inputs, hold_left: Option<Duration>, fails: u32) -> Option<String> {
     if decide(i).is_some() {
         return None;
     }
@@ -89,12 +97,14 @@ pub fn why_not(i: Inputs, hold_left: Option<Duration>) -> Option<String> {
     } else if i.addr.is_none() {
         "the adapter has no address yet (not serving)".into()
     } else if i.held {
+        let after = if fails > 1 {
+            format!("{fails} connections through it in a row failed or ended")
+        } else {
+            "a connection through it failed".into()
+        };
         match hold_left {
-            Some(d) => format!(
-                "held back {} s more after a connection through it failed",
-                d.as_secs().max(1)
-            ),
-            None => "held back after a connection through it failed".into(),
+            Some(d) => format!("held back {} s more after {after}", d.as_secs().max(1)),
+            None => format!("held back after {after}"),
         }
     } else if i.reachable.is_none() {
         "this computer has not tried the adapter's address yet".into()
@@ -127,6 +137,8 @@ struct State {
     checked: Option<Instant>,
     fails: u32,
     held_until: Option<Instant>,
+    /// When the last failure's hold ended (or would have).
+    last_fail_end: Option<Instant>,
     /// The choice last told (log line, event, pool).
     preferred: bool,
     /// The engine's own `usbnet` read: when, and when the next is due.
@@ -248,6 +260,7 @@ impl Table {
                 s.checked = None;
                 s.fails = 0;
                 s.held_until = None;
+                s.last_fail_end = None;
             }
             now.filter(|_| now != before)
         })
@@ -279,13 +292,22 @@ impl Table {
                 return;
             }
             if ok {
-                s.fails = 0;
+                // A handshake proves little: a path that drops large packets connects and then
+                // stalls (Discord report: every session through the adapter died within a minute
+                // or two, each held back 10 s only). The run of failures is kept.
                 s.held_until = None;
             } else {
+                let new_run = s
+                    .last_fail_end
+                    .is_none_or(|end| now.saturating_duration_since(end) > FAIL_RUN_GAP);
+                if new_run {
+                    s.fails = 0;
+                }
                 s.fails = s.fails.saturating_add(1);
                 s.reachable = Some(false);
                 s.checked = Some(now);
                 s.held_until = Some(now + hold_for(s.fails));
+                s.last_fail_end = s.held_until;
                 crate::log_at!(
                     Info,
                     "usbnet",
@@ -312,7 +334,12 @@ impl Table {
         }
         let i = s.inputs(home, now);
         decide(i).ok_or_else(|| {
-            why_not(i, s.held_until.map(|t| t.saturating_duration_since(now))).unwrap_or_default()
+            why_not(
+                i,
+                s.held_until.map(|t| t.saturating_duration_since(now)),
+                s.fails,
+            )
+            .unwrap_or_default()
         })
     }
 
@@ -353,7 +380,7 @@ impl Table {
             (p != s.preferred).then(|| {
                 s.preferred = p;
                 let left = s.held_until.map(|t| t.saturating_duration_since(now));
-                (p, why_not(i, left))
+                (p, why_not(i, left, s.fails))
             })
         })
     }
@@ -634,8 +661,8 @@ mod tests {
             reachable: Some(true),
             held: false,
         };
-        assert_eq!(why_not(base, None), None);
-        let w = |i: Inputs, left| why_not(i, left).unwrap();
+        assert_eq!(why_not(base, None, 0), None);
+        let w = |i: Inputs, left| why_not(i, left, 1).unwrap();
         assert!(w(Inputs { addr: None, ..base }, None).contains("no address yet"));
         assert!(w(
             Inputs {
@@ -656,6 +683,16 @@ mod tests {
         assert_eq!(
             w(Inputs { held: true, ..base }, Some(Duration::from_secs(40))),
             "held back 40 s more after a connection through it failed"
+        );
+        // #986: a doubled hold names the run behind it.
+        assert_eq!(
+            why_not(
+                Inputs { held: true, ..base },
+                Some(Duration::from_secs(80)),
+                3
+            )
+            .unwrap(),
+            "held back 80 s more after 3 connections through it in a row failed or ended"
         );
         // Away from home wins over everything else.
         assert!(w(
@@ -727,7 +764,7 @@ mod tests {
         t.probed(AT, adapter(), true);
         assert_eq!(t.pick(AT, true, now), None);
         assert_eq!(t.pick(AT, true, now + hold_for(1)), Some(adapter()));
-        // A second failure in a row holds it back twice as long; one that works clears it.
+        // A second failure in a row holds it back twice as long; one that works ends the hold.
         t.dialed(AT, adapter(), false, now);
         t.probed(AT, adapter(), true);
         assert_eq!(t.pick(AT, true, now + hold_for(1)), None);
@@ -737,6 +774,33 @@ mod tests {
         assert_eq!(hold_for(1), HOLD_FIRST);
         assert_eq!(hold_for(2), HOLD_FIRST * 2);
         assert_eq!(hold_for(40), HOLD_MAX);
+    }
+
+    #[test]
+    fn a_path_that_connects_then_dies_is_held_back_longer_each_time() {
+        let t = Table::default();
+        let t0 = Instant::now();
+        t.learn(AT, &brief("198.51.100.20"));
+        t.probed(AT, adapter(), true);
+        // Each round: the hold ends, a handshake works, the session dies a minute later.
+        let mut now = t0;
+        for round in 1..=4u32 {
+            t.dialed(AT, adapter(), true, now);
+            now += Duration::from_secs(60);
+            t.dialed(AT, adapter(), false, now);
+            assert_eq!(t.get(AT, |s| s.fails), Some(round), "round {round}");
+            t.probed(AT, adapter(), true); // the prober finds it answering again
+            assert_eq!(
+                t.pick(AT, true, now + hold_for(round) - Duration::from_secs(1)),
+                None
+            );
+            now += hold_for(round);
+            assert_eq!(t.pick(AT, true, now), Some(adapter()));
+        }
+        // A failure long after the last hold ended starts a new run.
+        now += FAIL_RUN_GAP + Duration::from_secs(1);
+        t.dialed(AT, adapter(), false, now);
+        assert_eq!(t.get(AT, |s| s.fails), Some(1));
     }
 
     #[test]

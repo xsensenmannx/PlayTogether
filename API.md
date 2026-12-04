@@ -1,7 +1,4 @@
-# The Play Together engine API
-
-The host engine keeps the upstream `PS5UPLOAD_*` environment variable names for
-compatibility; they configure the Play Together host.
+# The PS5Upload API
 
 Everything the app does with a console goes through its engine, and the engine is an HTTP server
 you can call too: from a script, a home automation, or an AI agent ([MCP.md](MCP.md)).
@@ -22,15 +19,14 @@ reach the engine, who it answers, and how errors, long calls and events work.
 
 Routes can change between versions, and there is no version in the URL. `GET /api/version` says the
 engine's version and what this build can do; `info.version` in the document says the same. Pin a
-script to a version, and read the [host changelog](docs/UPSTREAM-CHANGELOG.md)
-when you update.
+script to a version, and read the [changelog](CHANGELOG.md) when you update.
 
 ## Reaching it
 
 | Where the engine runs | Address |
 |---|---|
 | The desktop app, on the same computer | `http://127.0.0.1:19113` while the app is open |
-| A standalone engine or Docker image | `http://<host>:19113`, see [engine/README.md](engine/README.md) |
+| A standalone engine or Docker image | `http://<host>:19113`, see [engine/README.md](engine/README.md). With HTTPS on (the web UI image), also `https://<host>:19114`: the same routes and guards, a self-signed certificate whose SHA-256 `GET /api/version` reports as `https.sha256` |
 | Behind a reverse proxy | Your proxy's address, see [REVERSE_PROXY.md](REVERSE_PROXY.md) |
 
 - **The port.** 19113 unless `PS5UPLOAD_ENGINE_PORT` says otherwise. If something else holds 19113
@@ -385,6 +381,21 @@ places to start.
   it from the notice. This device's `POST /api/tailnet {op: "test_path", host, secs}` sends that
   console through Tailscale for `secs` seconds (0 ends it); `GET /api/tailnet`'s
   `consoles[].tested_at` (unix ms, 0 never) records the last time it was reached that way.
+- More ports on the console over Tailscale (off by default): `POST /api/ps5/tailnet {addr, op:
+  "ports", extra_ports?, all_ports?, ftp_pasv?}`. `extra_ports` is a list of TCP ports and ranges
+  ("2121,8084,2122-2130"; "" none; at most 32 entries and 1024 ports, never 9181-9187),
+  `all_ports` every TCP port, `ftp_pasv` the FTP passive helper for port 2121 (the listed ports,
+  not `all_ports`, also relay UDP); an absent field
+  keeps what the console has saved. 400 for a bad list. The status's `extra_ports` is `{on, all,
+  list, ftp, active, total, refused}` (connections and UDP flows open now, accepted and refused since the
+  console's Tailscale started).
+- Extra public address (none by default, #1055): `POST /api/ps5/tailnet {addr, op: "endpoints",
+  extra_endpoints}` with the whole list, "203.0.113.5:40000,…" ("" none; IPv4 `address:port`
+  only, public addresses only, at most 4). These are UDP addresses on a server the user controls
+  that they forward to the console's Tailscale `udp_port`; the console announces them as more
+  direct-path candidates. 400 for a bad list. The status's `extra_endpoints` is `{list, max,
+  hits}` (`hits`: times a device first reached the console from an address it never announced
+  while one was set, since the console's Tailscale started). Absent from an older helper.
 - New devices: with `require_approval` on (`POST /api/mesh/settings`), a device that isn't on a
   console's list is listed in `asks` of `GET /api/mesh` instead of being let in. `POST
   /api/mesh/device {addr, op: "allow" | "decline", id}` answers it, from any device the console
@@ -525,6 +536,11 @@ Rooms on the hub). Changing who can see a room never removes anyone, and invite 
 - `POST /api/join/seat {addr, player, to}`: `to` 2-4 moves them to another pad, `1` gives them
   Player 1 (needs "Friends may get Player 1", never for someone from Rooms), `"back"` takes Player
   1 back. 409 `not_free`, `stranger`, `no_stream_seat`, `no_guest`, `not_on_seat`, `failed`.
+  `"pass"` (a player's `player` or anyone's `id`, a viewer too) passes them the host's own
+  controller while the host keeps watching: the host's controller stops driving it, the picture
+  stays on, "Friends may get Player 1" not needed, never for someone from Rooms. `"back"` takes
+  it back (a viewer watches again). 409 also `no_session`, `old_client`, `group`. The guest row in
+  `GET /api/join` says `passed: true` (the bug report's stream summary: `seat_passed`).
 - `POST /api/join/close {addr, confirm_friends?}`: with friends in, 409 `friends_playing` (their
   names) unless confirmed (see Friends playing); the answer lists who left in `left`.
 - `GET /api/join/rooms?<the hub's /rooms query>` (the Rooms list), `?status=<lobby ids>` (friends
@@ -573,6 +589,12 @@ as modes and counts, never lines) and `session.user` (the PS5 user in front); in
 {…}}` (or the fields themselves), `kick {player, block?}`, `mute {player | all, voice?, chat?}`,
 `seat {player, to}`, `unblock {tag}`, `chat {quick | text, notice?}`, `decide {ask, allow: true |
 false | "group"}`, and `close {confirm_friends}` (with friends in, without it: `friends_playing`).
+Hosting from the couch: `host {set?: {…the room fields}, user?}` applies the room's settings,
+starts Remote Play for that console with no page (refused as `POST /api/ps5/rp/start` is:
+`no_credentials`, `no_such_user`, `busy_other`, `busy_user`, `busy`; `starting` while one is on
+its way) and opens Play Together with an invite once the first picture comes; answered at once,
+then `{"hosting": {req, stage: "passcode" | "room" | "open" | "failed", error?}}`. The status's
+`remote_play` lists `users: [{name, chosen}]` (names only) and says `host: true`.
 On the guest socket a knock that needs the password and didn't say it gets `{"knock":
 "challenge", "c", "pk"}` and answers `{"knock": "sealed", "blob"}`. PS5Upload Play reaches an
 internet room's lobby through this home's engine: `GET /api/join/bridge` with `{"bridge": {"v": 2,

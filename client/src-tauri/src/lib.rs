@@ -86,6 +86,9 @@ mod tray {
 mod open_links;
 mod opened_files;
 mod pip_window;
+// The picture-in-picture window keeps the picture's shape and its place (desktop only).
+#[cfg(desktop)]
+mod pip_place;
 // The main window opens at the size and place it was left (desktop only).
 #[cfg(desktop)]
 mod window_state;
@@ -373,6 +376,8 @@ pub fn run() {
             tray::on_window_event(_window, _event);
             #[cfg(desktop)]
             pip_window::on_window_event(_window, _event);
+            #[cfg(desktop)]
+            pip_place::on_window_event(_window, _event);
             #[cfg(desktop)]
             window_state::on_window_event(_window, _event);
         })
@@ -740,6 +745,7 @@ pub fn run() {
             commands::pad_dualsense_intensity,
             commands::pad_dualsense_rumble,
             commands::pad_dualsense_light,
+            commands::pad_dualsense_player,
             commands::pad_dualsense_reset,
             commands::pad_dualsense_stats,
             commands::pad_haptics_set,
@@ -781,6 +787,9 @@ pub fn run() {
             // Android: the APK into the app cache with progress, for the system installer.
             commands::update_download_apk,
             tray::tray_configure,
+            // Play's picture in picture: Keep on top on or off (no-op on phones).
+            pip_window::pip_set_on_top,
+            pip_window::pip_set_shape,
             // Linux: Safe graphics mode (WebKitGTK's rescues), read at the next launch.
             linux_gpu::linux_graphics_get,
             linux_gpu::linux_graphics_safe_mode_set,

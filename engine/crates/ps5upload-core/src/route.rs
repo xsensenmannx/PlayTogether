@@ -15,6 +15,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 /// How a console is reached right now.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +35,25 @@ impl Via {
     /// Not the home network.
     pub fn is_tailnet(&self) -> bool {
         *self != Via::Lan
+    }
+}
+
+/// How long to wait for `host` (any address form) to answer something that takes `home` at
+/// most on the home network: through Tailscale, `tailnet` when that is longer. A relay reached
+/// over mobile data took 0.5 to 1.2 s per round trip (#1055), so waits sized for the home
+/// network (a 2 s status, a 2 s discovery, a 10 s handshake) ran out on a path that worked.
+/// Asks the router, which can probe the home address once (up to about a second): call it from
+/// blocking code.
+pub fn wait_for(host: &str, home: Duration, tailnet: Duration) -> Duration {
+    wait_by(&via(&crate::events::console_host(host)), home, tailnet)
+}
+
+/// [`wait_for`] for a known way.
+pub fn wait_by(via: &Via, home: Duration, tailnet: Duration) -> Duration {
+    if via.is_tailnet() {
+        home.max(tailnet)
+    } else {
+        home
     }
 }
 
@@ -75,6 +95,12 @@ pub trait Router: Send + Sync {
     fn dialed(&self, _host: &str, _port: u16, _to: SocketAddr, _ok: bool) {}
     /// The console's USB adapter, once it has reported one; None for a console without.
     fn usb(&self, _host: &str) -> Option<UsbLink> {
+        None
+    }
+    /// Why the console's AVA1 port is not dialled at its USB adapter now, in words for a log
+    /// line ("held back 40 s more after 3 connections through it failed"); None when it is, or
+    /// the router knows of no adapter.
+    fn usb_why_not(&self, _host: &str) -> Option<String> {
         None
     }
     /// The console did not answer at its home address just now (`what` names the attempt:
@@ -123,6 +149,11 @@ pub fn home_failed(host: &str, what: &str) -> bool {
 /// The console's USB adapter, once it has reported one.
 pub fn usb(host: &str) -> Option<UsbLink> {
     current()?.usb(host)
+}
+
+/// Why `host`'s AVA1 port is not dialled at its USB adapter now ([`Router::usb_why_not`]).
+pub fn usb_why_not(host: &str) -> Option<String> {
+    current()?.usb_why_not(host)
 }
 
 /// Which link a connection that dialled `dialed` ("ip:port") went through. None for a console
@@ -275,6 +306,21 @@ pub(crate) mod tests {
             Some(Link::Console)
         );
         assert!(!via("192.0.2.252").is_tailnet());
+    }
+
+    /// #1055: waits sized for the home network ran out through a relay that worked. Through
+    /// Tailscale a wait is the longer one; at home it stays as it was.
+    #[test]
+    fn waits_are_longer_only_through_tailscale() {
+        install(Arc::new(Fake));
+        let (home, tail) = (Duration::from_secs(2), Duration::from_secs(8));
+        assert_eq!(wait_for("192.0.2.250", home, tail), tail);
+        assert_eq!(wait_for("192.0.2.250:9120", home, tail), tail);
+        assert_eq!(wait_for("192.0.2.251", home, tail), home);
+        // Never shorter than the home wait.
+        assert_eq!(wait_for("192.0.2.250", tail, home), tail);
+        assert_eq!(wait_by(&Via::System, home, tail), tail);
+        assert_eq!(wait_by(&Via::Lan, home, tail), home);
     }
 
     #[test]

@@ -77,6 +77,15 @@ impl RemotePkg {
         matches!(self, RemotePkg::Http(r) if r.origin_changed())
     }
 
+    /// Why the link stopped giving the file, when it did without changing (see
+    /// [`crate::remote_pkg::RemoteSource::link_trouble`]).
+    pub fn link_trouble(&self) -> Option<crate::remote_pkg::LinkTrouble> {
+        match self {
+            RemotePkg::Http(r) => r.link_trouble(),
+            _ => None,
+        }
+    }
+
     /// Fetch ahead of the console. Only the HTTP source needs it: its window
     /// cache is what lets the origin run ahead of the console. An SMB read on
     /// a LAN share answers well inside the console's own pacing.
@@ -334,7 +343,7 @@ mod persist {
             _ if cfg!(test) => return None,
             _ => {
                 // The engine's data folder (PS5UPLOAD_DATA_DIR, else ~/.ps5upload; #379).
-                crate::remote::store::data_dir()?.join("state")
+                ps5upload_core::state_dir::state_dir()?.join("state")
             }
         };
         std::fs::create_dir_all(&dir).ok()?;
