@@ -220,8 +220,11 @@ Schritte:
    muessen vorhanden sein. Einen Link mit mehr als 95 Zeichen eingeben; das
    Feld muss das Ende mit Pfad und Key anzeigen, und der Beitritt darf nicht
    an einer abgeschnittenen Adresse scheitern.
-9. Host-Netzwerksuche im Host abschalten: kein neuer Treffer, aber
-   Adresse/QR funktionieren weiter.
+9. Denselben Link mit `/JOIN` oder `/API/JOIN/WS` in Grossbuchstaben eingeben:
+   Der Beitritt muss ebenfalls klappen. Ein Link, der auf `/api/join` endet,
+   darf nicht zu `/api/api/join/ws` werden.
+10. Host-Netzwerksuche im Host abschalten: kein neuer Treffer, aber
+    Adresse/QR funktionieren weiter.
 
 Erwartet:
 - Kein Tippen noetig; die Auswahl bleibt bei neuen Antworten bedienbar.

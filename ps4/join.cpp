@@ -224,12 +224,34 @@ static const char *join_why_text(const char *why)
     if (strcmp(why, "slow_down") == 0) return "Zu viele falsche Codes. Bitte eine Minute warten.";
     if (strcmp(why, "seat_taken") == 0) return "Der Host braucht seinen Controller zurueck.";
     if (strcmp(why, "hello") == 0) return "Der Host hat die Anmeldung nicht verstanden.";
-    if (strcmp(why, "kicked") == 0) return "Du wurdest vom Host entfernt.";
+    if (strcmp(why, "kicked") == 0 || strcmp(why, "removed") == 0)
+        return "Du wurdest vom Host entfernt.";
     if (strcmp(why, "host_stopped") == 0) return "Der Host hat das Spiel beendet.";
     if (strcmp(why, "replaced") == 0) return "Dieser Platz wurde auf einem anderen Geraet geoeffnet.";
     if (strcmp(why, "lost") == 0 || strcmp(why, "pad_lost") == 0)
         return "Der virtuelle Controller wurde auf der Konsole getrennt.";
     return "Beitritt abgelehnt.";
+}
+
+/* Warum die PS5 das gewaehlte Profil nicht uebernommen hat (seat_note). */
+static const char *join_seat_note_text(const char *note)
+{
+    if (!note) return "";
+    if (strcmp(note, "starting") == 0)
+        return "PROFIL WIRD AUF DER PS5 VORBEREITET";
+    if (strcmp(note, "unavailable") == 0)
+        return "PROFILWAHL AUF DER PS5 NICHT VERFUEGBAR";
+    if (strcmp(note, "signed_out") == 0)
+        return "PROFIL IST AUF DER PS5 NICHT ANGEMELDET";
+    if (strcmp(note, "unknown") == 0)
+        return "PS5 MELDET KEIN ANGEMELDETES PROFIL";
+    if (strcmp(note, "owner") == 0)
+        return "HOST-PROFIL KANN NICHT UEBERNOMMEN WERDEN";
+    if (strcmp(note, "failed") == 0)
+        return "PS5 HAT DAS PROFIL NICHT UEBERNOMMEN";
+    if (strcmp(note, "old_helper") == 0)
+        return "HOST-HILFE IST ZU ALT FUER DIE PROFILWAHL";
+    return "PROFIL KONNTE AUF DER PS5 NICHT GEWAEHLT WERDEN";
 }
 
 /* Lightbar-Farbe je Spielerplatz, wie sie die Referenzclients setzen. */
@@ -365,11 +387,35 @@ static bool join_parse_port(const char *digits, int *out_port,
     return true;
 }
 
+/* Pfad-Endungen duerfen getippt werden, wie sie auf der Tastatur stehen:
+ * /JOIN oder /API/JOIN/WS sollen dieselbe Route treffen wie die
+ * kleingeschriebene Form des Hosts. Die Basis davor bleibt unveraendert,
+ * weil sie auf dem Server gross geschrieben sein kann. */
+static bool join_suffix_ci(const char *text, size_t length, const char *suffix)
+{
+    size_t suffix_length = strlen(suffix);
+    if (length < suffix_length)
+        return false;
+    for (size_t index = 0; index < suffix_length; index++)
+    {
+        unsigned char left = (unsigned char)text[length - suffix_length + index];
+        unsigned char right = (unsigned char)suffix[index];
+        if (tolower(left) != tolower(right))
+            return false;
+    }
+    return true;
+}
+
 static void join_ws_path(const char *raw_path, char *out, size_t out_size){
-    char path[160];
+    char path[192];
     path[0] = 0;
     if (raw_path && raw_path[0] == '/')
         rp_copy(path, sizeof(path), raw_path);
+
+    /* Defensiv: Query und Fragment gehoeren nie in den WebSocket-Pfad. */
+    char *mark = strpbrk(path, "?#");
+    if (mark)
+        *mark = 0;
 
     size_t length = strlen(path);
     while (length > 0 && path[length - 1] == '/')
@@ -377,25 +423,30 @@ static void join_ws_path(const char *raw_path, char *out, size_t out_size){
 
     static const char endpoint[] = "/api/join/ws";
     size_t endpoint_length = sizeof(endpoint) - 1;
-    if (length >= endpoint_length &&
-        strcmp(path + length - endpoint_length, endpoint) == 0)
+    if (join_suffix_ci(path, length, endpoint))
     {
         rp_copy(out, out_size, path);
+        rp_copy(out + length - endpoint_length, out_size - (length - endpoint_length),
+                endpoint);
         return;
     }
 
-    if (length >= 5 && strcmp(path + length - 5, "/join") == 0)
+    /* Erst /api/join pruefen: es endet ebenfalls auf /join und wuerde beim
+     * Kuerzen sonst zu /api/api/join/ws. */
+    static const char api_join[] = "/api/join";
+    size_t api_length = sizeof(api_join) - 1;
+    if (join_suffix_ci(path, length, api_join))
+    {
+        rp_copy(path + length - api_length, sizeof(path) - (length - api_length),
+                api_join);
+        snprintf(out, out_size, "%s/ws", path);
+        return;
+    }
+
+    if (join_suffix_ci(path, length, "/join"))
     {
         path[length - 5] = 0;
         length -= 5;
-    }
-
-    static const char api_join[] = "/api/join";
-    size_t api_length = sizeof(api_join) - 1;
-    if (length >= api_length && strcmp(path + length - api_length, api_join) == 0)
-    {
-        snprintf(out, out_size, "%s/ws", path);
-        return;
     }
 
     if (length == 0)
@@ -451,7 +502,7 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
     if (fragment)
         *fragment = 0;
 
-    char raw_path[160];
+    char raw_path[192];
     raw_path[0] = 0;
     char *slash = strchr(start, '/');
     if (slash)
@@ -460,7 +511,7 @@ static bool join_parse_address(const char *input, char *host, size_t host_size,
         *slash = 0;
     }
 
-    char host_part[80];
+    char host_part[192];
     if (start[0] == '[')
     {
         /* IPv6 mit Port: [2001:db8::1]:19113 */
@@ -917,6 +968,7 @@ RpJoinClient::RpJoinClient()
 
     status_text[0] = 0;
     reason_text[0] = 0;
+    seat_note_text[0] = 0;
     rx_buffer = 0;
     rx_capacity = 0;
     memset(video_header, 0, sizeof(video_header));
@@ -961,7 +1013,7 @@ bool RpJoinClient::start(const char *address, const char *guest_name, const char
     else
         rp_log_write("join", "HEVC-Hardware nicht verfuegbar; Host bekommt H.264");
 
-    char endpoint[128];
+    char endpoint[256];
     join_endpoint_text(host, port, endpoint, sizeof(endpoint));
     rp_copy(address_text, sizeof(address_text), endpoint);
     rp_copy(name, sizeof(name), guest_name && guest_name[0] ? guest_name : "PS4");
@@ -1128,7 +1180,7 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
     *out_socket = -1;
     tls_stop();
 
-    char host_only[64];
+    char host_only[192];
     char service[8];
     int target_port = JOIN_DEFAULT_PORT;
     bool use_tls = false;
@@ -1156,7 +1208,7 @@ bool RpJoinClient::open_socket(char *error, size_t error_size, int *out_socket)
         return false;
     }
 
-    char endpoint[128];
+    char endpoint[256];
     join_endpoint_text(host_only, target_port, endpoint, sizeof(endpoint));
 
     /* IPv4 und IPv6 in der Reihenfolge, die der Resolver liefert. Jede
@@ -1352,7 +1404,7 @@ void RpJoinClient::retry_pause()
 
 bool RpJoinClient::handshake(int fd, char *error, size_t error_size)
 {
-    char host_only[80];
+    char host_only[192];
     char path[192];
     int target_port = JOIN_DEFAULT_PORT;
     {
@@ -1363,7 +1415,7 @@ bool RpJoinClient::handshake(int fd, char *error, size_t error_size)
         pthread_mutex_unlock(&lock);
     }
 
-    char endpoint[128];
+    char endpoint[256];
     join_endpoint_text(host_only, target_port, endpoint, sizeof(endpoint));
 
     char request[768];
@@ -2038,14 +2090,27 @@ void RpJoinClient::handle_text(const char *text)
                 word = "WARTE AUF HOST";
             else if (strcmp(guest_state, "reconnecting") == 0)
                 word = "VERBINDUNG UNTERBROCHEN";
+            else if (strcmp(guest_state, "watching") == 0)
+                word = "SCHAUT ZU";
+            else if (strcmp(guest_state, "paused") == 0)
+                word = "PAUSIERT";
             else if (strcmp(guest_state, "left") == 0)
                 word = "GETRENNT";
             snprintf(status + used, sizeof(status) - used, " - %s", word);
         }
         set_status(status);
     }
-    if (seat_note[0])
-        set_status(seat_note);
+    /* Das Feld kann auch ausdruecklich null sein; nur dann den Hinweis
+     * loeschen. Pong- und Statistiknachrichten lassen ihn stehen. */
+    if (strstr(text, "\"seat_note\""))
+    {
+        std::lock_guard<std::mutex> guard(text_mutex);
+        if (seat_note[0])
+            rp_copy(seat_note_text, sizeof(seat_note_text),
+                    join_seat_note_text(seat_note));
+        else
+            seat_note_text[0] = 0;
+    }
 
     const char *rumble = strstr(text, "\"rumble\":[");
     if (rumble)
@@ -2351,6 +2416,12 @@ void RpJoinClient::get_reason(char *out, size_t size)
 {
     std::lock_guard<std::mutex> guard(text_mutex);
     rp_copy(out, size, reason_text);
+}
+
+void RpJoinClient::get_seat_note(char *out, size_t size)
+{
+    std::lock_guard<std::mutex> guard(text_mutex);
+    rp_copy(out, size, seat_note_text);
 }
 
 void RpJoinClient::get_address(char *out, size_t size)

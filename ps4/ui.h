@@ -101,6 +101,28 @@ static void rp_text_clip(RpCanvas &canvas, int x, int y, int max_width, float sc
     rp_text(canvas, x, y, scale, color, buffer);
 }
 
+/* Wie rp_text_clip, zeigt aber das Ende des Textes. Fuer lange Join-Links
+ * bleiben so Host-Pfad und Invite-Key sichtbar. */
+static void rp_text_tail(RpCanvas &canvas, int x, int y, int max_width, float scale,
+                         const RpColor &color, const char *text)
+{
+    if (!text)
+        return;
+    if (rp_text_width(text, scale) <= max_width)
+    {
+        rp_text(canvas, x, y, scale, color, text);
+        return;
+    }
+
+    const char *cursor = text;
+    while (*cursor &&
+           rp_text_width(cursor, scale) + rp_text_width("...", scale) > max_width)
+        cursor++;
+    char buffer[256];
+    snprintf(buffer, sizeof(buffer), "...%s", cursor);
+    rp_text(canvas, x, y, scale, color, buffer);
+}
+
 /* Einfacher Wortumbruch fuer Fehlermeldungen und Hinweiskaesten. */
 static void rp_text_wrapped(RpCanvas &canvas, int x, int y, int max_width, float scale,
                             const RpColor &color, const char *text, int line_height,

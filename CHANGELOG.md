@@ -3,6 +3,24 @@
 Play Together for PS4 and PS4 Pro. The detailed console changelog is in
 [ps4/CHANGELOG.md](ps4/CHANGELOG.md).
 
+## 0.6.3
+
+- **Long join links stay readable.** The address row and the keypad now show
+  the end of a long link, so the host path and invite key remain visible; the
+  home-screen reminder is clipped to the screen instead of running past it.
+  Long host names, paths and the displayed endpoint no longer stop at 64, 80 or
+  160 characters.
+- **Path spelling no longer matters.** `/JOIN`, `/API/JOIN/WS` and mixed case
+  are normalised to the route the host serves, and a link ending in
+  `/api/join` now becomes `/api/join/ws` instead of the wrong double path.
+- **Profile notes from the PS5 are in German.** If the PS5 cannot use the
+  profile the host chose, the stream shows a clear German status
+  (`signed_out`, `owner`, `old_helper`, `starting`, `unavailable`, `unknown`,
+  `failed`) instead of the host's internal word. Watching and paused states
+  are translated too, and a Play Rooms removal (`removed`) has its own
+  message.
+- Version 0.6.3, package version 01.12.
+
 ## 0.6.2
 
 - **The host list stays live.** While the join screen is open, the nearby

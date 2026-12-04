@@ -415,18 +415,8 @@ static void draw_keypad(RpCanvas &canvas)
             "DPAD: AUSWAHL   X: ZEICHEN   QUADRAT: LOESCHEN   OPTIONEN: FERTIG");
 
     canvas.rect(120, 170, 1680, 86, RP_CARD);
-    const char *shown = g_keypad.buffer[0] ? g_keypad.buffer : "_";
-    char tail[224];
-    if (rp_text_width(shown, 3.2f) > 1600)
-    {
-        /* Lange Links: das Ende mit Host-Pfad und Invite-Key bleibt sichtbar. */
-        const char *cursor = shown;
-        while (*cursor && rp_text_width(cursor, 3.2f) > 1540)
-            cursor++;
-        snprintf(tail, sizeof(tail), "...%s", cursor);
-        shown = tail;
-    }
-    rp_text(canvas, 150, 195, 3.2f, RP_WHITE, shown);
+    rp_text_tail(canvas, 150, 195, 1640, 3.2f, RP_WHITE,
+                 g_keypad.buffer[0] ? g_keypad.buffer : "_");
 
     int key_count = (int)strlen(g_keypad.keys);
     int total = key_count + 2;
@@ -555,7 +545,7 @@ static void draw_home(RpCanvas &canvas)
         snprintf(hint, sizeof(hint), "LETZTER HOST: %s", g_storage.settings.join_address);
     else
         rp_copy(hint, sizeof(hint), "NOCH KEIN HOST GESPEICHERT - PLAY TOGETHER OEFFNEN");
-    rp_text(canvas, 122, 800, 2.0f, RP_MUTED, hint);
+    rp_text_clip(canvas, 122, 800, 1600, 2.0f, RP_MUTED, hint);
     rp_text(canvas, 122, 848, 1.9f, RP_MUTED,
             "AUF DEM HOST: PLAY TOGETHER STARTEN UND EINE RUNDE OEFFNEN.");
     rp_text(canvas, 122, 884, 1.9f, RP_MUTED,
@@ -1244,10 +1234,16 @@ static void draw_join_setup(RpCanvas &canvas)
         if (selected)
             canvas.rect(120, y, 7, height, index == 5 ? RP_GREEN : RP_ACCENT);
         rp_text(canvas, 160, y + 12, 2.3f, RP_WHITE, rows[index].label);
-        rp_text_clip(canvas, 700, y + 12, 1050, 2.3f,
-                     index == 0 && !g_storage.settings.join_address[0] ? RP_YELLOW
-                                                                       : (selected ? RP_GREEN : RP_MUTED),
-                     rows[index].value);
+        RpColor value_color =
+            index == 0 && !g_storage.settings.join_address[0]
+                ? RP_YELLOW
+                : (selected ? RP_GREEN : RP_MUTED);
+        if (index == 0)
+            rp_text_tail(canvas, 700, y + 12, 1050, 2.3f, value_color,
+                         rows[index].value);
+        else
+            rp_text_clip(canvas, 700, y + 12, 1050, 2.3f, value_color,
+                         rows[index].value);
         rp_text(canvas, 160, y + 50, 1.7f, RP_MUTED, rows[index].hint);
         y += height + 6;
     }
@@ -1341,8 +1337,10 @@ static void draw_join(RpCanvas &canvas)
 
     char status[192];
     char reason[192];
+    char seat_note[96];
     g_join.get_status(status, sizeof(status));
     g_join.get_reason(reason, sizeof(reason));
+    g_join.get_seat_note(seat_note, sizeof(seat_note));
 
     if (!g_have_frame || ended)
     {
@@ -1354,7 +1352,7 @@ static void draw_join(RpCanvas &canvas)
     {
         draw_spinner(canvas, RP_UI_WIDTH / 2, 520, 46, rp_now_ms());
         rp_text_centered(canvas, RP_UI_WIDTH / 2, 640, 3.4f, RP_WHITE, status);
-        char address[96];
+        char address[256];
         g_join.get_address(address, sizeof(address));
         rp_text_centered(canvas, RP_UI_WIDTH / 2, 710, 2.1f, RP_MUTED, address);
         rp_text_centered(canvas, RP_UI_WIDTH / 2, 790, 1.9f, RP_MUTED,
@@ -1395,6 +1393,16 @@ static void draw_join(RpCanvas &canvas)
                 "PS5 NIMMT DEINEN CONTROLLER NICHT AN");
         rp_text(canvas, 336, 184, 1.8f, RP_MUTED,
                 "DEINE TASTEN KOMMEN NICHT IM SPIEL AN - TRENNEN UND NEU VERSUCHEN.");
+    }
+
+    /* Das Profil konnte auf der PS5 nicht gewaehlt werden (seat_note). Das
+     * Spiel laeuft weiter, aber Eingaben landen ggf. beim falschen Profil;
+     * deshalb bleibt der Hinweis sichtbar, bis der Host ihn zuruecknimmt. */
+    if (!ended && state == RpJoinClient::JOINED && seat_note[0])
+    {
+        canvas.rect(24, RP_UI_HEIGHT - 112, 1100, 38, RP_BLACK);
+        rp_text_clip(canvas, 40, RP_UI_HEIGHT - 102, 1070, 1.8f, RP_YELLOW,
+                     seat_note);
     }
 
     uint32_t now = rp_now_ms();

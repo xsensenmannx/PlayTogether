@@ -6,7 +6,7 @@ von einer PS5 oder startest und schließt Spiele auf einer LAN-PS5. Auf PC und
 Handy läuft der Play Together Host, der die Runde bereitstellt. Die PS4-App
 hostet selbst nichts.
 
-**Stand:** Version 0.6.2, App-Version 01.11.
+**Stand:** Version 0.6.3, App-Version 01.12.
 
 > Die Bilder in dieser Anleitung sind Vorschauen aus dem echten UI-Layout, am
 > PC gerendert. Ein Screenshot von echter PS4-Hardware folgt nach dem
@@ -100,6 +100,10 @@ ELF-Loader oder zum Debuggen gedacht.
 - Erscheint **PS5 NIMMT DEINEN CONTROLLER NICHT AN**, kommen deine Tasten
   nicht im Spiel an. Verlasse den Stream und tritt neu bei; bleibt es dabei,
   hilft auf dem Host ein Neustart von Play Together.
+- Erscheint unten ein gelber **PROFIL**-Hinweis, konnte die PS5 das vom Host
+  gewählte Profil nicht übernehmen (z. B. nicht angemeldet oder Host-Profil).
+  Das Bild läuft weiter, Eingaben können aber beim falschen Profil landen;
+  prüfe das Profil auf der PS5 oder tritt neu bei.
 
 ### Verbindung und Reconnect
 

@@ -3,6 +3,23 @@
 The native PS4/PS4 Pro client. Host and desktop/phone app versions are in the
 top-level [CHANGELOG.md](../CHANGELOG.md).
 
+## 0.6.3
+
+- **Long join links stay readable.** The address row and the keypad show the
+  end of a long link, keeping the host path and invite key visible. The
+  home-screen reminder is clipped to the screen instead of running past it.
+  Host names, paths and the displayed endpoint now use the full address field
+  instead of stopping at 64, 80 or 160 characters.
+- **Path spelling no longer matters.** `/JOIN`, `/API/JOIN/WS` and mixed case
+  are normalised to the route the host serves. A link ending in `/api/join`
+  now becomes `/api/join/ws` instead of the wrong `/api/api/join/ws`.
+- **Profile notes from the PS5 are in German.** A chosen profile that the PS5
+  cannot use now shows a plain German status for `signed_out`, `owner`,
+  `old_helper`, `starting`, `unavailable`, `unknown` and `failed` instead of
+  the host's internal word. Watching and paused states are translated, and a
+  Play Rooms removal (`removed`) has its own message.
+- Version 0.6.3, package version 01.12.
+
 ## 0.6.2
 
 - **The nearby list keeps searching.** After the first three-second scan, the

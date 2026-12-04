@@ -53,6 +53,9 @@ public:
     bool active() const { return state_value.load() != IDLE; }
     void get_status(char *out, size_t size);
     void get_reason(char *out, size_t size);
+    /* Warum die PS5 das vom Host gewaehlte Profil nicht uebernommen hat,
+     * bereits als deutscher Text; leer, wenn kein Hinweis vorliegt. */
+    void get_seat_note(char *out, size_t size);
     void get_address(char *out, size_t size);
 
     bool copy_frame(uint8_t *destination, size_t size)
@@ -154,14 +157,14 @@ private:
     pthread_t thread;
     pthread_mutex_t lock;
 
-    char host[64];
+    char host[192];
     char name[40];
     char code[80];
     /* Langschluessel aus einem Einladungslink (#i=...). Er hat Vorrang vor
      * dem kurzen Code und wird als "invite" im Hello gesendet. */
     char invite[80];
     char resume_token[160];
-    char address_text[96];
+    char address_text[256];
     /* Ziel der Verbindung, einmal beim Start geparst. open_socket und
      * handshake lesen nur noch diese Felder. */
     bool secure;
@@ -230,6 +233,7 @@ private:
     std::mutex text_mutex;
     char status_text[192];
     char reason_text[192];
+    char seat_note_text[96];
 
     uint8_t *rx_buffer;
     size_t rx_capacity;
