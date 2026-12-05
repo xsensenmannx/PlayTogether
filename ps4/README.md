@@ -47,9 +47,12 @@ needed for the games library.
    Select **BEITRETEN**.
 5. The host confirms the guest on the Play Together screen. The PS4 then
    receives video and audio and its DS4 controls the guest's player slot.
-6. Leave the round with `L1 + R1 + Options`. `X` returns to the join screen,
-   `O` to the start screen.
-The join screen stores the address, name and code, so a rejoin needs one
+6. Before the first picture, **O** cancels the attempt. In a stream, leave the
+   round with `L1 + R1 + Options`; `X` returns to the join screen and `O` to the
+   start screen.
+If the host announces the picture as a WebRTC video track, the app says so and
+points to the host's direct LAN address; the native PS4 client cannot play that
+track. The join screen stores the address, name and code, so a rejoin needs one
 button press. A lost connection is resumed automatically for 60 seconds with
 the resume token from the host; retries start after 250 ms and double up to
 4 seconds. If the host stops playing, the PS4 keeps the place too and shows
@@ -128,7 +131,7 @@ The address is stored, so the next join only needs **BEITRETEN**.
 `playtogether-join.png` (or `.jpg`, `.jpeg`, `.bmp`) on a USB stick and press
 **X**.
 
-The guest protocol follows Play Together 13.1.x (reference: release v13.1.2)
+The guest protocol follows Play Together 13.1.x (reference: release v13.1.4)
 and keeps using `/api/join/ws`, so the current host accepts it without a
 protocol change. The hello identifies the client as `ps4` / `playtogether` and
 advertises HEVC only after the hardware probe succeeded, so the host's guest

@@ -254,6 +254,20 @@ static const char *join_seat_note_text(const char *note)
     return "PROFIL KONNTE AUF DER PS5 NICHT GEWAEHLT WERDEN";
 }
 
+/* Der Host meldet, dass seine laufende Bildspur nicht zum Gast passt. Die
+ * PS4 meldet HEVC nur nach erfolgreicher Hardwarepruefung und Main10 nie;
+ * ein solcher Hinweis bleibt sichtbar, bis der Host ihn zuruecknimmt. */
+static const char *join_codec_note_text(const char *warning)
+{
+    if (!warning || !warning[0])
+        return "";
+    if (strcmp(warning, "hevc") == 0)
+        return "HOST STREAMT HEVC - DIE PS4 KANN DAS NICHT ZEIGEN. HOST BITTE AUF H.264 STELLEN.";
+    if (strcmp(warning, "main10") == 0)
+        return "HOST STREAMT HDR/MAIN10 - DIE PS4 KANN DAS NICHT ZEIGEN. HOST BITTE AUF H.264 OHNE HDR STELLEN.";
+    return "";
+}
+
 /* Lightbar-Farbe je Spielerplatz, wie sie die Referenzclients setzen. */
 static void join_player_color(int player, int *red, int *green, int *blue)
 {
@@ -969,6 +983,7 @@ RpJoinClient::RpJoinClient()
     status_text[0] = 0;
     reason_text[0] = 0;
     seat_note_text[0] = 0;
+    codec_note_text[0] = 0;
     rx_buffer = 0;
     rx_capacity = 0;
     memset(video_header, 0, sizeof(video_header));
@@ -1930,7 +1945,9 @@ void RpJoinClient::update_joined_info(int player, const char *token, bool hevc, 
 
     if (track)
     {
-        set_reason("Der Host sendet das Bild ueber WebRTC. Im LAN die direkte Host-Adresse verwenden.");
+        set_reason("Der Host sendet das Bild als WebRTC-Videospur. Dieser PS4-Client "
+                   "kann sie nicht abspielen - bitte die direkte LAN-Adresse des Hosts "
+                   "unter HOST-ADRESSE verwenden.");
         rp_log_write("join E", "host announced a WebRTC video track; LAN socket cannot play it");
     }
 }
@@ -1986,9 +2003,20 @@ void RpJoinClient::handle_text(const char *text)
             bool hevc = join_json_bool(text, "hevc");
             bool track = join_json_bool(text, "track");
             char codec_warning[32];
+            codec_warning[0] = 0;
             if (join_json_string(text, "codec_warning", codec_warning, sizeof(codec_warning)))
                 rp_log_write("join W", "host codec warning: %s", codec_warning);
+            set_codec_note(codec_warning);
             update_joined_info(player, token, hevc, track);
+            /* Internet-Runden koennen das Bild als WebRTC-Videospur liefern.
+             * Der native PS4-Client kann diese Spur nicht abspielen; ohne
+             * klare Meldung bliebe er sonst fuer immer im Ladebild. */
+            if (track)
+            {
+                set_state(ENDED, "WEBRTC-BILD NICHT SPIELBAR");
+                rp_log_write("join E", "host sends the picture as a WebRTC track");
+                return;
+            }
             /* Nach einem Wiederverbinden kann der Host mitten in einer GOP
              * stehen: einmal ein Keyframe anfordern. */
             picture_seen.store(false);
@@ -2110,6 +2138,18 @@ void RpJoinClient::handle_text(const char *text)
                     join_seat_note_text(seat_note));
         else
             seat_note_text[0] = 0;
+    }
+
+    /* Auch der Statustakt nennt die Codec-Warnung; nur bei vorhandenem Feld
+     * aendern, damit Pong- und Statistiknachrichten sie stehen lassen. Ein
+     * ausdrueckliches null nimmt sie zurueck, etwa nach einem Wechsel auf
+     * H.264. */
+    if (strstr(text, "\"codec_warning\":"))
+    {
+        char codec_warning[32];
+        codec_warning[0] = 0;
+        join_json_string(text, "codec_warning", codec_warning, sizeof(codec_warning));
+        set_codec_note(codec_warning);
     }
 
     const char *rumble = strstr(text, "\"rumble\":[");
@@ -2406,6 +2446,13 @@ void RpJoinClient::set_reason(const char *reason)
     rp_copy(reason_text, sizeof(reason_text), reason ? reason : "");
 }
 
+void RpJoinClient::set_codec_note(const char *warning)
+{
+    std::lock_guard<std::mutex> guard(text_mutex);
+    rp_copy(codec_note_text, sizeof(codec_note_text),
+            join_codec_note_text(warning));
+}
+
 void RpJoinClient::get_status(char *out, size_t size)
 {
     std::lock_guard<std::mutex> guard(text_mutex);
@@ -2422,6 +2469,12 @@ void RpJoinClient::get_seat_note(char *out, size_t size)
 {
     std::lock_guard<std::mutex> guard(text_mutex);
     rp_copy(out, size, seat_note_text);
+}
+
+void RpJoinClient::get_codec_note(char *out, size_t size)
+{
+    std::lock_guard<std::mutex> guard(text_mutex);
+    rp_copy(out, size, codec_note_text);
 }
 
 void RpJoinClient::get_address(char *out, size_t size)

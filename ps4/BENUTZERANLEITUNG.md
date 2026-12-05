@@ -6,7 +6,7 @@ von einer PS5 oder startest und schließt Spiele auf einer LAN-PS5. Auf PC und
 Handy läuft der Play Together Host, der die Runde bereitstellt. Die PS4-App
 hostet selbst nichts.
 
-**Stand:** Version 0.6.3, App-Version 01.12.
+**Stand:** Version 0.6.4, App-Version 01.13.
 
 > Die Bilder in dieser Anleitung sind Vorschauen aus dem echten UI-Layout, am
 > PC gerendert. Ein Screenshot von echter PS4-Hardware folgt nach dem
@@ -87,8 +87,11 @@ ELF-Loader oder zum Debuggen gedacht.
    Join-Link gehört in **HOST-ADRESSE** oder **QR-IMPORT**.
 6. Wähle **BEITRETEN** und drücke **X**.
 7. Der Host bestätigt den Gast im Play Together-Fenster. Erst danach startet
-   der Stream.
+   der Stream. Solange noch kein Bild da ist, bricht **O** den Versuch ab.
 8. Sobald Bild und Ton da sind, steuert dein DS4 den Gastspieler auf der PS5.
+   Meldet der Host HEVC oder HDR/Main10, obwohl die PS4 das nicht darstellen
+   kann, bleibt ein roter Codec-Hinweis sichtbar; der Host muss auf H.264
+   umstellen.
 
 ### Während des Spiels
 
@@ -104,6 +107,9 @@ ELF-Loader oder zum Debuggen gedacht.
   gewählte Profil nicht übernehmen (z. B. nicht angemeldet oder Host-Profil).
   Das Bild läuft weiter, Eingaben können aber beim falschen Profil landen;
   prüfe das Profil auf der PS5 oder tritt neu bei.
+- Erscheint ein roter **CODEC**-Hinweis, streamt der Host HEVC oder
+  HDR/Main10, das die PS4 nicht dekodieren kann. Stelle im Play
+  Together-Fenster des Hosts **H.264** (und HDR aus) ein.
 
 ### Verbindung und Reconnect
 

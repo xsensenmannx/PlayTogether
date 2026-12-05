@@ -1338,9 +1338,11 @@ static void draw_join(RpCanvas &canvas)
     char status[192];
     char reason[192];
     char seat_note[96];
+    char codec_note[160];
     g_join.get_status(status, sizeof(status));
     g_join.get_reason(reason, sizeof(reason));
     g_join.get_seat_note(seat_note, sizeof(seat_note));
+    g_join.get_codec_note(codec_note, sizeof(codec_note));
 
     if (!g_have_frame || ended)
     {
@@ -1357,6 +1359,8 @@ static void draw_join(RpCanvas &canvas)
         rp_text_centered(canvas, RP_UI_WIDTH / 2, 710, 2.1f, RP_MUTED, address);
         rp_text_centered(canvas, RP_UI_WIDTH / 2, 790, 1.9f, RP_MUTED,
                          "DER HOST MUSS DEN BEITRITT BESTAETIGEN - DAS BILD ERSCHEINT AUTOMATISCH.");
+        rp_text_centered(canvas, RP_UI_WIDTH / 2, 832, 1.9f, RP_YELLOW,
+                         "O BRICHT DEN VERSUCH AB.");
     }
 
     if (ended && !g_join_leaving)
@@ -1405,6 +1409,15 @@ static void draw_join(RpCanvas &canvas)
                      seat_note);
     }
 
+    /* Der Host streamt einen Codec, den diese PS4 nicht dekodieren kann.
+     * Der Hinweis bleibt sichtbar, auch wenn danach kein Bild ankommt. */
+    if (!ended && state == RpJoinClient::JOINED && codec_note[0])
+    {
+        canvas.rect(24, RP_UI_HEIGHT - 156, 1500, 38, RP_BLACK);
+        rp_text_clip(canvas, 40, RP_UI_HEIGHT - 146, 1470, 1.7f, RP_RED,
+                     codec_note);
+    }
+
     uint32_t now = rp_now_ms();
     if (fresh)
         g_fps_counter++;
@@ -1426,7 +1439,10 @@ static void draw_join(RpCanvas &canvas)
             snprintf(line, sizeof(line), "PLAY TOGETHER  -  SPIELER %d  -  %d FPS",
                      g_join.player(), g_fps);
         canvas.rect(24, 24, 760, 44, RP_BLACK);
-        rp_text(canvas, 40, 38, 2.0f, RP_GREEN, line);
+        RpColor net_color = rtt < 0 ? RP_MUTED
+                                    : rtt <= 40 ? RP_GREEN
+                                                : rtt <= 90 ? RP_YELLOW : RP_RED;
+        rp_text(canvas, 40, 38, 2.0f, net_color, line);
         if (g_join.hevc())
         {
             canvas.rect(24, 76, 300, 38, RP_BLACK);
@@ -1508,6 +1524,14 @@ static void join_input()
             g_home_selected = 0;
             g_screen = SCREEN_HOME;
         }
+        return;
+    }
+
+    /* Vor dem ersten Bild bricht O den Versuch ab. Das ist wichtig, wenn der
+     * Host nicht antwortet: der Platz bleibt sonst bis zu zwei Minuten offen. */
+    if (!g_have_frame && pad_pressed(ORBIS_PAD_BUTTON_CIRCLE))
+    {
+        leave_join();
         return;
     }
 

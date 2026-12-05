@@ -14,7 +14,7 @@
   <a href="https://github.com/xsensenmannx/PlayTogether/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/xsensenmannx/PlayTogether?display_name=tag&sort=semver&color=4f8cff" /></a>
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-GPL--3.0_--_AGPL--3.0-green" /></a>
   <img alt="platforms" src="https://img.shields.io/badge/platforms-PS4_·_PS4_Pro_·_PC_·_Android_·_iPhone-lightgrey" />
-  <img alt="version" src="https://img.shields.io/badge/console-0.6.3_·_01.12-4f8cff" />
+  <img alt="version" src="https://img.shields.io/badge/console-0.6.4_·_01.13-4f8cff" />
 </p>
 
 <p align="center">
@@ -129,7 +129,7 @@ The full dependency list, build variables and layout are in
 
 The PKG structure, artwork, ELF link, hardware H.264/HEVC path and games client
 compile, and the host checks pass. Host and engine code are synced to upstream
-v13.1.2 (engine 13.1.1); the PS4 client keeps the compatible `/api/join/ws`
+v13.1.4 (engine 13.1.3); the PS4 client keeps the compatible `/api/join/ws`
 path. The WSS and QR paths are covered by build and
 offline decoder checks. **Nothing in this release has been run on real PS4
 hardware yet**, so HEVC probe timing, camera capture and TLS handshakes still

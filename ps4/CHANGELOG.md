@@ -3,6 +3,25 @@
 The native PS4/PS4 Pro client. Host and desktop/phone app versions are in the
 top-level [CHANGELOG.md](../CHANGELOG.md).
 
+## 0.6.4
+
+- **A waiting join can be cancelled.** Before the first picture, **O** ends the
+  attempt and shows **DU VERLAESST DIE RUNDE...**, instead of leaving the player
+  in a two-minute wait when the host does not answer. The hint is on the join
+  screen.
+- **WebRTC video tracks are explained.** If the host announces the picture as a
+  WebRTC track, the app ends with a plain German message and points to the
+  host's direct LAN address under **HOST-ADRESSE**, instead of spinning forever.
+- **The latency figure shows its quality.** The stream's RTT is green up to
+  40 ms, yellow up to 90 ms and red above that.
+- **Codec warnings stay visible.** If the host reports HEVC or HEVC
+  Main10/HDR, which the PS4 cannot show, a red note stays above the controls
+  and names the problem; it asks the host to switch to H.264 and disappears
+  when the host clears the warning.
+- **Host components synchronised with upstream v13.1.4 (engine 13.1.3).**
+  The PS4 join protocol is unchanged.
+- Version 0.6.4, package version 01.13.
+
 ## 0.6.3
 
 - **Long join links stay readable.** The address row and the keypad show the

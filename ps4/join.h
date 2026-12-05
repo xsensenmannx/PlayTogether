@@ -56,6 +56,9 @@ public:
     /* Warum die PS5 das vom Host gewaehlte Profil nicht uebernommen hat,
      * bereits als deutscher Text; leer, wenn kein Hinweis vorliegt. */
     void get_seat_note(char *out, size_t size);
+    /* Warnung des Hosts, dass der laufende Codec (HEVC/Main10) auf dieser
+     * PS4 nicht dargestellt werden kann; leer, wenn keine Warnung vorliegt. */
+    void get_codec_note(char *out, size_t size);
     void get_address(char *out, size_t size);
 
     bool copy_frame(uint8_t *destination, size_t size)
@@ -131,6 +134,7 @@ private:
     void set_state(int state, const char *status);
     void set_reason(const char *reason);
     void set_status(const char *status);
+    void set_codec_note(const char *warning);
     void update_joined_info(int player, const char *token, bool hevc, bool track);
     void reset_stats();
 
@@ -234,6 +238,7 @@ private:
     char status_text[192];
     char reason_text[192];
     char seat_note_text[96];
+    char codec_note_text[160];
 
     uint8_t *rx_buffer;
     size_t rx_capacity;

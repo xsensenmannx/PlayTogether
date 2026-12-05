@@ -3,6 +3,26 @@
 Play Together for PS4 and PS4 Pro. The detailed console changelog is in
 [ps4/CHANGELOG.md](ps4/CHANGELOG.md).
 
+## 0.6.4
+
+- **A waiting join can be cancelled.** Before the first picture, **O** now ends
+  the attempt with a visible hint, instead of leaving the player in a two-minute
+  wait when the host does not answer.
+- **WebRTC video tracks are explained.** If the host announces the picture as a
+  WebRTC track, the app ends the attempt with a plain German message and points
+  to the host's direct LAN address, instead of spinning forever.
+- **The latency figure shows its quality.** The stream's RTT is green up to
+  40 ms, yellow up to 90 ms and red above that, so a poor link is visible at a
+  glance.
+- **Codec warnings stay visible.** If the host reports that its stream uses
+  HEVC or HEVC Main10/HDR, which the PS4 cannot show, a red note names the
+  problem and asks the host to switch to H.264; the note disappears when the
+  host clears the warning.
+- **Host components synchronised with upstream v13.1.4 (engine 13.1.3).**
+  This brings the upstream game-library fixes, website statistics and bug-report
+  improvements, without changing the PS4 join protocol.
+- Version 0.6.4, package version 01.13.
+
 ## 0.6.3
 
 - **Long join links stay readable.** The address row and the keypad now show

@@ -63,21 +63,31 @@ PS4-Modell + Firmware + GoldHEN-Version; PS5-Modell + Firmware; Netzaufbau (LAN/
 **Aktion**
 
 1. `BEITRETEN` wählen. Am Host erscheint die Anfrage; Beitritt bestätigen.
-2. Warten, bis Bild und Ton erscheinen (bis 30 s einplanen). Status, RTT,
-   Spielernummer und FPS beobachten.
-3. 10 Minuten mitspielen: alle Tasten, Sticks, L2/R2, Touchpad (ein und
+2. Vor dem ersten Bild `O` druecken: Die PS4 muss den Versuch abbrechen und
+   zurueck zur Join-Auswahl gehen.
+3. Warten, bis Bild und Ton erscheinen (bis 30 s einplanen). Status, RTT,
+   Spielernummer und FPS beobachten; die RTT-Zeile wird bei schlechter
+   Verbindung gelb oder rot.
+4. 10 Minuten mitspielen: alle Tasten, Sticks, L2/R2, Touchpad (ein und
    zwei Finger), Rumble und Lightbar. In einem Spiel mit Bewegungssteuerung
    (z. B. Astro's Playroom) zusätzlich Neigen/Drehen des DS4 prüfen.
-4. Host beendet das Spiel und startet es innerhalb von 60 s erneut. Die PS4
+5. Host beendet das Spiel und startet es innerhalb von 60 s erneut. Die PS4
    muss `HOST STARTET NEU` anzeigen und danach ohne Eingabe mit derselben
    Spielernummer zurückkehren.
-5. Mit `L1+R1+Options` verlassen; danach erneut beitreten.
-6. Den Durchlauf mit **H.264 1080p60** wiederholen und einmal auf 720p60
+6. Mit `L1+R1+Options` verlassen; danach erneut beitreten.
+7. Den Durchlauf mit **H.264 1080p60** wiederholen und einmal auf 720p60
    stellen. Falls der Host HEVC anbietet, zusätzlich HEVC testen (Hardware,
    sonst Software-Fallback).
+8. Am Host HDR/Main10 oder HEVC erzwingen, obwohl die PS4 es nicht kann: Ein
+   roter Codec-Hinweis muss sichtbar bleiben. Danach am Host auf H.264
+   umstellen; der Hinweis muss verschwinden.
 
 **Soll**
 
+- `O` vor dem ersten Bild bricht ab und fuehrt zurueck; danach ist ein neuer
+  Beitritt ohne App-Neustart moeglich.
+- Bei erzwungenem HEVC/Main10 bleibt der rote Codec-Hinweis sichtbar und
+  verschwindet nach dem Wechsel auf H.264 wieder.
 - Host zeigt die Anfrage; nach der Freigabe erscheint `SPIELER 2` (oder 3/4)
   und das Bild. Ton ist hörbar, der DS4 steuert nur den eigenen Gastplatz.
 - FPS nahe der Host-Bildrate (bei 1080p60 nahe 60), RTT plausibel, keine
