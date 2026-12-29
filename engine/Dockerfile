@@ -47,7 +47,7 @@
 # to the LAN interface (e.g. `-p 192.168.1.10:19113:19113`), not 0.0.0.0 on a
 # public host.
 
-FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
+FROM rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS builder
 
 # g++ compiles unrar's bundled C++ (for the ps5upload-unrar helper) against
 # musl; musl target links static.
@@ -97,7 +97,7 @@ RUN mkdir -p /rootfs/tmp /rootfs-data/data && chmod 1777 /rootfs/tmp /rootfs-dat
 # collects only what those builds load from the system (the loader, libc, libm, libdl,
 # libpthread, librt, libgcc_s, and libmvec on x86_64; glibc 2.28 or newer) and the CA bundle
 # their OpenSSL needs for rtmps:// sites. The engine itself is static musl and uses none of it.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS glibc
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS glibc
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
